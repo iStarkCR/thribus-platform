@@ -14,6 +14,9 @@ import { useVoice } from '@/hooks/useVoice';
 import { isStopPhrase, isNoise, mapVoiceState, ORB_FOLDER_NAME, type VoiceState } from '@/hooks/useOrbConversation';
 import { VoiceController, type VoiceTurn } from '@/lib/voiceMode';
 import { RealtimeVoice, buildRealtimeInstructions } from '@/lib/realtimeVoice';
+import { ClaudeLiveVoice } from '@/lib/voice/claudeLiveVoice';
+import { createVoiceEngine, VOICE_ENGINE_CHAIN, VOICE_ENGINE_LABEL, type VoiceEngine as PanelVoiceEngine, type VoiceEngineId } from '@/lib/voice/engine';
+import { getSttToken, pingVoiceClaude, streamVoiceClaude } from '@/services/voiceClaude';
 import { voiceIsland } from '@/lib/native';
 import { AudioRecorderBar } from '@/components/voice/AudioRecorderBar';
 import { NeuralSphere } from '@/components/visual/NeuralSphere';
@@ -49,10 +52,10 @@ import { getCortexConfig, updateContextLimit, getRoutingForRefs, CONTEXT_LIMIT_M
 
 const BUKOWISKI_ID = 'bukowiski-thribus';
 
-// Motor do modo voz do painel: 'realtime' (OpenAI Realtime + Claude via tool) ou
-// 'classic' (VoiceController: VAD local → Whisper → Claude → TTS). Preferência local.
-type VoiceEngine = 'realtime' | 'classic';
-type PanelVoiceEngine = Pick<VoiceController, 'stop' | 'setMuted' | 'editTurn' | 'removeTurn'>;
+// Motor do modo voz do painel (lib/voice/engine): 'openai-realtime' (OpenAI Realtime +
+// Claude via tool), 'claude-live' (STT streaming → Claude Haiku → TTS, sem OpenAI) ou
+// 'classic' (VoiceController: VAD local → transcrição → Claude → TTS). Preferência local;
+// se o escolhido não sobe, cai pro próximo da cadeia.
 const BRIEFING_MARK = '[[briefing]]';
 const VOICE_ENGINE_KEY = 'thribus.voiceEngine';
 type VoiceLayout = 'full' | 'split';
@@ -60,8 +63,12 @@ const VOICE_LAYOUT_KEY = 'thribus.voiceLayout';
 function loadVoiceLayout(): VoiceLayout {
   try { return localStorage.getItem(VOICE_LAYOUT_KEY) === 'split' ? 'split' : 'full'; } catch { return 'full'; }
 }
-function loadVoiceEngine(): VoiceEngine {
-  try { return localStorage.getItem(VOICE_ENGINE_KEY) === 'classic' ? 'classic' : 'realtime'; } catch { return 'realtime'; }
+function loadVoiceEngine(): VoiceEngineId {
+  try {
+    const v = localStorage.getItem(VOICE_ENGINE_KEY);
+    if (v === 'classic' || v === 'claude-live') return v;
+    return 'openai-realtime'; // inclui o valor antigo 'realtime'
+  } catch { return 'openai-realtime'; }
 }
 
 /**
@@ -273,9 +280,9 @@ export function TalkPage() {
   const [editingTurn, setEditingTurn] = useState<string | null>(null); // item em edição
   const [editTurnText, setEditTurnText] = useState('');
   const panelVoiceRef = useRef<PanelVoiceEngine | null>(null);
-  const [voiceEngine, setVoiceEngine] = useState<VoiceEngine>(loadVoiceEngine);
+  const [voiceEngine, setVoiceEngine] = useState<VoiceEngineId>(loadVoiceEngine);
   const [voiceConnecting, setVoiceConnecting] = useState(false);
-  const [runningEngine, setRunningEngine] = useState<VoiceEngine>('realtime'); // pode cair pro clássico
+  const [runningEngine, setRunningEngine] = useState<VoiceEngineId>('openai-realtime'); // pode cair na cadeia de fallback
   // Layout: tela cheia (imersivo) ou dividido (voz numa coluna, chat navegável ao lado).
   const [voiceLayout, setVoiceLayout] = useState<VoiceLayout>(loadVoiceLayout);
   const voiceSplit = voiceLayout === 'split' && !isMobile;
@@ -419,50 +426,117 @@ export function TalkPage() {
     if (now - lastPlayAtRef.current > 70) { lastPlayAtRef.current = now; setPanelPlayLevel(playLevelRef.current); }
   };
 
-  function startPanelVoice(engine: VoiceEngine = voiceEngine) {
+  function startPanelVoice(engine: VoiceEngineId = voiceEngine) {
     if (panelVoiceRef.current || !agent) return;
     bindVoiceSession(activeIdRef.current);
     panelAbortRef.current = new AbortController();
     setVoiceCaption({ user: '', assistant: '' });
-    if (engine === 'realtime') { void startRealtimeVoice(); return; }
-    startClassicVoice();
+    void startVoiceEngine(engine);
   }
 
-  async function startRealtimeVoice(): Promise<RealtimeVoice | null> {
-    if (panelVoiceRef.current || !agent || !userId) return null;
-    setVoiceMode(true); voiceModeRef.current = true; setVoiceModeActive(true); setPanelMuted(false);
-    setRunningEngine('realtime');
-    const ctrl = new RealtimeVoice({
-      agentId: agent.id,
-      userId,
-      instructions: buildRealtimeInstructions({ userName: rawName, context: messages }),
-      ensureSessionId: ensureVoiceSession,
-      onState: (s) => setPanelVoiceState(mapVoiceState(s)),
+  // Monta (sem iniciar) o motor `id`; null = indisponível aqui (a fábrica pula).
+  function buildPanelEngine(id: VoiceEngineId, context: Pick<ChatMessage, 'role' | 'content'>[]): PanelVoiceEngine | null {
+    if (!agent) return null;
+    const aid = agent.id;
+    const common = {
+      onState: (s: Parameters<typeof mapVoiceState>[0]) => setPanelVoiceState(mapVoiceState(s)),
       onLevel: onPanelLevel,
       onPlaybackLevel: onPanelPlaybackLevel,
-      onTurns: (turns) => setPanelTurns(turns),
-      onCaption: (c) => setVoiceCaption((prev) => (c.role === 'user' ? { user: c.text, assistant: '' } : { ...prev, assistant: c.text })),
-      onError: (e) => useAppStore.getState().addToast(e.message, 'red'),
-      onEnd: () => { if (panelVoiceRef.current === ctrl) stopPanelVoice(); },
+      onTurns: (turns: VoiceTurn[]) => setPanelTurns(turns),
+      onError: (e: Error) => useAppStore.getState().addToast(e.message, 'red'),
+    };
+    const onCaption = (c: { role: 'user' | 'assistant'; text: string }) =>
+      setVoiceCaption((prev) => (c.role === 'user' ? { user: c.text, assistant: '' } : { ...prev, assistant: c.text }));
+    if (id === 'openai-realtime') {
+      if (!userId) return null;
+      const ctrl: RealtimeVoice = new RealtimeVoice({
+        ...common,
+        agentId: aid,
+        userId,
+        instructions: buildRealtimeInstructions({ userName: rawName, context }),
+        ensureSessionId: ensureVoiceSession,
+        onCaption,
+        onEnd: () => { if (panelVoiceRef.current === ctrl) stopPanelVoice(); },
+        // Caiu no meio da sessão (failed/disconnected > 6s) → segue no claude-live, mesma conversa.
+        onConnectionLost: (e) => { void failoverVoice(ctrl, e); },
+      });
+      return ctrl;
+    }
+    if (id === 'claude-live') {
+      if (!userId) return null;
+      const ctrl: ClaudeLiveVoice = new ClaudeLiveVoice({
+        ...common,
+        agentId: aid,
+        userId,
+        instructions: buildRealtimeInstructions({ userName: rawName, context }),
+        ensureSessionId: ensureVoiceSession,
+        onCaption,
+        onEnd: () => { if (panelVoiceRef.current === ctrl) stopPanelVoice(); },
+        deps: {
+          llm: (req, signal) => streamVoiceClaude({ agentId: aid, ...req }, signal),
+          ping: async () => { await pingVoiceClaude(aid); },
+          tts: (t) => ttsBlob(aid, t),
+          getSttToken,
+        },
+      });
+      return ctrl;
+    }
+    return new VoiceController({
+      ...common,
+      transcribe: async (b) => (await transcribeBlob(aid, b)) ?? '',
+      tts: (t) => ttsBlob(aid, t),
+      sendAndAwait: panelSendAndAwait,
+      quickAck: (t) => quickAck(aid, t),
+      isNoise,
+      isStopPhrase, // barge-in: "parar"/"Bukowiski parar" corta a resposta no meio
+      // Interrompeu com um pedido novo (não "parar") → enfileira e confirma:
+      bargeAck: 'Beleza, anotei. Termino isso e já já vejo seu pedido.',
+      onTranscript: (t) => { setVoiceCaption({ user: t, assistant: '' }); if (isStopPhrase(t)) stopPanelVoice(); },
+      onReply: (t) => setVoiceCaption((prev) => ({ ...prev, assistant: t })),
     });
-    panelVoiceRef.current = ctrl;
+  }
+
+  // Sobe o motor preferido; se não subir (sessão, SDP/timeout, chave ausente…), cai pro próximo da cadeia.
+  async function startVoiceEngine(preferred: VoiceEngineId, context: Pick<ChatMessage, 'role' | 'content'>[] = messages): Promise<PanelVoiceEngine | null> {
+    if (panelVoiceRef.current || !agent) return null;
+    setVoiceMode(true); voiceModeRef.current = true; setVoiceModeActive(true); setPanelMuted(false);
+    let attempt: PanelVoiceEngine | null = null;
     setVoiceConnecting(true);
     try {
-      await ctrl.start();
-      return panelVoiceRef.current === ctrl ? ctrl : null;
+      return await createVoiceEngine({
+        preferred,
+        build: (id) => buildPanelEngine(id, context),
+        onAttempt: (e) => { attempt = e; panelVoiceRef.current = e; setRunningEngine(e.id); },
+        onFallback: (from, to, err) => {
+          useAppStore.getState().addToast(`${VOICE_ENGINE_LABEL[from].full} indisponível (${err.message}) — usando ${VOICE_ENGINE_LABEL[to].full}.`, 'amber');
+        },
+        isCancelled: () => attempt !== null && panelVoiceRef.current !== attempt,
+      });
     } catch (e) {
-      if (panelVoiceRef.current !== ctrl) return null; // usuário fechou durante a conexão
-      panelVoiceRef.current = null;
-      useAppStore.getState().addToast(`Voz em tempo real indisponível (${(e as Error).message}) — usando o modo clássico.`, 'amber');
-      startClassicVoice();
+      if (attempt && panelVoiceRef.current === attempt) stopPanelVoice();
+      useAppStore.getState().addToast(`Modo voz indisponível: ${(e as Error).message}`, 'red');
       return null;
     } finally {
       setVoiceConnecting(false);
     }
   }
 
+  // Queda do tempo real no meio da conversa: reconecta no claude-live mantendo a
+  // mesma conversa (o histórico vem do chat, onde as falas já foram gravadas).
+  async function failoverVoice(from: PanelVoiceEngine, err: Error) {
+    if (panelVoiceRef.current !== from) return;
+    panelVoiceRef.current = null;
+    setPanelTurns([]);
+    useAppStore.getState().addToast(`${err.message} Seguindo no Claude Live.`, 'amber');
+    const sid = voiceSessionIdRef.current;
+    const context = sid ? await listMessages(sid).catch(() => messages) : messages;
+    if (!voiceModeRef.current || panelVoiceRef.current) return; // fechou/reabriu no meio
+    await startVoiceEngine('claude-live', context);
+  }
+
+  // Botão do selo: Tempo real → Claude Live → Clássico → Tempo real.
   function switchVoiceEngine() {
-    const next: VoiceEngine = runningEngine === 'realtime' ? 'classic' : 'realtime';
+    const next = VOICE_ENGINE_CHAIN[(VOICE_ENGINE_CHAIN.indexOf(runningEngine) + 1) % VOICE_ENGINE_CHAIN.length];
     const sid = voiceSessionIdRef.current;
     setVoiceEngine(next);
     try { localStorage.setItem(VOICE_ENGINE_KEY, next); } catch { /* noop */ }
@@ -485,31 +559,6 @@ export function TalkPage() {
     setView('chat'); setChatMode(true);
   }
 
-  function startClassicVoice() {
-    if (panelVoiceRef.current || !agent) return;
-    setVoiceMode(true); voiceModeRef.current = true; setVoiceModeActive(true); setPanelMuted(false);
-    setRunningEngine('classic');
-    const aid = agent.id;
-    const ctrl = new VoiceController({
-      transcribe: async (b) => (await transcribeBlob(aid, b)) ?? '',
-      tts: (t) => ttsBlob(aid, t),
-      sendAndAwait: panelSendAndAwait,
-      quickAck: (t) => quickAck(aid, t),
-      isNoise,
-      isStopPhrase, // barge-in: "parar"/"Bukowiski parar" corta a resposta no meio
-      // Interrompeu com um pedido novo (não "parar") → enfileira e confirma:
-      bargeAck: 'Beleza, anotei. Termino isso e já já vejo seu pedido.',
-      onState: (s) => setPanelVoiceState(mapVoiceState(s)),
-      onLevel: onPanelLevel,
-      onPlaybackLevel: onPanelPlaybackLevel,
-      onTurns: (turns) => setPanelTurns(turns),
-      onTranscript: (t) => { setVoiceCaption({ user: t, assistant: '' }); if (isStopPhrase(t)) stopPanelVoice(); },
-      onReply: (t) => setVoiceCaption((prev) => ({ ...prev, assistant: t })),
-      onError: (e) => useAppStore.getState().addToast(e.message, 'red'),
-    });
-    panelVoiceRef.current = ctrl;
-    ctrl.start();
-  }
   function stopPanelVoice() {
     // "Parar" também MATA o processo na ponte (senão o claude segue rodando).
     const inflight = panelInflightRef.current;
@@ -1013,10 +1062,10 @@ export function TalkPage() {
       bindVoiceSession(activeIdRef.current);
       panelAbortRef.current = new AbortController();
       setVoiceCaption({ user: '', assistant: '' });
-      ctrl = await startRealtimeVoice();
+      ctrl = await startVoiceEngine(voiceEngine === 'classic' ? 'openai-realtime' : voiceEngine);
     }
-    if (!(ctrl instanceof RealtimeVoice)) {
-      // Sem tempo real (fallback clássico ou falhou): briefing no chat + leitura em voz.
+    if (!ctrl?.runTask) {
+      // Motor sem tarefa falada (clássico) ou voz falhou: briefing no chat + leitura em voz.
       if (panelVoiceRef.current) stopPanelVoice();
       setTtsOn(true);
       void send(pedido);
@@ -2470,10 +2519,10 @@ export function TalkPage() {
               <button
                 onClick={switchVoiceEngine}
                 disabled={voiceConnecting}
-                title={runningEngine === 'realtime' ? 'Tempo real (OpenAI Realtime). Clique pra usar o modo clássico.' : 'Modo clássico (Whisper + TTS). Clique pra usar tempo real.'}
+                title={`${VOICE_ENGINE_LABEL[runningEngine].hint}. Clique pra usar ${VOICE_ENGINE_LABEL[VOICE_ENGINE_CHAIN[(VOICE_ENGINE_CHAIN.indexOf(runningEngine) + 1) % VOICE_ENGINE_CHAIN.length]].full}.`}
                 className="h-9 px-3 rounded-full border border-default bg-surface-1/60 backdrop-blur text-[11px] font-semibold uppercase tracking-[0.2em] text-creme-mute hover:text-creme hover:bg-surface-hover disabled:opacity-50 transition-colors"
               >
-                {runningEngine === 'realtime' ? (voiceSplit ? 'Real' : 'Tempo real') : 'Clássico'}
+                {voiceSplit ? VOICE_ENGINE_LABEL[runningEngine].short : VOICE_ENGINE_LABEL[runningEngine].full}
               </button>
               <button
                 onClick={togglePanelMute}
@@ -2575,9 +2624,9 @@ export function TalkPage() {
                           className="w-full resize-none rounded-lg bg-black/60 border border-default px-3 py-2 text-[14px] text-white leading-relaxed focus:outline-none focus:border-brand-bright"
                         />
                         <div className="flex items-center gap-2">
-                          <button onClick={() => { panelVoiceRef.current?.editTurn(t.id, editTurnText.trim()); setEditingTurn(null); }} disabled={!editTurnText.trim()} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-brand text-white text-[12px] font-semibold disabled:opacity-40 hover:bg-brand-bright transition-colors"><Check size={13} /> Salvar</button>
+                          <button onClick={() => { panelVoiceRef.current?.editTurn?.(t.id, editTurnText.trim()); setEditingTurn(null); }} disabled={!editTurnText.trim()} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-brand text-white text-[12px] font-semibold disabled:opacity-40 hover:bg-brand-bright transition-colors"><Check size={13} /> Salvar</button>
                           <button onClick={() => setEditingTurn(null)} className="px-3 py-1.5 rounded-lg border border-default text-creme-mute text-[12px] hover:text-creme transition-colors">Cancelar</button>
-                          <button onClick={() => { panelVoiceRef.current?.removeTurn(t.id); setEditingTurn(null); }} title="Remover da fila" className="ml-auto w-8 h-8 rounded-lg border border-semantic-red/40 text-semantic-red flex items-center justify-center hover:bg-semantic-red/15 transition-colors"><Trash2 size={14} /></button>
+                          <button onClick={() => { panelVoiceRef.current?.removeTurn?.(t.id); setEditingTurn(null); }} title="Remover da fila" className="ml-auto w-8 h-8 rounded-lg border border-semantic-red/40 text-semantic-red flex items-center justify-center hover:bg-semantic-red/15 transition-colors"><Trash2 size={14} /></button>
                         </div>
                       </div>
                     );
