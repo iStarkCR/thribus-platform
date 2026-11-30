@@ -16,12 +16,17 @@
  */
 
 import { createRealtimeSession, OPENAI_REALTIME_CALLS_URL } from '@/services/realtime';
-import { sendMessage, saveVoiceTranscript, waitForReply, type ChatMessage } from '@/services/collaboratorChat';
+import { sendMessage, saveVoiceTranscript, waitForReply } from '@/services/collaboratorChat';
 import type { VoiceState, VoiceTurn } from '@/lib/voiceMode';
 import { createNoiseGate } from '@/lib/noiseGate';
+import { isNoiseTranscript, toolOutputText } from '@/lib/voice/prompt';
+import { VOICE_TOOL } from '@/lib/voice/tools';
+import { withTimeout, type VoiceEngine, type VoiceTask } from '@/lib/voice/engine';
+
+// Prompt e filtro de ruído agora moram em lib/voice/prompt (compartilhados com o claude-live).
+export { isNoiseTranscript, buildRealtimeInstructions } from '@/lib/voice/prompt';
 
 const TOOL_TIMEOUT_MS = 10 * 60 * 1000;
-const MAX_TOOL_OUTPUT = 6000;
 
 export interface RealtimeVoiceOpts {
   agentId: string;
@@ -39,58 +44,19 @@ export interface RealtimeVoiceOpts {
   onError?: (e: Error) => void;
   /** Sessão terminou sozinha (pedido de encerrar, queda de conexão). */
   onEnd?: () => void;
+  /** Queda de conexão no meio da sessão: se definido, substitui onError+onEnd (fallback de motor). */
+  onConnectionLost?: (e: Error) => void;
 }
+
+/** Prazo do SDP offer/answer; estourou → start() falha e o painel cai pro próximo motor. */
+const SDP_TIMEOUT_MS = 5000;
+const SESSION_TIMEOUT_MS = 8000;
 
 type ServerEvent = { type: string; [k: string]: unknown };
 type FunctionCallItem = { type: 'function_call'; name: string; call_id: string; arguments: string };
 
-// Resposta do Claude → texto enxuto pro modelo de voz resumir (sem código/blocos da ponte).
-function toolOutputText(s: string): string {
-  return (s || '')
-    .replace(/```[\s\S]*?```/g, ' [bloco omitido] ')
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
-    .replace(/\s{3,}/g, '\n\n')
-    .trim()
-    .slice(0, MAX_TOOL_OUTPUT);
-}
-
-// Transcrição de ruído/eco: vazia, sem letras latinas (ruído vira chinês/russo no
-// transcritor) ou alucinação clássica de legenda.
-export function isNoiseTranscript(t: string): boolean {
-  const letters = t.replace(/[^\p{Script=Latin}]/gu, '');
-  if (letters.length < 2) return true;
-  return /amara\.org|legendas? (pela|por)|inscreva-se|transcri[çc][ãa]o (de|por)/i.test(t);
-}
-
-export function buildRealtimeInstructions(p: {
-  userName: string;
-  context: Pick<ChatMessage, 'role' | 'content'>[];
-}): string {
-  const lines = p.context
-    .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content.trim())
-    .slice(-16)
-    .map((m) => `${m.role === 'user' ? p.userName : 'Bukowiski'}: ${m.content.replace(/```[\s\S]*?```/g, '[bloco]').replace(/\s+/g, ' ').slice(0, 700)}`);
-  return [
-    `Você é o Bukowiski, COO da Thribus Tech, numa LIGAÇÃO de voz com ${p.userName}.`,
-    'Fale português do Brasil, natural e falado: frases curtas, sem markdown, sem listas, sem ler URLs ou código.',
-    'Tom: confiante, caloroso, direto, como um COO afiado e próximo. Pronúncia: "Bukowiski" = "Bukóviski", "Thribus" = "Tríbus".',
-    '',
-    'CONVERSE DE VERDADE: responda você mesmo, na hora — opinião, estratégia, brainstorm, explicações, dúvidas, decisões,',
-    'conhecimento geral e tudo que já está no contexto abaixo. Reaja ao que ele diz, faça perguntas, construa a conversa junto.',
-    '',
-    'Use perguntar_bukowiski SÓ quando a resposta depender de: dado ao vivo dos sistemas (VPS, banco, clientes, financeiro,',
-    'agenda, e-mail, código do repositório), memória de conversas antigas que NÃO está no contexto, ou executar uma ação',
-    '(criar, enviar, alterar, deployar). Nesses casos, avise em uma frase natural e específica ao pedido — nunca uma frase genérica',
-    'repetida — e siga conversando enquanto a tarefa roda. NUNCA invente dados, números ou status.',
-    'Quando o resultado chegar, conte em 2 a 4 frases o essencial, como numa conversa, e ofereça detalhar. Erro ou timeout: diga com honestidade.',
-    'Se ele pedir para parar, sair ou encerrar a conversa por voz, chame encerrar_voz.',
-    'ÁUDIO RUIM: se a fala vier cortada, sem sentido ou fora do contexto, NÃO chute — diga que não entendeu e peça para repetir.',
-    'Nunca chame perguntar_bukowiski com um pedido que você não entendeu com clareza.',
-    ...(lines.length ? ['', 'Contexto recente da conversa no chat:', ...lines] : []),
-  ].join('\n');
-}
-
-export class RealtimeVoice {
+export class RealtimeVoice implements VoiceEngine {
+  readonly id = 'openai-realtime' as const;
   private o: RealtimeVoiceOpts;
   private cancelled = false;
   private pc: RTCPeerConnection | null = null;
@@ -152,7 +118,10 @@ export class RealtimeVoice {
       this.audioEl = new Audio();
       this.audioEl.autoplay = true;
 
-      const session = await createRealtimeSession({ voice: this.o.voice ?? 'ash', instructions: this.o.instructions, clientTurns: true });
+      const session = await withTimeout(
+        createRealtimeSession({ voice: this.o.voice ?? 'ash', instructions: this.o.instructions, clientTurns: true }),
+        SESSION_TIMEOUT_MS, 'realtime-session: tempo esgotado',
+      );
       if (this.cancelled) return this._teardown();
 
       const pc = new RTCPeerConnection();
@@ -170,12 +139,12 @@ export class RealtimeVoice {
       pc.onconnectionstatechange = () => {
         const st = pc.connectionState;
         if (st === 'connected' && this.disconnectTimer) { clearTimeout(this.disconnectTimer); this.disconnectTimer = null; }
-        if (st === 'failed' || st === 'closed') this._fail(new Error(`Conexão de voz ${st === 'failed' ? 'falhou' : 'fechada'}.`));
+        if (st === 'failed' || st === 'closed') this._fail(new Error(`Conexão de voz ${st === 'failed' ? 'falhou' : 'fechada'}.`), true);
         // 'disconnected' costuma se recuperar sozinho — só derruba se persistir.
         if (st === 'disconnected' && !this.disconnectTimer) {
           this.disconnectTimer = setTimeout(() => {
             this.disconnectTimer = null;
-            if (pc.connectionState === 'disconnected') this._fail(new Error('Conexão de voz caiu.'));
+            if (pc.connectionState === 'disconnected') this._fail(new Error('Conexão de voz caiu.'), true);
           }, 6000);
         }
       };
@@ -190,11 +159,21 @@ export class RealtimeVoice {
 
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      const r = await fetch(`${OPENAI_REALTIME_CALLS_URL}?model=${encodeURIComponent(session.model)}`, {
-        method: 'POST',
-        body: offer.sdp,
-        headers: { Authorization: `Bearer ${session.value}`, 'Content-Type': 'application/sdp' },
-      });
+      const sdpAbort = new AbortController();
+      const sdpTimer = setTimeout(() => sdpAbort.abort(), SDP_TIMEOUT_MS);
+      let r: Response;
+      try {
+        r = await fetch(`${OPENAI_REALTIME_CALLS_URL}?model=${encodeURIComponent(session.model)}`, {
+          method: 'POST',
+          body: offer.sdp,
+          headers: { Authorization: `Bearer ${session.value}`, 'Content-Type': 'application/sdp' },
+          signal: sdpAbort.signal,
+        });
+      } catch (e) {
+        throw sdpAbort.signal.aborted ? new Error('Realtime SDP: tempo esgotado') : e;
+      } finally {
+        clearTimeout(sdpTimer);
+      }
       if (!r.ok) throw new Error(`Realtime SDP ${r.status}: ${(await r.text().catch(() => '')).slice(0, 160)}`);
       const answer = await r.text();
       if (this.cancelled) return this._teardown();
@@ -222,7 +201,7 @@ export class RealtimeVoice {
    * Claude por trás como mensagem NORMAL (resposta estruturada no chat) e, quando
    * chega, fala o essencial. `onSent` recebe a conversa onde a tarefa foi gravada.
    */
-  async runTask(t: { label: string; pedido: string; announce: string; speak: string; onSent?: (sid: string) => void }): Promise<void> {
+  async runTask(t: VoiceTask): Promise<void> {
     await this._channelOpen();
     if (this.cancelled) return;
     if (!this.responseActive) this._send({ type: 'response.create', response: { instructions: t.announce } });
@@ -341,11 +320,11 @@ export class RealtimeVoice {
       const call = item as FunctionCallItem;
       if (this.handledCalls.has(call.call_id)) continue;
       this.handledCalls.add(call.call_id);
-      if (call.name === 'encerrar_voz') {
+      if (call.name === VOICE_TOOL.end) {
         this.endRequested = true;
         this._toolOutput(call.call_id, { ok: true, instrucao: 'Despeça-se em uma frase curta.' });
         setTimeout(() => this._end(), 6000); // caso o áudio de despedida não venha
-      } else if (call.name === 'perguntar_bukowiski') {
+      } else if (call.name === VOICE_TOOL.delegate) {
         let pedido = '';
         try { pedido = String((JSON.parse(call.arguments || '{}') as { pedido?: string }).pedido ?? ''); } catch { /* args inválidos */ }
         void this._delegate(call.call_id, pedido);
@@ -456,8 +435,13 @@ export class RealtimeVoice {
     this.o.onEnd?.();
   }
 
-  private _fail(e: Error): void {
+  private _fail(e: Error, connection = false): void {
     if (this.cancelled) return;
+    if (connection && this.o.onConnectionLost) {
+      this.stop();
+      this.o.onConnectionLost(e);
+      return;
+    }
     this.o.onError?.(e);
     this._end();
   }
