@@ -576,7 +576,8 @@ export function TalkPage() {
   }
 
   // Limpa o flag global de modo voz + para o motor ao sair da página.
-  useEffect(() => () => { panelVoiceRef.current?.stop(); panelVoiceRef.current = null; setVoiceModeActive(false); }, [setVoiceModeActive]);
+  // voiceModeRef=false: um failover em andamento (listMessages) não sobe motor depois do unmount.
+  useEffect(() => () => { voiceModeRef.current = false; panelVoiceRef.current?.stop(); panelVoiceRef.current = null; setVoiceModeActive(false); }, [setVoiceModeActive]);
 
   useEffect(() => {
     if (!agentId) return;

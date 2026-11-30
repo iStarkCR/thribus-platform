@@ -73,7 +73,6 @@ class DeepgramStt implements SttSession {
   private ws: WebSocket | null = null;
   private rec: MediaRecorder | null = null;
   private keepAlive: ReturnType<typeof setInterval> | null = null;
-  private muted = false;
   private stopped = false;
   private acc = new DeepgramAccumulator();
 
@@ -100,18 +99,22 @@ class DeepgramStt implements SttSession {
     };
     const mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find((m) => MediaRecorder.isTypeSupported?.(m)) ?? '';
     const rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+    // Manda TODOS os pedaços, mesmo mudo: o WebM é um stream contínuo (cabeçalho só
+    // no 1º chunk) e pular pedaços no meio corrompe o container na Deepgram. Mudo, a
+    // trilha do mic está desabilitada (silêncio) e o motor ignora as transcrições.
     rec.ondataavailable = (e) => {
-      if (!this.muted && e.data.size > 0 && ws.readyState === WebSocket.OPEN) ws.send(e.data);
+      if (e.data.size > 0 && ws.readyState === WebSocket.OPEN) ws.send(e.data);
     };
     rec.start(250);
     this.rec = rec;
-    // Sem áudio por ~10s a Deepgram fecha: com o mic pausado, mantém viva.
+    // Sem áudio por ~10s a Deepgram fecha (ex.: recorder sem dados): KeepAlive é inofensivo.
     this.keepAlive = setInterval(() => {
-      if (this.muted && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'KeepAlive' }));
+      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'KeepAlive' }));
     }, 5000);
   }
 
-  setMuted(b: boolean): void { this.muted = b; }
+  /** Mudo = trilha do mic desabilitada pelo motor (silêncio no stream); nada a fazer aqui. */
+  setMuted(_b: boolean): void { /* noop */ }
 
   stop(): void {
     this.stopped = true;

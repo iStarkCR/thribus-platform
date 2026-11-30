@@ -210,8 +210,14 @@ export class ClaudeLiveVoice implements VoiceEngine {
     if (this.cancelled || this.muted) return;
     const t = text.trim();
     this.userSpeaking = false;
+    this.sttRestarts = 0; // STT entregando: quedas anteriores não contam mais pro limite
     const busy = this.streaming || !!this.out?.isPlaying();
-    if (isNoiseTranscript(t) || (busy && !shouldBargeIn(t, this.out?.spokenText() ?? '', true))) { this._refreshState(); return; }
+    if (isNoiseTranscript(t) || (busy && !shouldBargeIn(t, this.out?.spokenText() ?? '', true))) {
+      // Um parcial pode ter cortado o stream (barge-in) sem pump: retoma inbox/tools pendentes.
+      this._refreshState();
+      this._pump();
+      return;
+    }
     this.o.onCaption?.({ role: 'user', text: t });
     this._persist('user', t);
     if (busy) this._interrupt();
@@ -504,6 +510,7 @@ class BrowserSpeechOut implements SpeechOut {
   stop(): void {
     this.epoch++;
     this.queue = [];
+    this.playing = false; // não conta como tocando enquanto o TTS em voo (descartado) resolve
     try { this.audio.pause(); } catch { /* noop */ }
     try { window.speechSynthesis?.cancel(); } catch { /* noop */ }
     this.finishCurrent?.();
