@@ -179,22 +179,34 @@ export async function payWithCard(input: CardPaymentInput): Promise<CardPaymentR
 }
 
 /**
- * Juros de parcelamento — repassados 100% ao comprador (requisito do Charles:
- * a Thribus não absorve a taxa). Percentuais padrão de mercado, aplicados
- * sobre o total; ajustáveis aqui.
+ * Taxas REAIS de cartão da conta Asaas da Thribus (GET /myAccount/fees),
+ * repassadas ao comprador no parcelamento (requisito do Charles: a Thribus
+ * recebe o valor original líquido). Ajustáveis aqui se a Asaas revisar.
  *
  * ⚠️ Precisa ficar EM SINCRONIA com a mesma tabela na edge function
  * `asaas-proxy` (action charges.payWithCardInstallments) — a edge é Deno
  * standalone e não importa deste módulo. Alterou aqui, altere lá.
  */
-export const INSTALLMENT_INTEREST_TABLE = {
-  upTo6: 0.0299, // 2x–6x: +2,99%
-  upTo12: 0.0399, // 7x–12x: +3,99%
+export const ASAAS_CARD_FEES = {
+  operationValue: 0.49, // taxa fixa por operação (R$)
+  upToSixPercent: 3.49, // 2x–6x (%)
+  upToTwelvePercent: 3.99, // 7x–12x (%)
 } as const;
 
-/** Total a cobrar (com juros de parcelamento) para `installmentCount` parcelas. */
+/**
+ * Total que o comprador paga para a Thribus receber `value` líquido em
+ * `installmentCount` parcelas. 1x não repassa nada (a taxa de processamento à
+ * vista fica com a Thribus — padrão de mercado).
+ *
+ * Grossing-up: a Asaas desconta `percent%` do valor FINAL pago + a taxa fixa.
+ * Para a Thribus receber `value` líquido, o cliente paga
+ *   X = (value + fixo) / (1 - percent/100)
+ * (e não `value*(1+percent)+fixo`, que deixaria a Thribus absorvendo a taxa
+ * incidente sobre o próprio acréscimo).
+ */
 export function installmentTotal(value: number, installmentCount: number): number {
   if (installmentCount <= 1) return value;
-  const rate = installmentCount <= 6 ? INSTALLMENT_INTEREST_TABLE.upTo6 : INSTALLMENT_INTEREST_TABLE.upTo12;
-  return Math.round(value * (1 + rate) * 100) / 100;
+  const percent = installmentCount <= 6 ? ASAAS_CARD_FEES.upToSixPercent : ASAAS_CARD_FEES.upToTwelvePercent;
+  const gross = (value + ASAAS_CARD_FEES.operationValue) / (1 - percent / 100);
+  return Math.round(gross * 100) / 100;
 }

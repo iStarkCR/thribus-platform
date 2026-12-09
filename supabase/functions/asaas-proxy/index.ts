@@ -80,15 +80,18 @@ interface AsaasSubscriptionRaw {
 const CARD_TAG = '::card';
 const cardEnabledFrom = (ref?: string) => (ref ?? '').includes(CARD_TAG);
 
-// Juros de parcelamento repassados 100% ao comprador (requisito do Charles — a
-// Thribus não absorve a taxa do cartão). Percentuais padrão de mercado,
-// ajustáveis. ⚠️ DEVE espelhar INSTALLMENT_INTEREST_TABLE em
-// src/services/asaas.ts (o front calcula o mesmo total exibido ao cliente).
-const INSTALLMENT_INTEREST = { upTo6: 0.0299, upTo12: 0.0399 };
+// Taxas REAIS de cartão da conta Asaas da Thribus (GET /myAccount/fees),
+// repassadas ao comprador no parcelamento. ⚠️ DEVE espelhar ASAAS_CARD_FEES em
+// src/services/asaas.ts (o front exibe o mesmo total cobrado ao cliente).
+// Grossing-up: a Asaas desconta percent% do valor final + taxa fixa, então
+// X = (value + fixo) / (1 - percent/100) faz a Thribus receber `value` líquido.
+// 1x não repassa (taxa de processamento à vista fica com a Thribus).
+const ASAAS_CARD_FEES = { operationValue: 0.49, upToSixPercent: 3.49, upToTwelvePercent: 3.99 };
 function installmentTotal(value: number, n: number): number {
   if (n <= 1) return value;
-  const rate = n <= 6 ? INSTALLMENT_INTEREST.upTo6 : INSTALLMENT_INTEREST.upTo12;
-  return Math.round(value * (1 + rate) * 100) / 100;
+  const percent = n <= 6 ? ASAAS_CARD_FEES.upToSixPercent : ASAAS_CARD_FEES.upToTwelvePercent;
+  const gross = (value + ASAAS_CARD_FEES.operationValue) / (1 - percent / 100);
+  return Math.round(gross * 100) / 100;
 }
 
 serve(async (req: Request) => {
