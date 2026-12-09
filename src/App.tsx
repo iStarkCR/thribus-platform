@@ -21,6 +21,7 @@ import { IntegrationsPage } from '@/pages/IntegrationsPage';
 import { OrchestrationPage } from '@/pages/OrchestrationPage';
 import { GovernancePage } from '@/pages/GovernancePage';
 import { LabPage } from '@/pages/LabPage';
+import { SimulatorPage } from '@/pages/SimulatorPage';
 import { Customer360Page } from '@/pages/Customer360Page';
 import { InboxPage } from '@/pages/InboxPage';
 import { StudioPage } from '@/pages/StudioPage';
@@ -234,6 +235,7 @@ function InnerRoutes() {
           <Route path="/orchestration" element={<OrchestrationPage />} />
           <Route path="/governance" element={<GovernancePage />} />
           <Route path="/lab" element={<LabPage />} />
+          <Route path="/simulator" element={<SimulatorPage />} />
           <Route path="/customers" element={<Customer360Page />} />
           <Route path="/inbox" element={<InboxPage />} />
           <Route path="/studio" element={<StudioPage />} />

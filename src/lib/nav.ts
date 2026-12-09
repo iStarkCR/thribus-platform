@@ -9,7 +9,7 @@
 import {
   LayoutGrid, Bot, Wrench, BarChart3, Terminal, Settings, Building2, Sparkles, Layout,
   Brain, Briefcase, Boxes, BookOpen, Plug, Network, Shield, FlaskConical, UserCircle2,
-  Inbox, Blocks, Phone, Store, FileBarChart, TestTube2, ShieldCheck, Lightbulb, Handshake,
+  Inbox, Blocks, Phone, Store, FileBarChart, TestTube2, ShieldCheck, Lightbulb, Handshake, Users,
   Activity, Code2, BookMarked, Smartphone, CreditCard, Rocket, Bell, Webhook, Beaker,
   Radio, Gauge, FileCheck, Lock, UserCog, MessagesSquare, ListChecks, Clock,
   type LucideIcon,
@@ -66,6 +66,7 @@ export const NAV_ITEMS: NavGroup[] = [
     group: 'Lab & Intel',
     items: [
       { path: '/lab', label: 'Agent Lab', icon: FlaskConical },
+      { path: '/simulator', label: 'Simulador de Ideias', icon: Users },
       { path: '/experiments', label: 'A/B Tests', icon: TestTube2 },
       { path: '/insights', label: 'Insights & VoC', icon: Lightbulb, client: true },
       { path: '/reports', label: 'Reports', icon: FileBarChart, client: true },
