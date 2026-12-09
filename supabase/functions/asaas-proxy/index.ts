@@ -227,36 +227,56 @@ serve(async (req: Request) => {
         } catch (_) { /* segue — a validação abaixo barra se faltar nome/CPF */ }
 
         const addr = params.address ?? {};
+
+        // Telefone é OBRIGATÓRIO no /v3/checkouts. Preferimos o informado no
+        // form; caímos pro cadastro. Normalizamos pra DDD+número (10–11
+        // dígitos), removendo DDI 55 quando vier (o cadastro às vezes tem
+        // +55... que o checkout rejeita).
+        let digitsPhone = String(addr.phone ?? payer?.mobilePhone ?? payer?.phone ?? '').replace(/\D/g, '');
+        if (digitsPhone.length > 11 && digitsPhone.startsWith('55')) digitsPhone = digitsPhone.slice(2);
+        const phone = digitsPhone.length === 10 || digitsPhone.length === 11 ? digitsPhone : undefined;
+
         const customerData = {
           name: payer?.name,
           cpfCnpj: payer?.cpfCnpj,
           email: (String(addr.email ?? '').trim() || payer?.email) || undefined,
-          phone: payer?.mobilePhone ?? payer?.phone,
+          phone,
           address: String(addr.address ?? '').trim() || undefined,
           addressNumber: String(addr.addressNumber ?? '').trim() || undefined,
           province: String(addr.province ?? '').trim() || undefined,
           postalCode: String(addr.postalCode ?? '').replace(/\D/g, '') || undefined,
         };
 
-        const missing = (['name', 'cpfCnpj', 'email', 'address', 'addressNumber', 'province', 'postalCode'] as const)
+        const missing = (['name', 'cpfCnpj', 'email', 'phone', 'address', 'addressNumber', 'province', 'postalCode'] as const)
           .filter((k) => !customerData[k]);
         if (missing.length) {
           const human: Record<string, string> = {
-            name: 'nome', cpfCnpj: 'CPF/CNPJ', email: 'e-mail', address: 'endereço (rua)',
-            addressNumber: 'número', province: 'bairro', postalCode: 'CEP',
+            name: 'nome', cpfCnpj: 'CPF/CNPJ', email: 'e-mail', phone: 'telefone (com DDD)',
+            address: 'endereço (rua)', addressNumber: 'número', province: 'bairro', postalCode: 'CEP',
           };
           return bad(`Faltam dados: ${missing.map((k) => human[k]).join(', ')}.`);
         }
 
+        // Asaas /v3/checkouts exige `name` em cada item (máx. 30 chars; a
+        // description, opcional, leva o texto completo da cobrança).
+        const itemName = (charge.description || 'Pagamento Thribus Tech').slice(0, 30).trim();
         const data = await asaasCall<{ id: string; link: string; status: string }>('/checkouts', {
           method: 'POST',
           body: JSON.stringify({
             billingTypes,
             chargeTypes: ['DETACHED'],
             minutesToExpire: 60,
+            // Asaas exige callback (success/cancel/expired). Todos voltam pra
+            // própria PayPage, que já reflete o status atualizado da cobrança.
+            callback: {
+              successUrl: `https://pagamento.thribustech.com/pay/${chargeId}`,
+              cancelUrl: `https://pagamento.thribustech.com/pay/${chargeId}`,
+              expiredUrl: `https://pagamento.thribustech.com/pay/${chargeId}`,
+              autoRedirect: true,
+            },
             value: charge.value,
             dueDate: charge.dueDate,
-            items: [{ description: charge.description || 'Pagamento Thribus Tech', value: charge.value, quantity: 1 }],
+            items: [{ name: itemName, description: charge.description || undefined, value: charge.value, quantity: 1 }],
             customerData,
           }),
         });
