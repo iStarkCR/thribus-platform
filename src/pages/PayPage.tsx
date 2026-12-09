@@ -101,6 +101,15 @@ export function PayPage({ chargeId = '' }: { chargeId?: string }) {
     return () => { alive = false; };
   }, [id]);
 
+  // Rota pública — o cliente externo NÃO pode ver o título global do app
+  // interno ("Colaboradores Digitais"). Define um título neutro de marca; se a
+  // fatura carregar, inclui o número pra orientar o pagador.
+  useEffect(() => {
+    document.title = charge?.invoiceNumber
+      ? `Pagamento — Fatura ${charge.invoiceNumber} · Thribus Tech`
+      : 'Pagamento Seguro — Thribus Tech';
+  }, [charge?.invoiceNumber]);
+
   return (
     <div
       className="relative min-h-screen w-full overflow-x-hidden font-sans"
