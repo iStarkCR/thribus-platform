@@ -13,9 +13,10 @@
  * Actions:
  *   customers.list
  *   charges.list, charges.create, charges.refund
- *   charges.get        — público, read-only (página de pagamento Thribus)
- *   checkouts.create   — público: cria checkout restrito (billingTypes[]) p/ uma
- *                        cobrança existente; valor/nome/CPF resolvidos no servidor
+ *   charges.get          — público, read-only (página de pagamento Thribus)
+ *   charges.payWithCard  — público: paga a cobrança existente com cartão inline
+ *                          (POST /payments/{id}/payWithCreditCard). PAN/CVV nunca
+ *                          logados nem persistidos (escopo PCI-DSS ampliado).
  *   subscriptions.list
  */
 
@@ -220,89 +221,99 @@ serve(async (req: Request) => {
         });
       }
 
-      // Checkout restrito por método (POST /v3/checkouts). Diferente de
-      // charges.create (/v3/payments), permite limitar as formas via
-      // billingTypes[] (ex.: ['PIX','CREDIT_CARD'] exclui boleto) e devolve o
-      // link do checkout hospedado pelo Asaas — é lá, no ambiente PCI, que o
-      // cartão é tokenizado. Nunca capturamos número de cartão aqui.
+      // Pagamento INLINE com cartão (POST /payments/{id}/payWithCreditCard).
+      // Paga a PRÓPRIA cobrança existente — não cria pagamento novo, sem
+      // redirect. Substitui o antigo checkout hospedado.
       //
-      // SEGURANÇA: a página /pay é pública e sem auth. Por isso NÃO confiamos
-      // no browser pra valor/nome/CPF — tudo é resolvido no servidor a partir
-      // do chargeId (valor/vencimento/descrição da própria cobrança + nome/
-      // CPF/telefone do pagador já cadastrado). O cliente só informa o que o
-      // servidor não tem: e-mail e endereço (CEP/rua/número/bairro) exigidos
-      // pelo checkout. Asaas /v3/checkouts só aceita PIX e CREDIT_CARD em
-      // billingTypes — débito é absorvido no fluxo de cartão; não há
-      // DEBIT_CARD/GOOGLE_PAY/APPLE_PAY neste endpoint.
-      case 'checkouts.create': {
+      // 🔒 SEGURANÇA (crítico): number/ccv/expiry do cartão são PAN sensível.
+      //   - NUNCA logar o payload (sem console.log/console.error do body).
+      //   - NÃO persistir em tabela/cache.
+      //   - A resposta de erro do Asaas (asaasCall) carrega só a `description`
+      //     textual (ex.: "Transação não autorizada"), nunca o PAN — seguro
+      //     devolver pro client. O catch global loga apenas err.message.
+      //   - Coloca a app em escopo PCI-DSS ampliado: o dado cru do cartão passa
+      //     por este backend antes de ir pro Asaas. Decisão explícita do CEO.
+      //
+      // Nome/CPF/telefone do pagador vêm do servidor (chargeId); o cliente só
+      // informa e-mail, CEP, número do endereço e os dados do cartão.
+      case 'charges.payWithCard': {
         const chargeId = String(params.chargeId ?? '').trim();
-        if (!chargeId) return bad('checkout: chargeId obrigatório');
+        if (!chargeId) return bad('pagamento: chargeId obrigatório');
 
-        const billingTypes = Array.isArray(params.billingTypes) ? params.billingTypes : [];
-        if (!billingTypes.length) return bad('checkout: billingTypes[] obrigatório');
+        const card = params.card ?? {};
+        const holder = params.holder ?? {};
 
-        // Fonte da verdade no servidor: cobrança + pagador cadastrado.
+        // Valida presença dos campos do cartão SEM referenciar valores em log.
+        const cardMissing = (['holderName', 'number', 'expiryMonth', 'expiryYear', 'ccv'] as const)
+          .filter((k) => !String(card[k] ?? '').trim());
+        if (cardMissing.length) {
+          const h: Record<string, string> = {
+            holderName: 'nome impresso', number: 'número do cartão',
+            expiryMonth: 'mês', expiryYear: 'ano', ccv: 'CVV',
+          };
+          return bad(`Dados do cartão incompletos: ${cardMissing.map((k) => h[k]).join(', ')}.`);
+        }
+
+        // Pagador resolvido no servidor (nome/CPF/telefone já associados).
         const charge = await asaasCall<AsaasChargeRaw>(`/payments/${chargeId}`);
         let payer: AsaasCustomerRaw | null = null;
         try {
           payer = await asaasCall<AsaasCustomerRaw>(`/customers/${charge.customer}`);
-        } catch (_) { /* segue — a validação abaixo barra se faltar nome/CPF */ }
+        } catch (_) { /* validação abaixo barra se faltar nome/CPF */ }
 
-        const addr = params.address ?? {};
-
-        // Telefone é OBRIGATÓRIO no /v3/checkouts. Preferimos o informado no
-        // form; caímos pro cadastro. Normalizamos pra DDD+número (10–11
-        // dígitos), removendo DDI 55 quando vier (o cadastro às vezes tem
-        // +55... que o checkout rejeita).
-        let digitsPhone = String(addr.phone ?? payer?.mobilePhone ?? payer?.phone ?? '').replace(/\D/g, '');
+        let digitsPhone = String(holder.phone ?? payer?.mobilePhone ?? payer?.phone ?? '').replace(/\D/g, '');
         if (digitsPhone.length > 11 && digitsPhone.startsWith('55')) digitsPhone = digitsPhone.slice(2);
         const phone = digitsPhone.length === 10 || digitsPhone.length === 11 ? digitsPhone : undefined;
 
-        const customerData = {
+        const holderInfo = {
           name: payer?.name,
           cpfCnpj: payer?.cpfCnpj,
-          email: (String(addr.email ?? '').trim() || payer?.email) || undefined,
+          email: (String(holder.email ?? '').trim() || payer?.email) || undefined,
+          postalCode: String(holder.postalCode ?? '').replace(/\D/g, '') || undefined,
+          addressNumber: String(holder.addressNumber ?? '').trim() || undefined,
+          addressComplement: String(holder.addressComplement ?? '').trim() || undefined,
           phone,
-          address: String(addr.address ?? '').trim() || undefined,
-          addressNumber: String(addr.addressNumber ?? '').trim() || undefined,
-          province: String(addr.province ?? '').trim() || undefined,
-          postalCode: String(addr.postalCode ?? '').replace(/\D/g, '') || undefined,
+          mobilePhone: phone,
         };
-
-        const missing = (['name', 'cpfCnpj', 'email', 'phone', 'address', 'addressNumber', 'province', 'postalCode'] as const)
-          .filter((k) => !customerData[k]);
-        if (missing.length) {
-          const human: Record<string, string> = {
-            name: 'nome', cpfCnpj: 'CPF/CNPJ', email: 'e-mail', phone: 'telefone (com DDD)',
-            address: 'endereço (rua)', addressNumber: 'número', province: 'bairro', postalCode: 'CEP',
+        const infoMissing = (['name', 'cpfCnpj', 'email', 'postalCode', 'addressNumber', 'phone'] as const)
+          .filter((k) => !holderInfo[k]);
+        if (infoMissing.length) {
+          const h: Record<string, string> = {
+            name: 'nome', cpfCnpj: 'CPF/CNPJ', email: 'e-mail',
+            postalCode: 'CEP', addressNumber: 'número', phone: 'telefone (com DDD)',
           };
-          return bad(`Faltam dados: ${missing.map((k) => human[k]).join(', ')}.`);
+          return bad(`Faltam dados do titular: ${infoMissing.map((k) => h[k]).join(', ')}.`);
         }
 
-        // Asaas /v3/checkouts exige `name` em cada item (máx. 30 chars; a
-        // description, opcional, leva o texto completo da cobrança).
-        const itemName = (charge.description || 'Pagamento Thribus Tech').slice(0, 30).trim();
-        const data = await asaasCall<{ id: string; link: string; status: string }>('/checkouts', {
+        const remoteIp = (req.headers.get('x-forwarded-for') ?? '').split(',')[0].trim() || undefined;
+
+        // ⚠️ `body` abaixo contém PAN/CVV — jamais logar.
+        const paid = await asaasCall<AsaasChargeRaw & {
+          creditCard?: { creditCardNumber?: string; creditCardBrand?: string };
+        }>(`/payments/${chargeId}/payWithCreditCard`, {
           method: 'POST',
           body: JSON.stringify({
-            billingTypes,
-            chargeTypes: ['DETACHED'],
-            minutesToExpire: 60,
-            // Asaas exige callback (success/cancel/expired). Todos voltam pra
-            // própria PayPage, que já reflete o status atualizado da cobrança.
-            callback: {
-              successUrl: `https://pagamento.thribustech.com/pay/${chargeId}`,
-              cancelUrl: `https://pagamento.thribustech.com/pay/${chargeId}`,
-              expiredUrl: `https://pagamento.thribustech.com/pay/${chargeId}`,
-              autoRedirect: true,
+            creditCard: {
+              holderName: String(card.holderName).trim(),
+              number: String(card.number).replace(/\D/g, ''),
+              expiryMonth: String(card.expiryMonth).trim().padStart(2, '0'),
+              expiryYear: String(card.expiryYear).trim(),
+              ccv: String(card.ccv).replace(/\D/g, ''),
             },
-            value: charge.value,
-            dueDate: charge.dueDate,
-            items: [{ name: itemName, description: charge.description || undefined, value: charge.value, quantity: 1 }],
-            customerData,
+            creditCardHolderInfo: holderInfo,
+            ...(remoteIp ? { remoteIp } : {}),
           }),
         });
-        return ok({ id: data.id, link: data.link, status: data.status });
+
+        // Devolve só dado não-sensível: status + últimos 4 + bandeira.
+        return ok({
+          status: paid.status,
+          value: paid.value,
+          card: {
+            last4: paid.creditCard?.creditCardNumber,
+            brand: paid.creditCard?.creditCardBrand,
+          },
+        });
       }
 
       case 'charges.refund': {

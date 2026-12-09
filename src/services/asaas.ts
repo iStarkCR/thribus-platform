@@ -127,37 +127,42 @@ export async function getPublicCharge(id: string): Promise<AsaasPublicCharge> {
   return call('charges.get', { id });
 }
 
-/** Endereço + contato do pagador coletados no checkout de cartão (/pay/:id). */
-export interface AsaasCheckoutAddress {
-  email: string;
-  phone: string;
-  postalCode: string;
-  address: string;
-  addressNumber: string;
-  province: string;
-}
+/**
+ * Pagamento inline com cartão — paga a cobrança existente direto na PayPage,
+ * sem redirect. ⚠️ `card.number`/`ccv` são sensíveis: não logar, não persistir,
+ * não jogar em analytics. Só trafegam até o asaas-proxy (HTTPS) → Asaas.
+ */
+export type CardPaymentInput = {
+  chargeId: string;
+  card: {
+    holderName: string;
+    number: string;
+    expiryMonth: string;
+    expiryYear: string;
+    ccv: string;
+  };
+  holder: {
+    email: string;
+    phone: string;
+    postalCode: string;
+    addressNumber: string;
+    addressComplement?: string;
+  };
+};
 
-export interface AsaasCheckout {
-  id: string;
-  link: string;
-  status: string;
+/** Resultado do pagamento com cartão — só dados não-sensíveis (últimos 4 + bandeira). */
+export interface CardPaymentResult {
+  status: AsaasChargeStatus | string;
+  value: number;
+  card: { last4?: string; brand?: string };
 }
 
 /**
- * Cria um checkout restrito (/v3/checkouts) para uma cobrança existente,
- * limitando os métodos via `billingTypes` (ex.: ['PIX','CREDIT_CARD'] exclui
- * boleto). O cartão é tokenizado no ambiente PCI do Asaas (no `link`
- * retornado) — nunca capturamos número de cartão aqui.
- *
- * Valor, vencimento, descrição, nome e CPF/CNPJ do pagador são resolvidos no
- * servidor a partir do `chargeId`: a PayPage é pública (sem login), então não
- * confiamos nesses campos vindos do browser. O cliente só informa o que o
- * servidor não tem — e-mail e endereço.
+ * Paga a cobrança `chargeId` com cartão via asaas-proxy
+ * (POST /payments/{id}/payWithCreditCard). Nome/CPF/telefone do pagador são
+ * resolvidos no servidor pelo chargeId — o cliente só informa e-mail, CEP,
+ * número e os dados do cartão.
  */
-export async function createCheckout(input: {
-  chargeId: string;
-  billingTypes: AsaasBillingType[];
-  address: AsaasCheckoutAddress;
-}): Promise<AsaasCheckout> {
-  return call('checkouts.create', input);
+export async function payWithCard(input: CardPaymentInput): Promise<CardPaymentResult> {
+  return call('charges.payWithCard', input);
 }
