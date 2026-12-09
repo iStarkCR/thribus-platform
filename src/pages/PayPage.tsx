@@ -12,11 +12,11 @@
 
 import { useEffect, useState } from 'react';
 import {
-  ShieldCheck, Copy, Check, QrCode, Barcode,
+  ShieldCheck, Copy, Check, QrCode, Barcode, CreditCard,
   CalendarClock, AlertTriangle, CheckCircle2, Loader2, ExternalLink,
   FileText, Clock, Printer, Receipt as ReceiptIcon,
 } from 'lucide-react';
-import { getPublicCharge, type AsaasPublicCharge, type AsaasChargeStatus } from '@/services/asaas';
+import { getPublicCharge, createCheckout, type AsaasPublicCharge, type AsaasChargeStatus } from '@/services/asaas';
 
 // Entidade que cobra (dados públicos da fatura). Ajuste aqui se mudar.
 const BILLER = {
@@ -232,7 +232,233 @@ function PaymentMethods({ charge }: { charge: AsaasPublicCharge }) {
     <div className="space-y-4">
       {charge.pixCopyPaste && <PixCard charge={charge} />}
       {charge.boletoUrl && <BoletoCard charge={charge} />}
+      {/* Cartão sempre disponível: mesmo cobrança PIX-only ganha opção de
+          cartão on-demand criando um checkout restrito PIX+CREDIT_CARD. */}
+      <CardCheckoutCard charge={charge} />
     </div>
+  );
+}
+
+// Cartão de crédito: a PayPage NUNCA captura número de cartão. Coletamos só o
+// que o servidor não tem — e-mail + endereço (exigidos pelo checkout restrito
+// do Asaas) — e criamos um checkout PIX+CREDIT_CARD via asaas-proxy. Nome, CPF
+// e valor vêm do servidor pelo chargeId. O cartão é tokenizado no ambiente PCI
+// do Asaas, no link que abrimos em nova aba. Aparece sempre, inclusive em
+// cobranças que hoje só mostram PIX/boleto.
+function CardCheckoutCard({ charge }: { charge: AsaasPublicCharge }) {
+  const [open, setOpen] = useState(false);
+  const [email, setEmail] = useState(charge.buyerEmail ?? '');
+  const [cep, setCep] = useState('');
+  const [address, setAddress] = useState('');
+  const [province, setProvince] = useState('');
+  const [city, setCity] = useState('');
+  const [uf, setUf] = useState('');
+  const [number, setNumber] = useState('');
+  const [cepLoading, setCepLoading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState(false);
+
+  const lookupCep = async (raw: string) => {
+    const digits = raw.replace(/\D/g, '');
+    if (digits.length !== 8) return;
+    setCepLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(`https://viacep.com.br/ws/${digits}/json/`);
+      const data = await res.json();
+      if (data.erro) { setError('CEP não encontrado. Confira os dígitos.'); return; }
+      setAddress(data.logradouro ?? '');
+      setProvince(data.bairro ?? '');
+      setCity(data.localidade ?? '');
+      setUf(data.uf ?? '');
+    } catch {
+      setError('Não consegui consultar o CEP. Preencha o endereço manualmente.');
+    } finally {
+      setCepLoading(false);
+    }
+  };
+
+  const onCepChange = (v: string) => {
+    setCep(v);
+    if (v.replace(/\D/g, '').length === 8) void lookupCep(v);
+  };
+
+  const submit = async () => {
+    setError(null);
+    const digits = cep.replace(/\D/g, '');
+    if (!email.trim()) { setError('Informe o e-mail.'); return; }
+    if (digits.length !== 8) { setError('Informe um CEP válido (8 dígitos).'); return; }
+    if (!address.trim() || !province.trim()) { setError('Preencha a rua e o bairro.'); return; }
+    if (!number.trim()) { setError('Informe o número do endereço.'); return; }
+    setSubmitting(true);
+    try {
+      const { link } = await createCheckout({
+        chargeId: charge.id,
+        billingTypes: ['PIX', 'CREDIT_CARD'],
+        address: {
+          email: email.trim(),
+          postalCode: digits,
+          address: address.trim(),
+          addressNumber: number.trim(),
+          province: province.trim(),
+        },
+      });
+      window.open(link, '_blank', 'noopener,noreferrer');
+      setDone(true);
+    } catch (e) {
+      setError((e as Error)?.message ?? 'Falha ao iniciar o pagamento com cartão.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <section className="rounded-2xl p-5" style={{ background: C.card, border: `1px solid ${C.border}` }}>
+      <div className="mb-3 flex items-center gap-2 text-[14px] font-semibold" style={{ color: C.ink }}>
+        <CreditCard size={18} style={{ color: C.sage }} /> Cartão de crédito
+      </div>
+
+      {done ? (
+        <div className="flex items-start gap-2 rounded-xl px-3 py-3 text-[12.5px] leading-relaxed" style={{ background: C.greenBg, color: C.greenInk }}>
+          <ExternalLink size={15} className="mt-0.5 shrink-0" />
+          <span>
+            Abrimos o checkout seguro em uma nova aba. <strong>Finalize o pagamento na aba que abriu.</strong>{' '}
+            Se nada abriu, verifique o bloqueador de pop-ups do navegador.
+          </span>
+        </div>
+      ) : !open ? (
+        <>
+          <p className="mb-3 text-[12.5px] leading-relaxed" style={{ color: C.ink2 }}>
+            Pague no crédito com total segurança. Os dados do cartão são processados em
+            ambiente certificado — a Thribus não armazena o número do cartão.
+          </p>
+          <button
+            onClick={() => setOpen(true)}
+            className="flex w-full items-center justify-center gap-2 rounded-xl px-4 py-3 text-[13.5px] font-semibold text-white transition-opacity hover:opacity-90"
+            style={{ background: C.sage }}
+          >
+            <CreditCard size={15} /> Pagar com cartão de crédito
+          </button>
+        </>
+      ) : (
+        <div className="space-y-3">
+          <p className="text-[12.5px] leading-relaxed" style={{ color: C.ink2 }}>
+            Precisamos de alguns dados de cobrança para liberar o cartão. Nome e CPF/CNPJ
+            já constam na cobrança.
+          </p>
+
+          <PayField label="E-mail">
+            <input
+              type="email"
+              inputMode="email"
+              autoComplete="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="voce@email.com"
+              style={inputStyle}
+              className="w-full rounded-xl px-3 py-2.5 text-[13px] outline-none"
+            />
+          </PayField>
+
+          <div className="grid grid-cols-2 gap-3">
+            <PayField label="CEP">
+              <div className="relative">
+                <input
+                  inputMode="numeric"
+                  autoComplete="postal-code"
+                  value={cep}
+                  onChange={(e) => onCepChange(e.target.value)}
+                  onBlur={(e) => lookupCep(e.target.value)}
+                  placeholder="00000-000"
+                  maxLength={9}
+                  style={inputStyle}
+                  className="w-full rounded-xl px-3 py-2.5 text-[13px] outline-none"
+                />
+                {cepLoading && (
+                  <Loader2 size={15} className="absolute right-3 top-1/2 -translate-y-1/2 animate-spin" style={{ color: C.sage }} />
+                )}
+              </div>
+            </PayField>
+            <PayField label="Número">
+              <input
+                inputMode="numeric"
+                value={number}
+                onChange={(e) => setNumber(e.target.value)}
+                placeholder="123"
+                style={inputStyle}
+                className="w-full rounded-xl px-3 py-2.5 text-[13px] outline-none"
+              />
+            </PayField>
+          </div>
+
+          <PayField label="Rua">
+            <input
+              value={address}
+              onChange={(e) => setAddress(e.target.value)}
+              placeholder="Logradouro"
+              style={inputStyle}
+              className="w-full rounded-xl px-3 py-2.5 text-[13px] outline-none"
+            />
+          </PayField>
+
+          <div className="grid grid-cols-2 gap-3">
+            <PayField label="Bairro">
+              <input
+                value={province}
+                onChange={(e) => setProvince(e.target.value)}
+                placeholder="Bairro"
+                style={inputStyle}
+                className="w-full rounded-xl px-3 py-2.5 text-[13px] outline-none"
+              />
+            </PayField>
+            <PayField label="Cidade / UF">
+              <input
+                value={city && uf ? `${city} / ${uf}` : city || uf}
+                readOnly
+                placeholder="—"
+                style={{ ...inputStyle, color: C.ink3 }}
+                className="w-full rounded-xl px-3 py-2.5 text-[13px] outline-none"
+              />
+            </PayField>
+          </div>
+
+          {error && (
+            <div className="flex items-start gap-1.5 text-[12px]" style={{ color: C.redInk }}>
+              <AlertTriangle size={14} className="mt-0.5 shrink-0" /> {error}
+            </div>
+          )}
+
+          <button
+            onClick={submit}
+            disabled={submitting}
+            className="flex w-full items-center justify-center gap-2 rounded-xl px-4 py-3 text-[13.5px] font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-60"
+            style={{ background: C.sage }}
+          >
+            {submitting ? <Loader2 size={15} className="animate-spin" /> : <CreditCard size={15} />}
+            {submitting ? 'Abrindo checkout seguro…' : 'Ir para o pagamento seguro'}
+          </button>
+          <p className="text-center text-[11px]" style={{ color: C.faint }}>
+            Você conclui o pagamento numa página segura do nosso processador.
+          </p>
+        </div>
+      )}
+    </section>
+  );
+}
+
+const inputStyle: React.CSSProperties = {
+  background: C.inset,
+  border: `1px solid ${C.border}`,
+  color: C.ink,
+};
+
+function PayField({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <label className="block">
+      <span className="mb-1 block text-[11px] font-medium uppercase tracking-wide" style={{ color: C.ink3 }}>{label}</span>
+      {children}
+    </label>
   );
 }
 
