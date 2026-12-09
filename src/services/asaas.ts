@@ -177,3 +177,24 @@ export interface CardPaymentResult {
 export async function payWithCard(input: CardPaymentInput): Promise<CardPaymentResult> {
   return call('charges.payWithCardInstallments', input);
 }
+
+/**
+ * Juros de parcelamento — repassados 100% ao comprador (requisito do Charles:
+ * a Thribus não absorve a taxa). Percentuais padrão de mercado, aplicados
+ * sobre o total; ajustáveis aqui.
+ *
+ * ⚠️ Precisa ficar EM SINCRONIA com a mesma tabela na edge function
+ * `asaas-proxy` (action charges.payWithCardInstallments) — a edge é Deno
+ * standalone e não importa deste módulo. Alterou aqui, altere lá.
+ */
+export const INSTALLMENT_INTEREST_TABLE = {
+  upTo6: 0.0299, // 2x–6x: +2,99%
+  upTo12: 0.0399, // 7x–12x: +3,99%
+} as const;
+
+/** Total a cobrar (com juros de parcelamento) para `installmentCount` parcelas. */
+export function installmentTotal(value: number, installmentCount: number): number {
+  if (installmentCount <= 1) return value;
+  const rate = installmentCount <= 6 ? INSTALLMENT_INTEREST_TABLE.upTo6 : INSTALLMENT_INTEREST_TABLE.upTo12;
+  return Math.round(value * (1 + rate) * 100) / 100;
+}

@@ -80,6 +80,17 @@ interface AsaasSubscriptionRaw {
 const CARD_TAG = '::card';
 const cardEnabledFrom = (ref?: string) => (ref ?? '').includes(CARD_TAG);
 
+// Juros de parcelamento repassados 100% ao comprador (requisito do Charles — a
+// Thribus não absorve a taxa do cartão). Percentuais padrão de mercado,
+// ajustáveis. ⚠️ DEVE espelhar INSTALLMENT_INTEREST_TABLE em
+// src/services/asaas.ts (o front calcula o mesmo total exibido ao cliente).
+const INSTALLMENT_INTEREST = { upTo6: 0.0299, upTo12: 0.0399 };
+function installmentTotal(value: number, n: number): number {
+  if (n <= 1) return value;
+  const rate = n <= 6 ? INSTALLMENT_INTEREST.upTo6 : INSTALLMENT_INTEREST.upTo12;
+  return Math.round(value * (1 + rate) * 100) / 100;
+}
+
 serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS });
   if (req.method !== 'POST') return new Response('Method not allowed', { status: 405, headers: CORS });
@@ -282,6 +293,9 @@ serve(async (req: Request) => {
           return bad('Esta cobrança já foi paga por outro meio. O parcelamento não foi criado.');
         }
 
+        // Total COM juros de parcelamento (repassado ao comprador) — precisa
+        // bater com o valor exibido no select da PayPage.
+        const total = installmentTotal(charge.value, installmentCount);
         const today = new Date().toISOString().slice(0, 10);
         const paid = await asaasCall<AsaasChargeRaw & {
           creditCard?: { creditCardNumber?: string; creditCardBrand?: string };
@@ -293,7 +307,7 @@ serve(async (req: Request) => {
             billingType: 'CREDIT_CARD',
             dueDate: today,
             installmentCount,
-            totalValue: charge.value,
+            totalValue: total,
             description: charge.description || undefined,
             creditCard,
             creditCardHolderInfo: holderInfo,
@@ -314,9 +328,11 @@ serve(async (req: Request) => {
           console.error('[asaas-proxy] parcelado: falha ao cancelar cobrança original:', (e as Error).message);
         }
 
+        // value = TOTAL cobrado (com juros). O Asaas pode devolver paid.value
+        // como valor por parcela, então usamos o total determinístico.
         return ok({
           status: paid.status,
-          value: paid.value,
+          value: total,
           installmentCount: paid.installmentCount ?? installmentCount,
           newPaymentId: paid.id,
           originalCanceled,

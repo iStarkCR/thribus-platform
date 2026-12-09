@@ -16,7 +16,7 @@ import {
   CalendarClock, AlertTriangle, CheckCircle2, Loader2, ExternalLink,
   FileText, Clock, Printer, Receipt as ReceiptIcon,
 } from 'lucide-react';
-import { getPublicCharge, payWithCard, type AsaasPublicCharge, type AsaasChargeStatus, type CardPaymentResult } from '@/services/asaas';
+import { getPublicCharge, payWithCard, installmentTotal, type AsaasPublicCharge, type AsaasChargeStatus, type CardPaymentResult } from '@/services/asaas';
 
 // Entidade que cobra (dados públicos da fatura). Ajuste aqui se mudar.
 const BILLER = {
@@ -551,11 +551,14 @@ function CardPaymentCard({ charge }: { charge: AsaasPublicCharge }) {
             >
               {/* Asaas exige mínimo de R$5 por parcela — não ofertamos nº que
                   deixe a parcela abaixo disso (teto de 12x). */}
-              {Array.from({ length: Math.max(1, Math.min(12, Math.floor(charge.value / 5))) }, (_, i) => i + 1).map((n) => (
-                <option key={n} value={n}>
-                  {n}x de {brl(charge.value / n)}{n === 1 ? ' à vista' : ` (${brl(charge.value)})`}
-                </option>
-              ))}
+              {Array.from({ length: Math.max(1, Math.min(12, Math.floor(charge.value / 5))) }, (_, i) => i + 1).map((n) => {
+                const total = installmentTotal(charge.value, n);
+                return (
+                  <option key={n} value={n}>
+                    {n}x de {brl(total / n)}{n === 1 ? ' à vista' : ` (${brl(total)})`}
+                  </option>
+                );
+              })}
             </select>
           </PayField>
           <p className="text-[11px] leading-relaxed" style={{ color: C.faint }}>
@@ -578,7 +581,7 @@ function CardPaymentCard({ charge }: { charge: AsaasPublicCharge }) {
             {submitting
               ? 'Processando pagamento…'
               : installments > 1
-                ? `Pagar ${installments}x de ${brl(charge.value / installments)}`
+                ? `Pagar ${installments}x de ${brl(installmentTotal(charge.value, installments) / installments)}`
                 : `Pagar ${brl(charge.value)}`}
           </button>
           <p className="flex items-center justify-center gap-1.5 text-center text-[11px]" style={{ color: C.faint }}>
