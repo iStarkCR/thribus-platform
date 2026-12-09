@@ -264,6 +264,7 @@ function CardPaymentCard({ charge }: { charge: AsaasPublicCharge }) {
   const [cityUf, setCityUf] = useState('');
   const [number, setNumber] = useState('');
   const [complement, setComplement] = useState('');
+  const [installments, setInstallments] = useState(1);
   const [cepLoading, setCepLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -309,6 +310,7 @@ function CardPaymentCard({ charge }: { charge: AsaasPublicCharge }) {
     try {
       const res = await payWithCard({
         chargeId: charge.id,
+        installmentCount: installments,
         card: {
           holderName: holderName.trim(),
           number: cardDigits,
@@ -346,9 +348,16 @@ function CardPaymentCard({ charge }: { charge: AsaasPublicCharge }) {
         approved ? (
           <div className="rounded-xl px-4 py-5 text-center" style={{ background: C.greenBg, border: `1px solid ${C.borderSage}` }}>
             <CheckCircle2 size={30} className="mx-auto" style={{ color: C.greenInk }} />
-            <div className="mt-2 text-[15px] font-semibold" style={{ color: C.ink }}>Pagamento aprovado!</div>
+            <div className="mt-2 text-[15px] font-semibold" style={{ color: C.ink }}>
+              {(result.installmentCount ?? 1) > 1
+                ? `Pagamento parcelado em ${result.installmentCount}x confirmado!`
+                : 'Pagamento aprovado!'}
+            </div>
             <p className="mt-1 text-[12.5px]" style={{ color: C.ink2 }}>
               {brl(result.value)} no cartão de crédito
+              {(result.installmentCount ?? 1) > 1
+                ? ` em ${result.installmentCount}x de ${brl(result.value / (result.installmentCount ?? 1))}`
+                : ''}
               {result.card.brand || result.card.last4
                 ? ` · ${result.card.brand ?? 'cartão'}${result.card.last4 ? ` final ${result.card.last4}` : ''}`
                 : ''}.
@@ -524,6 +533,26 @@ function CardPaymentCard({ charge }: { charge: AsaasPublicCharge }) {
             </PayField>
           </div>
 
+          <PayField label="Parcelas">
+            <select
+              value={installments}
+              onChange={(e) => setInstallments(Number(e.target.value))}
+              style={inputStyle}
+              className="w-full rounded-xl px-3 py-2.5 text-[13px] outline-none"
+            >
+              {/* Asaas exige mínimo de R$5 por parcela — não ofertamos nº que
+                  deixe a parcela abaixo disso (teto de 12x). */}
+              {Array.from({ length: Math.max(1, Math.min(12, Math.floor(charge.value / 5))) }, (_, i) => i + 1).map((n) => (
+                <option key={n} value={n}>
+                  {n}x de {brl(charge.value / n)}{n === 1 ? ' à vista' : ` (${brl(charge.value)})`}
+                </option>
+              ))}
+            </select>
+          </PayField>
+          <p className="text-[11px] leading-relaxed" style={{ color: C.faint }}>
+            O valor de cada parcela é calculado pela operadora; eventuais juros podem ser aplicados conforme o cartão.
+          </p>
+
           {error && (
             <div className="flex items-start gap-1.5 text-[12px]" style={{ color: C.redInk }}>
               <AlertTriangle size={14} className="mt-0.5 shrink-0" /> {error}
@@ -537,7 +566,11 @@ function CardPaymentCard({ charge }: { charge: AsaasPublicCharge }) {
             style={{ background: C.sage }}
           >
             {submitting ? <Loader2 size={15} className="animate-spin" /> : <CreditCard size={15} />}
-            {submitting ? 'Processando pagamento…' : `Pagar ${brl(charge.value)}`}
+            {submitting
+              ? 'Processando pagamento…'
+              : installments > 1
+                ? `Pagar ${installments}x de ${brl(charge.value / installments)}`
+                : `Pagar ${brl(charge.value)}`}
           </button>
           <p className="flex items-center justify-center gap-1.5 text-center text-[11px]" style={{ color: C.faint }}>
             <ShieldCheck size={12} style={{ color: C.sage }} /> Pagamento criptografado · não armazenamos seu cartão

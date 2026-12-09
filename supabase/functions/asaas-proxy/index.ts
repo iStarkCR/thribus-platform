@@ -17,6 +17,9 @@
  *   charges.payWithCard  — público: paga a cobrança existente com cartão inline
  *                          (POST /payments/{id}/payWithCreditCard). PAN/CVV nunca
  *                          logados nem persistidos (escopo PCI-DSS ampliado).
+ *   charges.payWithCardInstallments — como acima + parcelamento: 1x paga a
+ *                          cobrança existente; >1x cria payment novo
+ *                          (installmentCount) e cancela a cobrança PIX original.
  *   subscriptions.list
  */
 
@@ -237,82 +240,88 @@ serve(async (req: Request) => {
       // Nome/CPF/telefone do pagador vêm do servidor (chargeId); o cliente só
       // informa e-mail, CEP, número do endereço e os dados do cartão.
       case 'charges.payWithCard': {
-        const chargeId = String(params.chargeId ?? '').trim();
-        if (!chargeId) return bad('pagamento: chargeId obrigatório');
+        const built = await buildCardPayload(params, req);
+        if ('error' in built) return bad(built.error);
+        // ⚠️ body contém PAN/CVV — jamais logar.
+        const paid = await payExistingWithCard(built);
+        return ok({
+          status: paid.status,
+          value: paid.value,
+          card: { last4: paid.creditCard?.creditCardNumber, brand: paid.creditCard?.creditCardBrand },
+        });
+      }
 
-        const card = params.card ?? {};
-        const holder = params.holder ?? {};
+      // Pagamento com cartão + parcelamento.
+      //   1x  → paga a PRÓPRIA cobrança existente (igual charges.payWithCard).
+      //   >1x → o Asaas não parcela via payWithCreditCard, então criamos um
+      //         payment NOVO (billingType CREDIT_CARD + installmentCount, cobra
+      //         o cartão na hora) e, SÓ se der certo, cancelamos a cobrança PIX
+      //         original pra não cobrar duas vezes.
+      // 🔒 mesmo cuidado de segurança: dados do cartão nunca logados.
+      case 'charges.payWithCardInstallments': {
+        const built = await buildCardPayload(params, req);
+        if ('error' in built) return bad(built.error);
+        const { charge, creditCard, holderInfo, remoteIp } = built;
 
-        // Valida presença dos campos do cartão SEM referenciar valores em log.
-        const cardMissing = (['holderName', 'number', 'expiryMonth', 'expiryYear', 'ccv'] as const)
-          .filter((k) => !String(card[k] ?? '').trim());
-        if (cardMissing.length) {
-          const h: Record<string, string> = {
-            holderName: 'nome impresso', number: 'número do cartão',
-            expiryMonth: 'mês', expiryYear: 'ano', ccv: 'CVV',
-          };
-          return bad(`Dados do cartão incompletos: ${cardMissing.map((k) => h[k]).join(', ')}.`);
+        const raw = Math.floor(Number(params.installmentCount ?? 1));
+        const installmentCount = Number.isFinite(raw) && raw > 1 ? Math.min(raw, 12) : 1;
+
+        // 1x: paga a cobrança existente, sem duplicar.
+        if (installmentCount <= 1) {
+          const paid = await payExistingWithCard(built);
+          return ok({
+            status: paid.status, value: paid.value, installmentCount: 1,
+            card: { last4: paid.creditCard?.creditCardNumber, brand: paid.creditCard?.creditCardBrand },
+          });
         }
 
-        // Pagador resolvido no servidor (nome/CPF/telefone já associados).
-        const charge = await asaasCall<AsaasChargeRaw>(`/payments/${chargeId}`);
-        let payer: AsaasCustomerRaw | null = null;
-        try {
-          payer = await asaasCall<AsaasCustomerRaw>(`/customers/${charge.customer}`);
-        } catch (_) { /* validação abaixo barra se faltar nome/CPF */ }
-
-        let digitsPhone = String(holder.phone ?? payer?.mobilePhone ?? payer?.phone ?? '').replace(/\D/g, '');
-        if (digitsPhone.length > 11 && digitsPhone.startsWith('55')) digitsPhone = digitsPhone.slice(2);
-        const phone = digitsPhone.length === 10 || digitsPhone.length === 11 ? digitsPhone : undefined;
-
-        const holderInfo = {
-          name: payer?.name,
-          cpfCnpj: payer?.cpfCnpj,
-          email: (String(holder.email ?? '').trim() || payer?.email) || undefined,
-          postalCode: String(holder.postalCode ?? '').replace(/\D/g, '') || undefined,
-          addressNumber: String(holder.addressNumber ?? '').trim() || undefined,
-          addressComplement: String(holder.addressComplement ?? '').trim() || undefined,
-          phone,
-          mobilePhone: phone,
-        };
-        const infoMissing = (['name', 'cpfCnpj', 'email', 'postalCode', 'addressNumber', 'phone'] as const)
-          .filter((k) => !holderInfo[k]);
-        if (infoMissing.length) {
-          const h: Record<string, string> = {
-            name: 'nome', cpfCnpj: 'CPF/CNPJ', email: 'e-mail',
-            postalCode: 'CEP', addressNumber: 'número', phone: 'telefone (com DDD)',
-          };
-          return bad(`Faltam dados do titular: ${infoMissing.map((k) => h[k]).join(', ')}.`);
+        // >1x: a original NÃO pode já estar paga — senão cobraríamos o cartão
+        // por cima de um PIX já quitado. Checa ANTES de cobrar.
+        const PAID = ['RECEIVED', 'CONFIRMED', 'RECEIVED_IN_CASH'];
+        if (PAID.includes(charge.status)) {
+          return bad('Esta cobrança já foi paga por outro meio. O parcelamento não foi criado.');
         }
 
-        const remoteIp = (req.headers.get('x-forwarded-for') ?? '').split(',')[0].trim() || undefined;
-
-        // ⚠️ `body` abaixo contém PAN/CVV — jamais logar.
+        const today = new Date().toISOString().slice(0, 10);
         const paid = await asaasCall<AsaasChargeRaw & {
           creditCard?: { creditCardNumber?: string; creditCardBrand?: string };
-        }>(`/payments/${chargeId}/payWithCreditCard`, {
+          installmentCount?: number;
+        }>('/payments', {
           method: 'POST',
           body: JSON.stringify({
-            creditCard: {
-              holderName: String(card.holderName).trim(),
-              number: String(card.number).replace(/\D/g, ''),
-              expiryMonth: String(card.expiryMonth).trim().padStart(2, '0'),
-              expiryYear: String(card.expiryYear).trim(),
-              ccv: String(card.ccv).replace(/\D/g, ''),
-            },
+            customer: charge.customer,
+            billingType: 'CREDIT_CARD',
+            dueDate: today,
+            installmentCount,
+            totalValue: charge.value,
+            description: charge.description || undefined,
+            creditCard,
             creditCardHolderInfo: holderInfo,
             ...(remoteIp ? { remoteIp } : {}),
           }),
         });
 
-        // Devolve só dado não-sensível: status + últimos 4 + bandeira.
+        // Parcelado pago: cancela a cobrança PIX original. Se falhar (ex.: paga
+        // em paralelo nesse intervalo), sinaliza pra reconciliação — o cartão
+        // já foi cobrado, não há como desfazer automaticamente aqui.
+        let originalCanceled = false;
+        let warning: string | undefined;
+        try {
+          await asaasCall(`/payments/${charge.id}`, { method: 'DELETE' });
+          originalCanceled = true;
+        } catch (e) {
+          warning = 'Parcelamento confirmado, mas a cobrança original não pôde ser cancelada (pode ter sido paga em paralelo). Verificar reconciliação.';
+          console.error('[asaas-proxy] parcelado: falha ao cancelar cobrança original:', (e as Error).message);
+        }
+
         return ok({
           status: paid.status,
           value: paid.value,
-          card: {
-            last4: paid.creditCard?.creditCardNumber,
-            brand: paid.creditCard?.creditCardBrand,
-          },
+          installmentCount: paid.installmentCount ?? installmentCount,
+          newPaymentId: paid.id,
+          originalCanceled,
+          ...(warning ? { warning } : {}),
+          card: { last4: paid.creditCard?.creditCardNumber, brand: paid.creditCard?.creditCardBrand },
         });
       }
 
@@ -345,6 +354,96 @@ serve(async (req: Request) => {
     });
   }
 });
+
+// Monta/valida creditCard + creditCardHolderInfo a partir dos params do form,
+// resolvendo nome/CPF/telefone do pagador no servidor pelo chargeId. Retorna
+// `{ error }` (vira bad()) ou o payload pronto. ⚠️ Nunca loga dado de cartão.
+type CardBuild =
+  | { error: string }
+  | {
+      charge: AsaasChargeRaw;
+      creditCard: { holderName: string; number: string; expiryMonth: string; expiryYear: string; ccv: string };
+      holderInfo: Record<string, string | undefined>;
+      remoteIp?: string;
+    };
+
+// deno-lint-ignore no-explicit-any
+async function buildCardPayload(params: Record<string, any>, req: Request): Promise<CardBuild> {
+  const chargeId = String(params.chargeId ?? '').trim();
+  if (!chargeId) return { error: 'pagamento: chargeId obrigatório' };
+
+  const card = params.card ?? {};
+  const holder = params.holder ?? {};
+
+  const cardMissing = (['holderName', 'number', 'expiryMonth', 'expiryYear', 'ccv'] as const)
+    .filter((k) => !String(card[k] ?? '').trim());
+  if (cardMissing.length) {
+    const h: Record<string, string> = {
+      holderName: 'nome impresso', number: 'número do cartão',
+      expiryMonth: 'mês', expiryYear: 'ano', ccv: 'CVV',
+    };
+    return { error: `Dados do cartão incompletos: ${cardMissing.map((k) => h[k]).join(', ')}.` };
+  }
+
+  const charge = await asaasCall<AsaasChargeRaw>(`/payments/${chargeId}`);
+  let payer: AsaasCustomerRaw | null = null;
+  try {
+    payer = await asaasCall<AsaasCustomerRaw>(`/customers/${charge.customer}`);
+  } catch (_) { /* validação abaixo barra se faltar nome/CPF */ }
+
+  let digitsPhone = String(holder.phone ?? payer?.mobilePhone ?? payer?.phone ?? '').replace(/\D/g, '');
+  if (digitsPhone.length > 11 && digitsPhone.startsWith('55')) digitsPhone = digitsPhone.slice(2);
+  const phone = digitsPhone.length === 10 || digitsPhone.length === 11 ? digitsPhone : undefined;
+
+  const holderInfo = {
+    name: payer?.name,
+    cpfCnpj: payer?.cpfCnpj,
+    email: (String(holder.email ?? '').trim() || payer?.email) || undefined,
+    postalCode: String(holder.postalCode ?? '').replace(/\D/g, '') || undefined,
+    addressNumber: String(holder.addressNumber ?? '').trim() || undefined,
+    addressComplement: String(holder.addressComplement ?? '').trim() || undefined,
+    phone,
+    mobilePhone: phone,
+  };
+  const infoMissing = (['name', 'cpfCnpj', 'email', 'postalCode', 'addressNumber', 'phone'] as const)
+    .filter((k) => !holderInfo[k]);
+  if (infoMissing.length) {
+    const h: Record<string, string> = {
+      name: 'nome', cpfCnpj: 'CPF/CNPJ', email: 'e-mail',
+      postalCode: 'CEP', addressNumber: 'número', phone: 'telefone (com DDD)',
+    };
+    return { error: `Faltam dados do titular: ${infoMissing.map((k) => h[k]).join(', ')}.` };
+  }
+
+  const remoteIp = (req.headers.get('x-forwarded-for') ?? '').split(',')[0].trim() || undefined;
+
+  return {
+    charge,
+    creditCard: {
+      holderName: String(card.holderName).trim(),
+      number: String(card.number).replace(/\D/g, ''),
+      expiryMonth: String(card.expiryMonth).trim().padStart(2, '0'),
+      expiryYear: String(card.expiryYear).trim(),
+      ccv: String(card.ccv).replace(/\D/g, ''),
+    },
+    holderInfo,
+    remoteIp,
+  };
+}
+
+// Paga a cobrança JÁ existente, à vista (POST /payments/{id}/payWithCreditCard).
+async function payExistingWithCard(built: Exclude<CardBuild, { error: string }>) {
+  const { charge, creditCard, holderInfo, remoteIp } = built;
+  return asaasCall<AsaasChargeRaw & { creditCard?: { creditCardNumber?: string; creditCardBrand?: string } }>(
+    `/payments/${charge.id}/payWithCreditCard`, {
+      method: 'POST',
+      body: JSON.stringify({
+        creditCard,
+        creditCardHolderInfo: holderInfo,
+        ...(remoteIp ? { remoteIp } : {}),
+      }),
+    });
+}
 
 function ok<T>(data: T) {
   return new Response(JSON.stringify(data), {

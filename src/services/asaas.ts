@@ -134,6 +134,8 @@ export async function getPublicCharge(id: string): Promise<AsaasPublicCharge> {
  */
 export type CardPaymentInput = {
   chargeId: string;
+  /** 1 = à vista (paga a cobrança existente); >1 = parcelado (cria payment novo). */
+  installmentCount: number;
   card: {
     holderName: string;
     number: string;
@@ -155,14 +157,23 @@ export interface CardPaymentResult {
   status: AsaasChargeStatus | string;
   value: number;
   card: { last4?: string; brand?: string };
+  /** Nº de parcelas efetivado (1 = à vista). */
+  installmentCount?: number;
+  /** No parcelado: id do payment novo criado. */
+  newPaymentId?: string;
+  /** No parcelado: se a cobrança PIX original foi cancelada com sucesso. */
+  originalCanceled?: boolean;
+  /** Aviso de reconciliação (ex.: original não pôde ser cancelada). */
+  warning?: string;
 }
 
 /**
- * Paga a cobrança `chargeId` com cartão via asaas-proxy
- * (POST /payments/{id}/payWithCreditCard). Nome/CPF/telefone do pagador são
- * resolvidos no servidor pelo chargeId — o cliente só informa e-mail, CEP,
- * número e os dados do cartão.
+ * Paga a cobrança `chargeId` com cartão via asaas-proxy, à vista ou parcelado
+ * (`installmentCount`). 1x paga a própria cobrança
+ * (POST /payments/{id}/payWithCreditCard); >1x cria um payment parcelado novo e
+ * cancela a cobrança PIX original. Nome/CPF/telefone do pagador são resolvidos
+ * no servidor pelo chargeId — o cliente só informa e-mail, CEP, número e cartão.
  */
 export async function payWithCard(input: CardPaymentInput): Promise<CardPaymentResult> {
-  return call('charges.payWithCard', input);
+  return call('charges.payWithCardInstallments', input);
 }
