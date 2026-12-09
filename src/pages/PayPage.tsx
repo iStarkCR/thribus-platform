@@ -248,6 +248,7 @@ function PaymentMethods({ charge }: { charge: AsaasPublicCharge }) {
 function CardCheckoutCard({ charge }: { charge: AsaasPublicCharge }) {
   const [open, setOpen] = useState(false);
   const [email, setEmail] = useState(charge.buyerEmail ?? '');
+  const [phone, setPhone] = useState('');
   const [cep, setCep] = useState('');
   const [address, setAddress] = useState('');
   const [province, setProvince] = useState('');
@@ -287,7 +288,9 @@ function CardCheckoutCard({ charge }: { charge: AsaasPublicCharge }) {
   const submit = async () => {
     setError(null);
     const digits = cep.replace(/\D/g, '');
+    const phoneDigits = phone.replace(/\D/g, '');
     if (!email.trim()) { setError('Informe o e-mail.'); return; }
+    if (phoneDigits.length < 10 || phoneDigits.length > 11) { setError('Informe um telefone válido com DDD.'); return; }
     if (digits.length !== 8) { setError('Informe um CEP válido (8 dígitos).'); return; }
     if (!address.trim() || !province.trim()) { setError('Preencha a rua e o bairro.'); return; }
     if (!number.trim()) { setError('Informe o número do endereço.'); return; }
@@ -298,6 +301,7 @@ function CardCheckoutCard({ charge }: { charge: AsaasPublicCharge }) {
         billingTypes: ['PIX', 'CREDIT_CARD'],
         address: {
           email: email.trim(),
+          phone: phoneDigits,
           postalCode: digits,
           address: address.trim(),
           addressNumber: number.trim(),
@@ -348,18 +352,33 @@ function CardCheckoutCard({ charge }: { charge: AsaasPublicCharge }) {
             já constam na cobrança.
           </p>
 
-          <PayField label="E-mail">
-            <input
-              type="email"
-              inputMode="email"
-              autoComplete="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="voce@email.com"
-              style={inputStyle}
-              className="w-full rounded-xl px-3 py-2.5 text-[13px] outline-none"
-            />
-          </PayField>
+          <div className="grid grid-cols-2 gap-3">
+            <PayField label="E-mail">
+              <input
+                type="email"
+                inputMode="email"
+                autoComplete="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="voce@email.com"
+                style={inputStyle}
+                className="w-full rounded-xl px-3 py-2.5 text-[13px] outline-none"
+              />
+            </PayField>
+            <PayField label="Telefone (DDD)">
+              <input
+                type="tel"
+                inputMode="tel"
+                autoComplete="tel"
+                value={phone}
+                onChange={(e) => setPhone(e.target.value)}
+                placeholder="(11) 99999-9999"
+                maxLength={16}
+                style={inputStyle}
+                className="w-full rounded-xl px-3 py-2.5 text-[13px] outline-none"
+              />
+            </PayField>
+          </div>
 
           <div className="grid grid-cols-2 gap-3">
             <PayField label="CEP">

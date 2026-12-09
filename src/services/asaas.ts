@@ -128,6 +128,7 @@ export async function getPublicCharge(id: string): Promise<AsaasPublicCharge> {
 /** Endereço + contato do pagador coletados no checkout de cartão (/pay/:id). */
 export interface AsaasCheckoutAddress {
   email: string;
+  phone: string;
   postalCode: string;
   address: string;
   addressNumber: string;
