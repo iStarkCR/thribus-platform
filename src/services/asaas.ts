@@ -82,8 +82,23 @@ export interface AsaasPublicCharge {
 async function call<T>(action: string, params: Record<string, unknown> = {}): Promise<T> {
   if (!supabase) throw new Error('Supabase não configurado — Asaas proxy indisponível');
   const { data, error } = await supabase.functions.invoke('asaas-proxy', { body: { action, params } });
-  if (error) throw error;
+  if (error) throw await edgeError(error);
   return data as T;
+}
+
+// supabase-js entrega FunctionsHttpError em status 4xx/5xx com o corpo real
+// (o nosso `{ error }`) dentro de error.context. Sem desembrulhar isto, um
+// bad(...) da edge vira "Edge Function returned a non-2xx status code" e a
+// mensagem útil (ex.: campo de endereço faltando) se perde.
+async function edgeError(error: unknown): Promise<Error> {
+  const ctx = (error as { context?: Response }).context;
+  if (ctx && typeof ctx.json === 'function') {
+    try {
+      const body = await ctx.json();
+      if (body?.error) return new Error(body.error);
+    } catch { /* corpo não-JSON — cai na mensagem padrão */ }
+  }
+  return error instanceof Error ? error : new Error(String(error));
 }
 
 export const asaasConfigured = Boolean(import.meta.env.VITE_SUPABASE_URL);
@@ -108,4 +123,38 @@ export async function refundCharge(chargeId: string, value?: number): Promise<As
 }
 export async function getPublicCharge(id: string): Promise<AsaasPublicCharge> {
   return call('charges.get', { id });
+}
+
+/** Endereço + contato do pagador coletados no checkout de cartão (/pay/:id). */
+export interface AsaasCheckoutAddress {
+  email: string;
+  postalCode: string;
+  address: string;
+  addressNumber: string;
+  province: string;
+}
+
+export interface AsaasCheckout {
+  id: string;
+  link: string;
+  status: string;
+}
+
+/**
+ * Cria um checkout restrito (/v3/checkouts) para uma cobrança existente,
+ * limitando os métodos via `billingTypes` (ex.: ['PIX','CREDIT_CARD'] exclui
+ * boleto). O cartão é tokenizado no ambiente PCI do Asaas (no `link`
+ * retornado) — nunca capturamos número de cartão aqui.
+ *
+ * Valor, vencimento, descrição, nome e CPF/CNPJ do pagador são resolvidos no
+ * servidor a partir do `chargeId`: a PayPage é pública (sem login), então não
+ * confiamos nesses campos vindos do browser. O cliente só informa o que o
+ * servidor não tem — e-mail e endereço.
+ */
+export async function createCheckout(input: {
+  chargeId: string;
+  billingTypes: AsaasBillingType[];
+  address: AsaasCheckoutAddress;
+}): Promise<AsaasCheckout> {
+  return call('checkouts.create', input);
 }

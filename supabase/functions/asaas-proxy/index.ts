@@ -14,6 +14,8 @@
  *   customers.list
  *   charges.list, charges.create, charges.refund
  *   charges.get        — público, read-only (página de pagamento Thribus)
+ *   checkouts.create   — público: cria checkout restrito (billingTypes[]) p/ uma
+ *                        cobrança existente; valor/nome/CPF resolvidos no servidor
  *   subscriptions.list
  */
 
@@ -194,6 +196,71 @@ serve(async (req: Request) => {
           buyerEmail,
           nf,
         });
+      }
+
+      // Checkout restrito por método (POST /v3/checkouts). Diferente de
+      // charges.create (/v3/payments), permite limitar as formas via
+      // billingTypes[] (ex.: ['PIX','CREDIT_CARD'] exclui boleto) e devolve o
+      // link do checkout hospedado pelo Asaas — é lá, no ambiente PCI, que o
+      // cartão é tokenizado. Nunca capturamos número de cartão aqui.
+      //
+      // SEGURANÇA: a página /pay é pública e sem auth. Por isso NÃO confiamos
+      // no browser pra valor/nome/CPF — tudo é resolvido no servidor a partir
+      // do chargeId (valor/vencimento/descrição da própria cobrança + nome/
+      // CPF/telefone do pagador já cadastrado). O cliente só informa o que o
+      // servidor não tem: e-mail e endereço (CEP/rua/número/bairro) exigidos
+      // pelo checkout. Asaas /v3/checkouts só aceita PIX e CREDIT_CARD em
+      // billingTypes — débito é absorvido no fluxo de cartão; não há
+      // DEBIT_CARD/GOOGLE_PAY/APPLE_PAY neste endpoint.
+      case 'checkouts.create': {
+        const chargeId = String(params.chargeId ?? '').trim();
+        if (!chargeId) return bad('checkout: chargeId obrigatório');
+
+        const billingTypes = Array.isArray(params.billingTypes) ? params.billingTypes : [];
+        if (!billingTypes.length) return bad('checkout: billingTypes[] obrigatório');
+
+        // Fonte da verdade no servidor: cobrança + pagador cadastrado.
+        const charge = await asaasCall<AsaasChargeRaw>(`/payments/${chargeId}`);
+        let payer: AsaasCustomerRaw | null = null;
+        try {
+          payer = await asaasCall<AsaasCustomerRaw>(`/customers/${charge.customer}`);
+        } catch (_) { /* segue — a validação abaixo barra se faltar nome/CPF */ }
+
+        const addr = params.address ?? {};
+        const customerData = {
+          name: payer?.name,
+          cpfCnpj: payer?.cpfCnpj,
+          email: (String(addr.email ?? '').trim() || payer?.email) || undefined,
+          phone: payer?.mobilePhone ?? payer?.phone,
+          address: String(addr.address ?? '').trim() || undefined,
+          addressNumber: String(addr.addressNumber ?? '').trim() || undefined,
+          province: String(addr.province ?? '').trim() || undefined,
+          postalCode: String(addr.postalCode ?? '').replace(/\D/g, '') || undefined,
+        };
+
+        const missing = (['name', 'cpfCnpj', 'email', 'address', 'addressNumber', 'province', 'postalCode'] as const)
+          .filter((k) => !customerData[k]);
+        if (missing.length) {
+          const human: Record<string, string> = {
+            name: 'nome', cpfCnpj: 'CPF/CNPJ', email: 'e-mail', address: 'endereço (rua)',
+            addressNumber: 'número', province: 'bairro', postalCode: 'CEP',
+          };
+          return bad(`Faltam dados: ${missing.map((k) => human[k]).join(', ')}.`);
+        }
+
+        const data = await asaasCall<{ id: string; link: string; status: string }>('/checkouts', {
+          method: 'POST',
+          body: JSON.stringify({
+            billingTypes,
+            chargeTypes: ['DETACHED'],
+            minutesToExpire: 60,
+            value: charge.value,
+            dueDate: charge.dueDate,
+            items: [{ description: charge.description || 'Pagamento Thribus Tech', value: charge.value, quantity: 1 }],
+            customerData,
+          }),
+        });
+        return ok({ id: data.id, link: data.link, status: data.status });
       }
 
       case 'charges.refund': {
