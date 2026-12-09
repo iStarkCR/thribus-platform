@@ -60,13 +60,21 @@ interface AsaasChargeRaw {
   billingType: 'PIX' | 'BOLETO' | 'CREDIT_CARD' | 'UNDEFINED';
   status: string; dueDate: string; paymentDate?: string;
   invoiceUrl?: string; bankSlipUrl?: string; invoiceNumber?: string;
-  identificationField?: string; description: string;
+  identificationField?: string; description: string; externalReference?: string;
   fine?: AsaasFee; interest?: AsaasFee; discount?: AsaasDiscount;
 }
 interface AsaasSubscriptionRaw {
   id: string; customer: string; value: number; cycle: string;
   nextDueDate: string; billingType: string; status: string; description: string;
 }
+
+// Opt-in de cartão por cobrança. Asaas /payments não tem campo de metadata
+// livre, então gravamos a flag no `externalReference` (campo nativo, string):
+// quem cria a cobrança decide se ela oferece cartão. Sem esta tag, a PayPage
+// mostra só PIX (comportamento default/pré-opt-in). O marcador é delimitado
+// pra conviver com um externalReference "de verdade" que o chamador já use.
+const CARD_TAG = '::card';
+const cardEnabledFrom = (ref?: string) => (ref ?? '').includes(CARD_TAG);
 
 serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS });
@@ -100,6 +108,16 @@ serve(async (req: Request) => {
       }
 
       case 'charges.create': {
+        // Opt-in de cartão: `allowCard: true` liga o CardCheckoutCard na
+        // PayPage pra esta cobrança (grava a tag ::card no externalReference).
+        // Sem isso, a cobrança nasce só-PIX. Preserva um externalReference que
+        // o chamador já passe (a tag é só anexada).
+        let externalReference: string | undefined =
+          typeof params.externalReference === 'string' ? params.externalReference : undefined;
+        if (params.allowCard) {
+          externalReference = externalReference ? `${externalReference} ${CARD_TAG}` : CARD_TAG;
+        }
+
         const data = await asaasCall<AsaasChargeRaw>('/payments', {
           method: 'POST',
           body: JSON.stringify({
@@ -108,6 +126,7 @@ serve(async (req: Request) => {
             value: params.value,
             dueDate: params.dueDate,
             description: params.description,
+            ...(externalReference ? { externalReference } : {}),
           }),
         });
 
@@ -192,6 +211,9 @@ serve(async (req: Request) => {
           discount: c.discount?.value ?? 0,
           pixQrCode,
           pixCopyPaste,
+          // Cartão só quando a cobrança foi criada com opt-in (tag ::card no
+          // externalReference). Sem isso, PayPage mostra apenas PIX.
+          cardEnabled: cardEnabledFrom(c.externalReference),
           buyerName,
           buyerEmail,
           nf,

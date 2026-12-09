@@ -74,6 +74,8 @@ export interface AsaasPublicCharge {
   discount: number;
   pixQrCode?: string;
   pixCopyPaste?: string;
+  /** Cartão habilitado para ESTA cobrança (opt-in na criação). Sem isso, só PIX. */
+  cardEnabled?: boolean;
   buyerName: string;
   buyerEmail?: string;
   nf?: { status: string; number?: string; pdfUrl?: string; xmlUrl?: string };

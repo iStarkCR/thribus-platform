@@ -232,9 +232,9 @@ function PaymentMethods({ charge }: { charge: AsaasPublicCharge }) {
     <div className="space-y-4">
       {charge.pixCopyPaste && <PixCard charge={charge} />}
       {charge.boletoUrl && <BoletoCard charge={charge} />}
-      {/* Cartão sempre disponível: mesmo cobrança PIX-only ganha opção de
-          cartão on-demand criando um checkout restrito PIX+CREDIT_CARD. */}
-      <CardCheckoutCard charge={charge} />
+      {/* Cartão é opt-in por cobrança (charge.cardEnabled). Sem a flag, a
+          PayPage mostra só PIX — comportamento default. */}
+      {charge.cardEnabled && <CardCheckoutCard charge={charge} />}
     </div>
   );
 }
