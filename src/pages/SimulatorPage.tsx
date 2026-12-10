@@ -1,346 +1,877 @@
-import { useEffect, useRef, useState } from 'react';
 import {
-  Users, Sparkles, Loader2, AlertTriangle, Send, X, Info, Clock,
-  ThumbsUp, ThumbsDown, HelpCircle, Eye, Minus, Play, MessageCircle,
-} from 'lucide-react';
+  useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction,
+} from 'react';
+import { flushSync } from 'react-dom';
+import { useSearchParams } from 'react-router-dom';
 import { clsx } from 'clsx';
 import {
-  runSimulation, listSimulations, getSimulation,
-  chatWithPersona, listPersonaMessages,
-  type Stance, type SimulationResult, type SimulationListItem,
-  type SimulationPersona, type PersonaMessage,
+  AlertTriangle, BarChart3, ChevronDown, Download, FileCode2, FileSpreadsheet, FileText, GitBranch, GitCompare,
+  History, LayoutDashboard, Loader2, MessagesSquare, Plus, RotateCcw, Search, Swords, Users,
+} from 'lucide-react';
+import type { IdeaBrief, Panel, PersonaFilter, SimStatus } from '@/lib/ideaSimModel';
+import { computeMetrics } from '@/lib/ideaSimMetrics';
+import {
+  buildPersonasCsv, buildReportHtml, buildReportMarkdown, downloadFile, exportFileName,
+  type SimulationExportInput,
+} from '@/lib/ideaSimExport';
+import {
+  cancelSimulation, createVersion, getSimulation, listDebates, listQuestions, listSimulations, listVersions,
+  type SimulationListItem, type SimulationResult,
 } from '@/services/ideaSimulator';
+import { getRunState, useSimulationRun } from '@/hooks/useSimulationRun';
+import { useAppStore } from '@/hooks/useAppStore';
+import { IdeaComposer } from '@/components/simulator/IdeaComposer';
+import { RunProgress } from '@/components/simulator/RunProgress';
+import { ResultHeader } from '@/components/simulator/ResultHeader';
+import { OverviewTab } from '@/components/simulator/OverviewTab';
+import { MetricsTab } from '@/components/simulator/MetricsTab';
+import { PersonasTab } from '@/components/simulator/PersonasTab';
+import { QuestionsTab } from '@/components/simulator/QuestionsTab';
+import { DebateTab } from '@/components/simulator/DebateTab';
+import { CompareView } from '@/components/simulator/CompareView';
+import { RecommendationBadge, recommendationTone, toneClasses } from '@/components/simulator/charts';
 
-const STANCE_META: Record<Stance, { label: string; color: string; Icon: typeof ThumbsUp }> = {
-  loves:     { label: 'amou',    color: 'text-semantic-green bg-semantic-green/10 border-semantic-green/30', Icon: ThumbsUp },
-  hates:     { label: 'odiou',   color: 'text-semantic-red bg-semantic-red/10 border-semantic-red/30',       Icon: ThumbsDown },
-  skeptical: { label: 'cético',  color: 'text-semantic-amber bg-semantic-amber/10 border-semantic-amber/30', Icon: HelpCircle },
-  curious:   { label: 'curioso', color: 'text-brand-bright bg-brand/10 border-brand/30',                     Icon: Eye },
-  neutral:   { label: 'neutro',  color: 'text-creme-faint bg-surface-3 border-default',                      Icon: Minus },
+type Tab = 'overview' | 'personas' | 'metrics' | 'debate' | 'questions';
+type ExportFormat = 'md' | 'html' | 'csv';
+interface AskPreset { personaIds: string[]; filter: PersonaFilter }
+
+const TAB_ORDER: Tab[] = ['overview', 'personas', 'metrics', 'debate', 'questions'];
+const RESUMABLE: SimStatus[] = ['pending', 'running', 'synthesizing', 'error', 'canceled'];
+
+const STATUS_META: Record<SimStatus, { label: string; cls: string }> = {
+  draft: { label: 'rascunho', cls: 'chip-muted' },
+  pending: { label: 'pendente', cls: 'chip-muted' },
+  running: { label: 'rodando', cls: 'chip-blue' },
+  synthesizing: { label: 'sintetizando', cls: 'chip-blue' },
+  done: { label: 'concluída', cls: 'chip-green' },
+  error: { label: 'interrompida', cls: 'chip-red' },
+  canceled: { label: 'cancelada', cls: 'chip-amber' },
 };
 
-const DEFAULT_PERSONAS = 28;
+const parseTab = (v: string | null): Tab => (TAB_ORDER.indexOf(v as Tab) >= 0 ? (v as Tab) : 'overview');
 
-export function SimulatorPage() {
-  const [idea, setIdea] = useState('');
-  const [count, setCount] = useState(DEFAULT_PERSONAS);
-  const [running, setRunning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<SimulationResult | null>(null);
-  const [history, setHistory] = useState<SimulationListItem[]>([]);
-  const [chatPersona, setChatPersona] = useState<SimulationPersona | null>(null);
+const toast = (message: string, tone: 'green' | 'amber' | 'red' | 'blue') => useAppStore.getState().addToast(message, tone);
 
-  const loadHistory = () => {
-    listSimulations().then(setHistory).catch(() => { /* silencioso */ });
-  };
-  useEffect(loadHistory, []);
+function errorText(e: unknown): string {
+  const msg = (e as { message?: unknown } | null)?.message;
+  return typeof msg === 'string' && msg ? msg : 'falha inesperada';
+}
 
-  const run = async () => {
-    const text = idea.trim();
-    if (!text || running) return;
-    setRunning(true); setError(null); setResult(null);
-    try {
-      const res = await runSimulation(text, count);
-      setResult(res);
-      loadHistory();
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setRunning(false);
-    }
-  };
+function firstLine(text: string, max = 80): string {
+  const line = text.trim().split('\n')[0] ?? '';
+  return line.length > max ? `${line.slice(0, max - 1).trimEnd()}…` : line;
+}
 
-  const openSimulation = async (id: string) => {
-    setError(null); setResult(null); setRunning(true);
-    try {
-      const res = await getSimulation(id);
-      setResult(res);
-      setIdea(res.ideaText);
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setRunning(false);
-    }
-  };
+function simTitle(s: { title: string | null; ideaText: string; brief?: IdeaBrief | null }): string {
+  return s.title?.trim() || s.brief?.title?.trim() || firstLine(s.ideaText) || 'Simulação sem título';
+}
 
+function fmtElapsed(ms: number): string {
+  const s = Math.max(1, Math.round(ms / 1000));
+  if (s < 60) return `${s} s`;
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return r ? `${m} min ${r} s` : `${m} min`;
+}
+
+function fmtShortDate(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.toLocaleDateString('pt-BR', { day: '2-digit', month: 'short' }).replace('.', '')} · ${d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`;
+}
+
+const fold = (s: string) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+
+// The run lives in a module store and outlives this page (route change), so whatever
+// finishes it reports to the instance mounted now, not to the one that started it.
+interface LivePage {
+  simIdRef: { current: string | null };
+  setSim: Dispatch<SetStateAction<SimulationResult | null>>;
+  reload: () => void;
+}
+let livePage: LivePage | null = null;
+const elapsedBySim: Record<string, number> = {};
+
+/** Updates the mounted page's copy of `full`; true when that sim is the one on screen. */
+function deliverSim(full: SimulationResult): boolean {
+  const page = livePage;
+  if (!page) return false;
+  // The run store re-renders in SyncLane; without flushSync a reset() right after this
+  // commits first and shows one frame of the stale copy (stalled banner / composer).
+  flushSync(() => page.setSim((s) => (s?.id === full.id || page.simIdRef.current === full.id ? full : s)));
+  return page.simIdRef.current === full.id;
+}
+
+function runActive(): boolean {
+  const r = getRunState();
+  return r.phase === 'generating' || r.phase === 'synthesizing';
+}
+
+function otherRunActive(id: string): boolean {
+  return runActive() && getRunState().simulationId !== id;
+}
+
+// Guards double clicks on Retomar while getSimulation is still in flight.
+const resumingIds = new Set<string>();
+
+// ─── UI básica ─────────────────────────────────────────────────────────────
+
+function TabBtn({ active, onClick, icon, label, count }: { active: boolean; onClick: () => void; icon: ReactNode; label: string; count?: number }) {
   return (
-    <>
-      <div className="flex items-center justify-between mb-3">
-        <div className="flex items-center gap-2 text-[15px] font-bold text-creme">
-          <Users size={16} className="text-creme-mute" /> Simulador de Ideias
-          <span className="text-[12px] font-mono font-normal text-creme-faint ml-1">
-            · testa uma ideia com personas sintéticas antes de investir
-          </span>
-        </div>
-      </div>
-
-      <div className="grid grid-cols-[1fr_300px] gap-3">
-        {/* Coluna principal */}
-        <div className="space-y-3">
-          {/* Entrada */}
-          <div className="bg-surface-2 border border-default rounded-[10px] p-4">
-            <label className="text-[11px] uppercase tracking-wider font-bold text-creme-faint">Descreva a ideia</label>
-            <textarea
-              value={idea}
-              onChange={(e) => setIdea(e.target.value)}
-              disabled={running}
-              rows={4}
-              placeholder="Ex: um app que lê sua fatura de energia e sugere quando ligar os eletrodomésticos pra pagar menos..."
-              className="w-full mt-2 px-3 py-2 rounded-lg bg-surface-1 border border-default text-[13px] text-creme placeholder-creme-faint focus:outline-none focus:border-brand resize-y disabled:opacity-50"
-            />
-            <div className="flex items-center gap-3 mt-3 flex-wrap">
-              <label className="flex items-center gap-2 text-[12px] text-creme-mute">
-                Personas:
-                <input
-                  type="number" min={6} max={50} value={count} disabled={running}
-                  onChange={(e) => setCount(Math.max(6, Math.min(50, Number(e.target.value) || DEFAULT_PERSONAS)))}
-                  className="w-16 px-2 py-1 rounded-md bg-surface-1 border border-default text-[12px] text-creme focus:outline-none focus:border-brand"
-                />
-              </label>
-              <button
-                onClick={run}
-                disabled={!idea.trim() || running}
-                className="ml-auto px-4 py-2 rounded-lg bg-brand-dim border border-brand text-creme text-[13px] font-semibold hover:bg-brand transition-all disabled:opacity-50 flex items-center gap-2"
-              >
-                {running ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
-                {running ? 'Simulando...' : 'Rodar simulação'}
-              </button>
-            </div>
-            <div className="mt-3 bg-semantic-amber/10 border border-semantic-amber/30 rounded-md p-2.5 text-[11.5px] text-semantic-amber leading-relaxed flex items-start gap-2">
-              <Info size={13} className="shrink-0 mt-0.5" />
-              São dezenas de personas geradas por <b>UMA IA</b> simulando pontos de vista diferentes — use pra achar ângulos novos, <b>não pra decidir sozinho</b>. Nenhuma dessas vozes é de gente real.
-            </div>
-            {error && (
-              <div className="mt-2 text-[12px] text-semantic-red flex items-start gap-2">
-                <AlertTriangle size={13} className="mt-0.5 shrink-0" /> {error}
-              </div>
-            )}
-          </div>
-
-          {running && !result && (
-            <div className="bg-surface-2 border border-default rounded-[10px] p-8 text-center text-[12.5px] text-creme-faint flex flex-col items-center gap-3">
-              <Loader2 size={22} className="animate-spin text-brand-bright" />
-              Gerando personas e discutindo a ideia... isso leva alguns segundos.
-            </div>
-          )}
-
-          {result && <ResultView result={result} onPersonaClick={setChatPersona} />}
-        </div>
-
-        {/* Histórico */}
-        <div className="bg-surface-2 border border-default rounded-[10px] flex flex-col overflow-hidden h-fit max-h-[calc(100vh-160px)]">
-          <div className="p-3 border-b border-default flex items-center gap-2">
-            <Clock size={13} className="text-creme-mute" />
-            <h3 className="text-[13px] font-bold text-creme">Simulações anteriores</h3>
-          </div>
-          <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
-            {history.length === 0 && (
-              <div className="text-[12px] text-creme-faint text-center py-6">Nenhuma simulação ainda.</div>
-            )}
-            {history.map((h) => (
-              <button
-                key={h.id}
-                onClick={() => openSimulation(h.id)}
-                className={clsx(
-                  'w-full text-left p-2.5 rounded-md border transition-colors',
-                  result?.id === h.id ? 'bg-brand/10 border-brand/40' : 'bg-surface-1 border-default hover:bg-surface-hover/30',
-                )}
-              >
-                <p className="text-[12px] text-creme line-clamp-2 leading-snug">{h.ideaText}</p>
-                <div className="flex items-center gap-2 mt-1.5">
-                  <span className={clsx(
-                    'text-[10px] font-mono px-1.5 py-px rounded-full',
-                    h.status === 'done' ? 'bg-semantic-green/10 text-semantic-green'
-                      : h.status === 'error' ? 'bg-semantic-red/10 text-semantic-red'
-                      : 'bg-surface-3 text-creme-faint',
-                  )}>{h.status}</span>
-                  <span className="text-[10px] font-mono text-creme-faint">{new Date(h.createdAt).toLocaleString('pt-BR')}</span>
-                </div>
-              </button>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      {chatPersona && (
-        <PersonaChat persona={chatPersona} onClose={() => setChatPersona(null)} />
+    <button
+      onClick={onClick}
+      className={clsx(
+        'flex items-center gap-1.5 px-3 py-2 text-[13px] font-semibold transition-colors border-b-2 -mb-px shrink-0',
+        active ? 'text-brand-bright border-brand' : 'text-creme-mute hover:text-creme border-transparent',
       )}
-    </>
+    >
+      {icon} {label}
+      {count !== undefined && (
+        <span className={clsx(
+          'text-[11px] font-mono px-1.5 py-px rounded-full tabular-nums',
+          active ? 'bg-brand/15 text-brand-bright' : 'bg-surface-3 text-creme-faint',
+        )}>
+          {count}
+        </span>
+      )}
+    </button>
   );
 }
 
-function ResultView({ result, onPersonaClick }: { result: SimulationResult; onPersonaClick: (p: SimulationPersona) => void }) {
-  const s = result.summary;
-  return (
-    <>
-      {s && (
-        <div className="bg-surface-2 border border-default rounded-[10px] p-4">
-          <h3 className="text-[13px] font-bold text-creme flex items-center gap-2 mb-2">
-            <Sparkles size={14} className="text-brand-bright" /> Veredito
-          </h3>
-          <p className="text-[13px] text-creme-mute leading-relaxed">{s.verdict}</p>
-          <div className="grid grid-cols-3 gap-3 mt-4">
-            <SummaryList title="Principais objeções" items={s.top_objections} tone="red" />
-            <SummaryList title="Principais elogios" items={s.top_praises} tone="green" />
-            <SummaryList title="Ângulos novos" items={s.new_angles} tone="brand" />
-          </div>
-        </div>
-      )}
-
-      <div className="bg-surface-2 border border-default rounded-[10px] p-4">
-        <h3 className="text-[13px] font-bold text-creme flex items-center gap-2 mb-1">
-          <Users size={14} className="text-brand-bright" /> O que as personas disseram
-          <span className="text-[11px] font-mono font-normal text-creme-faint">({result.personas.length})</span>
-        </h3>
-        <p className="text-[11px] text-creme-faint mb-3">Clique numa pessoa pra conversar 1:1 com ela.</p>
-        <div className="grid grid-cols-2 gap-2.5">
-          {result.personas.map((p) => {
-            const meta = STANCE_META[p.stance];
-            const StanceIcon = meta.Icon;
-            return (
-              <button
-                key={p.id}
-                onClick={() => onPersonaClick(p)}
-                className="text-left bg-surface-1 border border-default rounded-xl p-3 hover:border-brand/50 transition-colors group"
-              >
-                <div className="flex items-center gap-2 mb-1.5">
-                  <span className="text-[12.5px] font-bold text-creme">{p.name}</span>
-                  <span className={clsx('text-[10px] font-mono px-1.5 py-px rounded-full border inline-flex items-center gap-1', meta.color)}>
-                    <StanceIcon size={9} /> {meta.label}
-                  </span>
-                  <MessageCircle size={12} className="ml-auto text-creme-faint opacity-0 group-hover:opacity-100 transition-opacity" />
-                </div>
-                {p.bio && <p className="text-[10.5px] text-creme-faint mb-1.5 leading-snug">{p.bio}</p>}
-                {p.reactionText && (
-                  <p className="text-[12.5px] text-creme-mute leading-relaxed italic">"{p.reactionText}"</p>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-    </>
-  );
-}
-
-function SummaryList({ title, items, tone }: { title: string; items: string[]; tone: 'red' | 'green' | 'brand' }) {
-  const dot = tone === 'red' ? 'bg-semantic-red' : tone === 'green' ? 'bg-semantic-green' : 'bg-brand-bright';
-  return (
-    <div className="bg-surface-1 border border-default rounded-md p-3">
-      <h4 className="text-[10.5px] uppercase tracking-wider font-bold text-creme-faint mb-2">{title}</h4>
-      {(!items || items.length === 0) ? (
-        <p className="text-[11px] text-creme-faint">—</p>
-      ) : (
-        <ul className="space-y-1.5">
-          {items.map((it, i) => (
-            <li key={i} className="text-[12px] text-creme-mute leading-snug flex items-start gap-2">
-              <span className={clsx('w-1.5 h-1.5 rounded-full mt-1.5 shrink-0', dot)} />
-              {it}
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
-  );
-}
-
-interface ChatLine { role: 'user' | 'assistant'; content: string; error?: boolean }
-
-function PersonaChat({ persona, onClose }: { persona: SimulationPersona; onClose: () => void }) {
-  const [messages, setMessages] = useState<ChatLine[]>([]);
-  const [input, setInput] = useState('');
-  const [sending, setSending] = useState(false);
-  const [loadingHistory, setLoadingHistory] = useState(true);
-  const endRef = useRef<HTMLDivElement>(null);
-  const meta = STANCE_META[persona.stance];
+function Menu({ label, icon, width = 260, busy, accent, onOpen, children }: {
+  label: string;
+  icon: ReactNode;
+  width?: number;
+  busy?: boolean;
+  accent?: boolean;
+  onOpen?: () => void;
+  children: (close: () => void) => ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    let alive = true;
-    listPersonaMessages(persona.id)
-      .then((h: PersonaMessage[]) => { if (alive) setMessages(h.map((m) => ({ role: m.role, content: m.content }))); })
-      .catch(() => { /* histórico vazio ok */ })
-      .finally(() => alive && setLoadingHistory(false));
-    return () => { alive = false; };
-  }, [persona.id]);
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false);
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
 
-  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, sending]);
-
-  const send = async () => {
-    const text = input.trim();
-    if (!text || sending) return;
-    setMessages((m) => [...m, { role: 'user', content: text }]);
-    setInput(''); setSending(true);
-    try {
-      const reply = await chatWithPersona(persona.id, text);
-      setMessages((m) => [...m, { role: 'assistant', content: reply }]);
-    } catch (e) {
-      setMessages((m) => [...m, { role: 'assistant', content: `Falha: ${(e as Error).message}`, error: true }]);
-    } finally {
-      setSending(false);
-    }
+  const toggle = () => {
+    if (!open) onOpen?.();
+    setOpen(!open);
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4" onClick={onClose}>
-      <div
-        className="bg-surface-2 border border-default rounded-[12px] w-full max-w-lg h-[70vh] flex flex-col overflow-hidden shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
+    <div ref={ref} className="relative">
+      <button
+        onClick={toggle}
+        aria-expanded={open}
+        className={clsx('btn', accent ? 'btn-accent' : 'btn-ghost', open && !accent && 'border-hover text-creme bg-surface-4')}
       >
-        <div className="p-3 border-b border-default flex items-center gap-2">
-          <span className="text-[13px] font-bold text-creme">{persona.name}</span>
-          <span className={clsx('text-[10px] font-mono px-1.5 py-px rounded-full border inline-flex items-center gap-1', meta.color)}>
-            <meta.Icon size={9} /> {meta.label}
-          </span>
-          <button onClick={onClose} className="ml-auto p-1 rounded-md text-creme-faint hover:text-creme hover:bg-surface-3 transition-colors">
-            <X size={15} />
-          </button>
+        {busy ? <Loader2 size={13} className="animate-spin" /> : icon}
+        {label}
+        <ChevronDown size={12} className={clsx('opacity-60 transition-transform', open && 'rotate-180')} />
+      </button>
+      {open && (
+        <div
+          className="absolute right-0 top-[calc(100%+6px)] z-50 bg-surface-1 border border-hover rounded-xl shadow-pop overflow-hidden animate-modal-in"
+          style={{ width, maxWidth: 'calc(100vw - 32px)' }}
+        >
+          {children(() => setOpen(false))}
         </div>
-        {persona.bio && <div className="px-3 py-2 border-b border-default text-[11px] text-creme-faint">{persona.bio}</div>}
+      )}
+    </div>
+  );
+}
 
-        <div className="flex-1 overflow-y-auto p-4 space-y-3">
-          {loadingHistory ? (
-            <div className="text-[12px] text-creme-faint inline-flex items-center gap-2"><Loader2 size={12} className="animate-spin" /> carregando...</div>
-          ) : messages.length === 0 && (
-            <div className="text-[12px] text-creme-faint text-center mt-6 leading-relaxed">
-              Converse com {persona.name} sobre a ideia. Pergunte por que reagiu assim, o que mudaria de opinião, quanto pagaria...
+function MenuItem({ icon, label, sub, onClick, disabled }: { icon: ReactNode; label: string; sub?: string; onClick: () => void; disabled?: boolean }) {
+  return (
+    <button
+      onClick={onClick}
+      disabled={disabled}
+      className={clsx(
+        'w-full px-3 py-2.5 flex items-start gap-2.5 text-left transition-colors',
+        disabled ? 'opacity-45 cursor-not-allowed' : 'hover:bg-surface-hover',
+      )}
+    >
+      <span className="mt-0.5 text-creme-mute shrink-0">{icon}</span>
+      <span className="min-w-0 flex-1">
+        <span className="block text-[12.5px] font-semibold text-creme">{label}</span>
+        {sub && <span className="block text-[11px] text-creme-faint mt-0.5 leading-snug">{sub}</span>}
+      </span>
+    </button>
+  );
+}
+
+function ScoreValue({ item }: { item: SimulationListItem }) {
+  if (item.score == null) {
+    return <span className="text-[11px] font-mono text-creme-faint">{item.status === 'done' ? 'legado' : '—'}</span>;
+  }
+  const t = toneClasses(recommendationTone(item.recommendation));
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <span className={clsx('text-[11.5px] font-mono font-bold tabular-nums px-1.5 py-px rounded-md border', t.text, t.soft, t.border)}>
+        {Math.round(item.score)}
+      </span>
+      <RecommendationBadge value={item.recommendation} size="sm" />
+    </span>
+  );
+}
+
+// ─── Histórico ─────────────────────────────────────────────────────────────
+
+interface HistoryGroup { key: string; title: string; latest: string; items: SimulationListItem[] }
+
+function groupHistory(items: SimulationListItem[]): HistoryGroup[] {
+  const byRoot = new Map<string, SimulationListItem[]>();
+  for (const it of items) {
+    const key = it.rootId ?? it.id;
+    const list = byRoot.get(key);
+    if (list) list.push(it);
+    else byRoot.set(key, [it]);
+  }
+  const groups: HistoryGroup[] = [];
+  byRoot.forEach((list, key) => {
+    list.sort((x, y) => y.version - x.version || y.createdAt.localeCompare(x.createdAt));
+    const latest = list.reduce((m, it) => (it.createdAt > m ? it.createdAt : m), '');
+    groups.push({ key, title: simTitle(list[0]), latest, items: list });
+  });
+  return groups.sort((x, y) => y.latest.localeCompare(x.latest));
+}
+
+function HistoryMenu({ currentId, onOpen }: { currentId: string | null; onOpen: (id: string) => void }) {
+  const [items, setItems] = useState<SimulationListItem[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
+
+  const load = () => {
+    setError(null);
+    listSimulations().then(setItems).catch((e) => setError(errorText(e)));
+  };
+
+  const groups = useMemo(() => {
+    const all = groupHistory(items ?? []);
+    const q = fold(query.trim());
+    if (!q) return all;
+    return all.filter((g) => g.items.some((it) => fold(`${it.title ?? ''} ${it.ideaText}`).indexOf(q) >= 0));
+  }, [items, query]);
+
+  return (
+    <Menu label="Histórico" icon={<History size={13} />} width={420} onOpen={load}>
+      {(close) => (
+        <div className="flex flex-col max-h-[70vh]">
+          <div className="px-3 pt-3 pb-2.5 border-b border-default">
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-[13px] font-bold text-creme">Simulações</span>
+              {items && <span className="text-[11px] font-mono text-creme-faint tabular-nums">{items.length}</span>}
             </div>
-          )}
-          {messages.map((m, i) => (
-            <div key={i} className={clsx('flex', m.role === 'user' ? 'justify-end' : 'justify-start')}>
-              <div className={clsx(
-                'max-w-[80%] p-3 rounded-2xl text-[13px] leading-relaxed whitespace-pre-wrap',
-                m.role === 'user' ? 'bg-brand/20 text-creme'
-                  : m.error ? 'bg-semantic-red/10 border border-semantic-red/40 text-semantic-red'
-                  : 'bg-surface-1 border border-default text-creme-mute',
-              )}>
-                {m.content}
+            <div className="relative">
+              <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-creme-faint pointer-events-none" />
+              <input
+                autoFocus
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Buscar ideia…"
+                className="input !py-1.5 !pl-8 !text-[12.5px] !rounded-md"
+              />
+            </div>
+          </div>
+          <div className="flex-1 overflow-y-auto py-1">
+            {error ? (
+              <div className="px-4 py-6 text-[12px] text-semantic-red flex items-start gap-2">
+                <AlertTriangle size={13} className="mt-0.5 shrink-0" /> {error}
               </div>
-            </div>
-          ))}
-          {sending && (
-            <div className="flex justify-start">
-              <div className="max-w-[80%] p-3 rounded-2xl text-[13px] bg-surface-1 border border-default text-creme-faint inline-flex items-center gap-2">
-                <Loader2 size={13} className="animate-spin" /> {persona.name} está respondendo...
+            ) : !items ? (
+              <div className="px-4 py-6 text-[12px] text-creme-faint flex items-center gap-2">
+                <Loader2 size={13} className="animate-spin" /> carregando…
               </div>
-            </div>
-          )}
-          <div ref={endRef} />
+            ) : groups.length === 0 ? (
+              <div className="px-4 py-6 text-[12px] text-creme-faint text-center">
+                {items.length ? 'Nada encontrado.' : 'Nenhuma simulação ainda.'}
+              </div>
+            ) : (
+              groups.map((g, gi) => (
+                <div key={g.key} className={clsx('px-2 py-2', gi > 0 && 'border-t border-default')}>
+                  <div className="px-1.5 pb-1 flex items-center gap-2">
+                    <span className="flex-1 min-w-0 text-[12.5px] font-semibold text-creme truncate">{g.title}</span>
+                    {g.items.length > 1 && (
+                      <span className="text-[10.5px] font-mono text-creme-faint shrink-0">{g.items.length} versões</span>
+                    )}
+                  </div>
+                  {g.items.map((it) => (
+                    <button
+                      key={it.id}
+                      onClick={() => { close(); onOpen(it.id); }}
+                      className={clsx(
+                        'w-full flex items-center gap-2.5 px-1.5 py-1.5 rounded-lg text-left transition-colors',
+                        it.id === currentId ? 'bg-brand/10' : 'hover:bg-surface-hover',
+                      )}
+                    >
+                      <span className={clsx('w-7 shrink-0 text-[11px] font-mono font-bold', it.id === currentId ? 'text-brand-bright' : 'text-creme-mute')}>
+                        v{it.version}
+                      </span>
+                      <ScoreValue item={it} />
+                      <span className="text-[11px] text-creme-faint tabular-nums truncate">{fmtShortDate(it.createdAt)}</span>
+                      {it.status !== 'done' && (
+                        <span className={clsx('chip !text-[10.5px] ml-auto shrink-0', STATUS_META[it.status].cls)}>
+                          {STATUS_META[it.status].label}
+                        </span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              ))
+            )}
+          </div>
         </div>
+      )}
+    </Menu>
+  );
+}
 
-        <div className="p-3 border-t border-default flex items-center gap-2">
-          <input
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && send()}
-            disabled={sending}
-            placeholder={`Pergunte algo pra ${persona.name}...`}
-            className="flex-1 px-3 py-2 rounded-lg bg-surface-1 border border-default text-[13px] text-creme placeholder-creme-faint focus:outline-none focus:border-brand disabled:opacity-50"
-          />
-          <button onClick={send} disabled={sending} className="p-2 rounded-lg bg-brand-dim border border-brand text-creme hover:bg-brand transition-all disabled:opacity-50">
-            {sending ? <Loader2 size={14} className="animate-spin" /> : <Send size={14} />}
-          </button>
+// ─── Estados de carregamento ───────────────────────────────────────────────
+
+function LoadingSkeleton() {
+  return (
+    <div className="space-y-3" aria-busy>
+      <div className="card p-5">
+        <div className="h-2.5 w-32 rounded-full bg-surface-3 animate-pulse" />
+        <div className="mt-3 h-5 w-2/5 rounded-full bg-surface-3 animate-pulse" />
+        <div className="mt-2.5 h-3 w-3/5 rounded-full bg-surface-3/70 animate-pulse" />
+        <div className="mt-4 flex gap-2">
+          {[0, 1, 2].map((i) => <div key={i} className="h-6 w-24 rounded-full bg-surface-3/70 animate-pulse" />)}
         </div>
       </div>
+      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
+        {[0, 1, 2, 3, 4, 5].map((i) => <div key={i} className="card h-[104px] animate-pulse" />)}
+      </div>
     </div>
+  );
+}
+
+function ErrorState({ title, message, onRetry, onBack, backLabel }: { title: string; message: string; onRetry: () => void; onBack: () => void; backLabel: string }) {
+  return (
+    <div className="card max-w-[520px] mx-auto mt-8 p-8 flex flex-col items-center text-center gap-3">
+      <div className="w-11 h-11 rounded-xl bg-semantic-red/10 border border-semantic-red/30 text-semantic-red flex items-center justify-center">
+        <AlertTriangle size={18} />
+      </div>
+      <div className="text-[14px] font-bold text-creme">{title}</div>
+      <p className="text-[12.5px] text-creme-mute leading-relaxed">{message}</p>
+      <div className="flex items-center gap-2 mt-1">
+        <button className="btn btn-ghost" onClick={onRetry}><RotateCcw size={13} /> Tentar de novo</button>
+        <button className="btn btn-accent" onClick={onBack}>{backLabel}</button>
+      </div>
+    </div>
+  );
+}
+
+// ─── Página ────────────────────────────────────────────────────────────────
+
+export function SimulatorPage() {
+  const [params, setParams] = useSearchParams();
+  const simId = params.get('sim');
+  const tab = parseTab(params.get('tab'));
+  const compareParam = params.get('compare');
+  const compareId = compareParam && compareParam !== simId ? compareParam : null;
+  const focusPersonaId = params.get('persona');
+  const composing = !simId || params.get('new') === '1';
+
+  const { state: run, start, resume, cancel, reset } = useSimulationRun();
+  const [sim, setSim] = useState<SimulationResult | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+  const [other, setOther] = useState<SimulationResult | null>(null);
+  const [otherError, setOtherError] = useState<string | null>(null);
+  const [versions, setVersions] = useState<SimulationListItem[]>([]);
+  const [counts, setCounts] = useState<{ simId: string; questions: number; debates: number } | null>(null);
+  const [preset, setPreset] = useState<AskPreset | null>(null);
+  const [visited, setVisited] = useState<Tab[]>([tab]);
+  const [composerKey, setComposerKey] = useState(0);
+  const [creatingVersion, setCreatingVersion] = useState(false);
+  const [exporting, setExporting] = useState<ExportFormat | null>(null);
+  const simIdRef = useRef(simId);
+  simIdRef.current = simId;
+
+  useEffect(() => {
+    const page: LivePage = { simIdRef, setSim, reload: () => setReloadKey((k) => k + 1) };
+    livePage = page;
+    return () => { if (livePage === page) livePage = null; };
+  }, []);
+
+  const current = sim && sim.id === simId ? sim : null;
+  const metrics = useMemo(
+    () => (current ? computeMetrics(current.personas, current.brief, current.panel?.config.segments) : null),
+    [current],
+  );
+
+  const go = useCallback((patch: Record<string, string | null>, replace = false) => {
+    setParams((prev) => {
+      const next = new URLSearchParams(prev);
+      for (const key of Object.keys(patch)) {
+        const value = patch[key];
+        if (value == null) next.delete(key);
+        else next.set(key, value);
+      }
+      return next;
+    }, { replace });
+  }, [setParams]);
+
+  const openSim = useCallback((id: string) => {
+    go({ sim: id, tab: null, compare: null, persona: null, new: null });
+  }, [go]);
+
+  const newIdea = useCallback(() => {
+    go({ sim: null, tab: null, compare: null, persona: null, new: '1' });
+    setComposerKey((k) => k + 1);
+  }, [go]);
+
+  // ─── Carregamento ──────────────────────────────────────────────────────
+
+  useEffect(() => {
+    setLoadError(null);
+    if (!simId) return;
+    let alive = true;
+    getSimulation(simId)
+      .then((s) => { if (alive) setSim(s); })
+      .catch((e) => { if (alive) setLoadError(errorText(e)); });
+    return () => { alive = false; };
+  }, [simId, reloadKey]);
+
+  useEffect(() => {
+    setVisited([]);
+    setPreset(null);
+  }, [simId]);
+
+  useEffect(() => {
+    setVisited((v) => (v.indexOf(tab) >= 0 ? v : v.concat(tab)));
+  }, [tab, simId]);
+
+  const rootId = current ? current.rootId ?? current.id : null;
+  const currentStatus = current?.status ?? null;
+  useEffect(() => {
+    if (!rootId) {
+      setVersions([]);
+      return;
+    }
+    let alive = true;
+    listVersions(rootId)
+      .then((v) => { if (alive) setVersions(v); })
+      .catch(() => { if (alive) setVersions([]); });
+    return () => { alive = false; };
+  }, [rootId, currentStatus]);
+
+  const currentId = current?.id ?? null;
+  useEffect(() => {
+    if (!currentId || currentStatus !== 'done') return;
+    let alive = true;
+    Promise.all([listQuestions(currentId), listDebates(currentId)])
+      .then(([q, d]) => { if (alive) setCounts({ simId: currentId, questions: q.length, debates: d.length }); })
+      .catch(() => undefined);
+    return () => { alive = false; };
+  }, [currentId, currentStatus, tab]);
+
+  useEffect(() => {
+    setOtherError(null);
+    if (!compareId) {
+      setOther(null);
+      return;
+    }
+    let alive = true;
+    getSimulation(compareId)
+      .then((s) => { if (alive) setOther(s); })
+      .catch((e) => { if (alive) setOtherError(errorText(e)); });
+    return () => { alive = false; };
+  }, [compareId, reloadKey]);
+
+  // ─── Execução ──────────────────────────────────────────────────────────
+
+  // Only module state from here on: this may run after the page that started the run unmounted.
+  const finishRun = useCallback(async (id: string) => {
+    const r = getRunState();
+    if (r.simulationId === id && r.phase === 'done') elapsedBySim[id] = r.elapsedMs;
+    try {
+      const full = await getSimulation(id);
+      if (!deliverSim(full)) toast(`Simulação concluída: ${simTitle(full)}`, 'green');
+    } catch (e) {
+      toast(`A simulação terminou, mas o resultado não carregou: ${errorText(e)}`, 'red');
+      if (livePage?.simIdRef.current === id) livePage.reload();
+    } finally {
+      const now = getRunState();
+      if (now.simulationId === id && now.phase === 'done') reset();
+    }
+  }, [reset]);
+
+  const handleRun = useCallback(async ({ simulationId, brief, panel }: { simulationId: string; brief: IdeaBrief; panel: Panel }) => {
+    go({ sim: simulationId, tab: null, compare: null, persona: null, new: null });
+    const summary = await start(simulationId, panel, brief);
+    if (summary) await finishRun(simulationId);
+  }, [go, start, finishRun]);
+
+  const handleResume = useCallback(async (id: string) => {
+    const busyMsg = 'Já tem uma simulação rodando. Espere terminar ou cancele antes de retomar outra.';
+    if (otherRunActive(id)) {
+      toast(busyMsg, 'amber');
+      return;
+    }
+    if (resumingIds.has(id) || (runActive() && getRunState().simulationId === id)) return;
+    resumingIds.add(id);
+    try {
+      const fresh = await getSimulation(id);
+      deliverSim(fresh);
+      // Finished meanwhile (e.g. the synthesis completed after a cancel): show it, don't re-finalize.
+      if (fresh.status === 'done') {
+        const r = getRunState();
+        if (r.simulationId === id && r.phase !== 'generating' && r.phase !== 'synthesizing') reset();
+        return;
+      }
+      if (otherRunActive(id)) {
+        toast(busyMsg, 'amber');
+        return;
+      }
+      const summary = await resume(fresh);
+      if (summary) await finishRun(id);
+    } catch (e) {
+      toast(`Não consegui retomar: ${errorText(e)}`, 'red');
+    } finally {
+      resumingIds.delete(id);
+    }
+  }, [resume, reset, finishRun]);
+
+  const cancelStale = useCallback(async (id: string) => {
+    try {
+      await cancelSimulation(id);
+      livePage?.reload();
+    } catch (e) {
+      toast(`Não consegui cancelar: ${errorText(e)}`, 'red');
+    }
+  }, []);
+
+  // ─── Ações do resultado ────────────────────────────────────────────────
+
+  const handleNewVersion = async () => {
+    if (!current || creatingVersion) return;
+    setCreatingVersion(true);
+    try {
+      openSim(await createVersion(current));
+    } catch (e) {
+      toast(`Não consegui criar a nova versão: ${errorText(e)}`, 'red');
+    } finally {
+      setCreatingVersion(false);
+    }
+  };
+
+  const handleExport = async (format: ExportFormat) => {
+    if (!current || !metrics || exporting) return;
+    setExporting(format);
+    const title = simTitle(current);
+    const segments = current.panel?.config.segments ?? [];
+    try {
+      if (format === 'csv') {
+        downloadFile(exportFileName(title, 'csv'), buildPersonasCsv(current.personas, segments), 'text/csv;charset=utf-8');
+      } else {
+        const [questions, debates] = await Promise.all([listQuestions(current.id), listDebates(current.id)]);
+        const input: SimulationExportInput = {
+          title,
+          ideaText: current.ideaText,
+          brief: current.brief,
+          summary: current.summary,
+          metrics,
+          personas: current.personas,
+          segments,
+          materials: current.materials,
+          materialReview: current.materialReview,
+          costUsd: current.costUsd,
+          createdAt: current.createdAt,
+          version: current.version,
+          questions,
+          debates,
+        };
+        if (format === 'md') downloadFile(exportFileName(title, 'md'), buildReportMarkdown(input), 'text/markdown;charset=utf-8');
+        else downloadFile(exportFileName(title, 'html'), buildReportHtml(input), 'text/html;charset=utf-8');
+      }
+    } catch (e) {
+      toast(`Falha ao exportar: ${errorText(e)}`, 'red');
+    } finally {
+      setExporting(null);
+    }
+  };
+
+  const handleAskGroup = useCallback((personaIds: string[], filter: PersonaFilter) => {
+    setPreset({ personaIds, filter });
+    go({ tab: 'questions' });
+  }, [go]);
+
+  const consumePreset = useCallback(() => setPreset(null), []);
+
+  const composerInitial = useMemo(() => {
+    if (!current || current.status !== 'draft' || !current.brief) return null;
+    return {
+      simulationId: current.id,
+      ideaText: current.ideaText,
+      brief: current.brief,
+      panel: current.panel,
+      materials: current.materials ?? [],
+      materialReview: current.materialReview,
+      version: current.version,
+    };
+  }, [current]);
+
+  // ─── Vista ─────────────────────────────────────────────────────────────
+
+  const running = run.phase === 'generating' || run.phase === 'synthesizing';
+  const localRun = !composing && run.simulationId === simId && run.phase !== 'idle';
+  const runningElsewhere = running && run.simulationId !== simId;
+
+  const progressTitle = current ? (
+    <div className="mx-auto max-w-[1180px] mb-3 flex items-center gap-2 min-w-0">
+      <span className="text-[11px] font-mono font-bold text-creme-faint shrink-0">v{current.version}</span>
+      <span className="text-[13px] font-semibold text-creme-mute truncate">{simTitle(current)}</span>
+    </div>
+  ) : null;
+
+  let body: ReactNode;
+  if (composing) {
+    body = <IdeaComposer key={`new-${composerKey}`} initial={null} onRun={handleRun} busy={runningElsewhere} />;
+  } else if (localRun) {
+    body = (
+      <>
+        {progressTitle}
+        <RunProgress
+          total={run.total}
+          done={run.done}
+          doneAtStart={run.doneAtStart}
+          personas={run.personas}
+          phase={run.phase === 'done' || run.phase === 'idle' ? 'synthesizing' : run.phase}
+          error={run.error}
+          failedCount={run.failedSlots.length}
+          elapsedMs={run.elapsedMs}
+          onCancel={cancel}
+          onResume={() => { void handleResume(run.simulationId as string); }}
+        />
+      </>
+    );
+  } else if (loadError) {
+    body = (
+      <ErrorState
+        title="Não consegui abrir esta simulação"
+        message={loadError}
+        onRetry={() => setReloadKey((k) => k + 1)}
+        onBack={newIdea}
+        backLabel="Nova ideia"
+      />
+    );
+  } else if (!current || !metrics) {
+    body = <LoadingSkeleton />;
+  } else if (current.status === 'draft') {
+    body = <IdeaComposer key={`draft-${current.id}`} initial={composerInitial} onRun={handleRun} busy={runningElsewhere} />;
+  } else if (current.panel && RESUMABLE.indexOf(current.status) >= 0) {
+    const total = current.panel.slots.length;
+    const ready = current.personas.filter((p) => p.slotNo != null).length;
+    const stalled = current.status !== 'error' && current.status !== 'canceled';
+    body = (
+      <>
+        {progressTitle}
+        <RunProgress
+          total={total}
+          done={ready}
+          doneAtStart={0}
+          personas={current.personas}
+          phase={current.status === 'canceled' ? 'canceled' : 'error'}
+          error={stalled
+            ? 'A execução não está ativa nesta aba: a página foi fechada ou recarregada no meio, ou ela está rodando em outra aba.'
+            : current.error}
+          failedCount={Math.max(0, total - ready)}
+          elapsedMs={0}
+          onCancel={() => undefined}
+          onResume={() => { void handleResume(current.id); }}
+          onDiscard={stalled ? () => { void cancelStale(current.id); } : undefined}
+        />
+      </>
+    );
+  } else if (compareId) {
+    if (otherError) {
+      body = (
+        <ErrorState
+          title="Não consegui abrir a versão pra comparar"
+          message={otherError}
+          onRetry={() => setReloadKey((k) => k + 1)}
+          onBack={() => go({ compare: null })}
+          backLabel="Voltar ao resultado"
+        />
+      );
+    } else if (!other || other.id !== compareId) {
+      body = <LoadingSkeleton />;
+    } else {
+      const otherFirst = (other.version - current.version || Date.parse(other.createdAt) - Date.parse(current.createdAt)) < 0;
+      body = (
+        <CompareView
+          a={otherFirst ? other : current}
+          b={otherFirst ? current : other}
+          onClose={() => go({ compare: null })}
+        />
+      );
+    }
+  } else {
+    const segments = current.panel?.config.segments ?? [];
+    const countsFor = counts && counts.simId === current.id ? counts : null;
+    const elapsed = elapsedBySim[current.id];
+    const compareOptions = versions.filter((v) => v.id !== current.id);
+
+    const actions = (
+      <>
+        <button
+          onClick={handleNewVersion}
+          disabled={!current.brief || creatingVersion}
+          title={current.brief ? 'Clona ficha, painel e material pra você ajustar e rodar de novo' : 'Simulação v1: comece uma nova ideia'}
+          className="btn btn-ghost disabled:opacity-50 disabled:cursor-not-allowed"
+        >
+          {creatingVersion ? <Loader2 size={13} className="animate-spin" /> : <GitBranch size={13} />}
+          Nova versão
+        </button>
+        {versions.length >= 2 && compareOptions.length > 0 && (
+          <Menu label="Comparar" icon={<GitCompare size={13} />} width={300}>
+            {(close) => (
+              <div className="py-1">
+                <div className="px-3 pt-2 pb-1.5 text-[10.5px] uppercase tracking-wider font-bold text-creme-faint">
+                  Comparar v{current.version} com
+                </div>
+                {compareOptions.map((v) => (
+                  <MenuItem
+                    key={v.id}
+                    icon={<span className="text-[11px] font-mono font-bold">v{v.version}</span>}
+                    label={v.score != null ? `Score ${Math.round(v.score)}` : STATUS_META[v.status].label}
+                    sub={`${fmtShortDate(v.createdAt)}${v.status !== 'done' ? ' · ainda sem resultado' : ''}`}
+                    disabled={v.status !== 'done'}
+                    onClick={() => { close(); go({ compare: v.id }); }}
+                  />
+                ))}
+              </div>
+            )}
+          </Menu>
+        )}
+        <Menu label="Exportar" icon={<Download size={13} />} width={290} busy={exporting !== null}>
+          {(close) => (
+            <div className="py-1">
+              <MenuItem
+                icon={<FileCode2 size={14} />}
+                label="Relatório HTML"
+                sub="Pronto pra abrir no navegador ou salvar em PDF"
+                onClick={() => { close(); void handleExport('html'); }}
+              />
+              <MenuItem
+                icon={<FileText size={14} />}
+                label="Relatório Markdown"
+                sub="Pra colar em docs, Notion ou no chat"
+                onClick={() => { close(); void handleExport('md'); }}
+              />
+              <MenuItem
+                icon={<FileSpreadsheet size={14} />}
+                label="Personas em CSV"
+                sub={`${current.personas.length} linhas, abre no Excel`}
+                onClick={() => { close(); void handleExport('csv'); }}
+              />
+            </div>
+          )}
+        </Menu>
+      </>
+    );
+
+    const tabDefs: { id: Tab; label: string; icon: ReactNode; count?: number }[] = [
+      { id: 'overview', label: 'Visão geral', icon: <LayoutDashboard size={13} /> },
+      { id: 'personas', label: 'Personas', icon: <Users size={13} />, count: current.personas.length },
+      { id: 'metrics', label: 'Métricas', icon: <BarChart3 size={13} /> },
+      { id: 'debate', label: 'Debate', icon: <Swords size={13} />, count: countsFor?.debates || undefined },
+      { id: 'questions', label: 'Perguntas', icon: <MessagesSquare size={13} />, count: countsFor?.questions || undefined },
+    ];
+
+    const renderTab = (t: Tab): ReactNode => {
+      switch (t) {
+        case 'overview': return <OverviewTab sim={current} metrics={metrics} />;
+        case 'personas': return (
+          <PersonasTab
+            sim={current}
+            personas={current.personas}
+            segments={segments}
+            onAskGroup={handleAskGroup}
+            focusPersonaId={focusPersonaId}
+          />
+        );
+        case 'metrics': return <MetricsTab sim={current} metrics={metrics} />;
+        case 'debate': return <DebateTab sim={current} personas={current.personas} />;
+        case 'questions': return (
+          <QuestionsTab sim={current} personas={current.personas} preset={preset} onPresetConsumed={consumePreset} />
+        );
+      }
+    };
+
+    body = (
+      <div className="space-y-4">
+        <ResultHeader
+          sim={current}
+          metrics={metrics}
+          elapsedLabel={elapsed != null ? fmtElapsed(elapsed) : undefined}
+          actions={actions}
+        />
+        <div className="flex items-center gap-1 border-b border-default overflow-x-auto">
+          {tabDefs.map((t) => (
+            <TabBtn
+              key={t.id}
+              active={tab === t.id}
+              onClick={() => go({ tab: t.id === 'overview' ? null : t.id, persona: null }, true)}
+              icon={t.icon}
+              label={t.label}
+              count={t.count}
+            />
+          ))}
+        </div>
+        {TAB_ORDER.filter((t) => visited.indexOf(t) >= 0).map((t) => (
+          <div key={`${current.id}-${t}`} className={t === tab ? 'page-enter' : 'hidden'}>
+            {renderTab(t)}
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <div className="flex items-center justify-between gap-3 mb-4 flex-wrap">
+        <div className="flex items-center gap-2 text-[15px] font-bold text-creme min-w-0">
+          <Users size={16} className="text-creme-mute shrink-0" /> Simulador de Ideias
+          <span className="hidden md:inline text-[12px] font-mono font-normal text-creme-faint ml-1 truncate">
+            · teste uma ideia com um painel de personas sintéticas antes de investir
+          </span>
+        </div>
+        <div className="flex items-center gap-2">
+          <button onClick={newIdea} className={clsx('btn', composing ? 'btn-ghost' : 'btn-accent')}>
+            <Plus size={13} /> Nova ideia
+          </button>
+          <HistoryMenu currentId={composing ? null : simId} onOpen={openSim} />
+        </div>
+      </div>
+
+      {runningElsewhere && run.simulationId && (
+        <button
+          onClick={() => openSim(run.simulationId as string)}
+          className="w-full mb-4 flex items-center gap-2.5 rounded-xl border border-semantic-blue/30 bg-semantic-blue/10 px-3.5 py-2.5 text-left text-[12.5px] text-semantic-blue hover:bg-semantic-blue/15 transition-colors"
+        >
+          <span className="w-2 h-2 rounded-full bg-semantic-blue animate-pulse shrink-0" />
+          <span className="flex-1 min-w-0">
+            Uma simulação está rodando ({run.phase === 'synthesizing' ? 'sintetizando o veredito' : `${run.done}/${run.total} personas`}).
+          </span>
+          <span className="font-semibold shrink-0">Ver progresso</span>
+        </button>
+      )}
+
+      {body}
+    </>
   );
 }

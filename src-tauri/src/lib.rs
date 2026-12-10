@@ -477,6 +477,11 @@ pub fn run() {
         // Fundo nativo = surface-0 do app: sem isso a barra de status e a área do
         // home indicator ficam brancas no iOS (fora da área da WebView).
         .background_color(tauri::window::Color(11, 12, 14, 255));
+      // Without a download handler WKWebView silently cancels <a download href=blob:…>, so app
+      // exports save nothing. With one, wry saves to ~/Downloads under the suggested name.
+      // iOS has no Downloads folder, so this stays desktop-only.
+      #[cfg(desktop)]
+      let builder = builder.on_download(|_webview, _event| true);
       // Tamanho de janela só no desktop: no iOS o inner_size vira o frame da
       // WebView (1280×840 num iPhone → layout de desktop cortado). No mobile a
       // WebView ocupa a tela.
