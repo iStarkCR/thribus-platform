@@ -34,6 +34,7 @@ supabase db reset
 - `20260518_experiments.sql` — A/B com RPC `experiment_significance` (z-score) + `pick_experiment_variant` (sticky)
 - `20260518_studio.sql` — `studio_canvases` JSONB + versionamento por publish
 - `20260518_round3_complete.sql` — Voice + Marketplace + Sandbox + Insights/VoC + Reports + Onboarding + Status + Help/Academy + Mobile/Push + Partners (10 features em 1 migration)
+- `20261210_office_layouts.sql` — `office_layouts` (layout do Escritório 3D por workspace + empresa, RLS de membro do workspace, realtime). Rodar também no schema `staging`.
 
 ## Edge Functions
 

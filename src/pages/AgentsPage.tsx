@@ -1,18 +1,20 @@
 import { useState, useMemo, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { clsx } from 'clsx';
-import { Bot, Plus, Search, Building2, Layers, Users, ChevronDown, Network } from 'lucide-react';
+import { Bot, Plus, Search, Building2, Layers, Users, ChevronDown, Network, Box } from 'lucide-react';
 import { useAppStore } from '@/hooks/useAppStore';
 import { useSession } from '@/hooks/useSession';
 import { AgentCard } from '@/components/agents/AgentCard';
 import { AgentDetailModal } from '@/components/agents/AgentDetailModal';
 import { NewAgentModal } from '@/components/agents/NewAgentModal';
 import { OrgChart } from '@/components/agents/OrgChart';
+import { OfficeView } from '@/components/office/OfficeView';
 import { listDemands, subscribeDemands, demandsConfigured, type Demand } from '@/services/demands';
 import { aggregateByAgent } from '@/lib/agent-live-stats';
 import type { Agent, Sector } from '@/types';
 
-type GroupBy = 'empresa' | 'setor' | 'colaborador' | 'organograma';
+type GroupBy = 'empresa' | 'setor' | 'colaborador' | 'organograma' | 'escritorio';
+type ListGroupBy = Exclude<GroupBy, 'escritorio'>;
 type SectorLike = Pick<Sector, 'id' | 'name'> & Partial<Pick<Sector, 'color' | 'sortOrder'>>;
 interface SectorGroup {
   sector: SectorLike | null;
@@ -26,6 +28,15 @@ interface CompanyGroup {
 }
 
 const LEAD_KEY = '__leadership__';
+/** ?view=escritorio — o AppLayout lê o mesmo parâmetro para dar altura cheia à página. */
+const OFFICE_VIEW = 'escritorio';
+
+function userDisplayName(meta: Record<string, unknown> | undefined, email: string | undefined): string | undefined {
+  const fromMeta = [meta?.full_name, meta?.name].find((v): v is string => typeof v === 'string' && v.trim() !== '');
+  if (fromMeta) return fromMeta.trim();
+  const local = email?.split('@')[0]?.trim();
+  return local ? local.charAt(0).toUpperCase() + local.slice(1) : undefined;
+}
 
 export function AgentsPage() {
   const agents = useAppStore((s) => s.agents);
@@ -36,7 +47,26 @@ export function AgentsPage() {
   const [selected, setSelected] = useState<Agent | null>(null);
   const [showNew, setShowNew] = useState(false);
   const [search, setSearch] = useState('');
-  const [groupBy, setGroupBy] = useState<GroupBy>('empresa');
+  // Só a aba Escritório vive na URL (o layout precisa saber que é tela cheia);
+  // as demais seguem como estado local.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const isOffice = searchParams.get('view') === OFFICE_VIEW;
+  const [listGroupBy, setListGroupBy] = useState<ListGroupBy>('empresa');
+  const groupBy: GroupBy = isOffice ? 'escritorio' : listGroupBy;
+  const setGroupBy = (key: GroupBy) => {
+    if (key !== 'escritorio') setListGroupBy(key);
+    if ((key === 'escritorio') === isOffice) return;
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (key === 'escritorio') next.set('view', OFFICE_VIEW);
+        else next.delete('view');
+        return next;
+      },
+      { replace: true },
+    );
+  };
+  const ceoName = userDisplayName(user?.user_metadata, user?.email);
   // Seções recolhidas (em memória; default tudo aberto).
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const isOpen = (k: string) => !collapsed.has(k);
@@ -56,10 +86,32 @@ export function AgentsPage() {
   const [demands, setDemands] = useState<Demand[]>([]);
   useEffect(() => {
     if (!demandsConfigured || !userId) return;
-    listDemands(userId).then(setDemands).catch(() => {});
-    return subscribeDemands(userId, () => {
-      listDemands(userId).then(setDemands).catch(() => {});
+    // Cada evento realtime refaz a lista inteira: só a resposta mais recente vale
+    // (uma resposta velha chegando depois faria o Escritório reencenar eventos).
+    let seq = 0;
+    let alive = true;
+    let timer: number | null = null;
+    const load = () => {
+      const my = ++seq;
+      listDemands(userId)
+        .then((d) => {
+          if (alive && my === seq) setDemands(d);
+        })
+        .catch(() => {});
+    };
+    load();
+    const unsub = subscribeDemands(userId, () => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        load();
+      }, 250);
     });
+    return () => {
+      alive = false;
+      if (timer !== null) window.clearTimeout(timer);
+      unsub();
+    };
   }, [userId]);
 
   const byAgent = useMemo(() => aggregateByAgent(demands), [demands]);
@@ -162,8 +214,8 @@ export function AgentsPage() {
   };
 
   return (
-    <>
-      <div className="flex items-center justify-between gap-3 mb-5">
+    <div className={isOffice ? 'flex-1 h-full min-h-0 flex flex-col px-4 pt-16 pb-4 md:p-6' : undefined}>
+      <div className={clsx('flex items-center justify-between gap-3', isOffice ? 'mb-4 shrink-0' : 'mb-5')}>
         <div className="flex items-center gap-3 min-w-0">
           <div className="w-10 h-10 rounded-xl bg-brand/12 ring-1 ring-brand/20 flex items-center justify-center shrink-0">
             <Bot size={19} className="text-brand-bright" />
@@ -185,25 +237,27 @@ export function AgentsPage() {
 
       {/* Busca + agrupar por */}
       {agents.length > 0 && (
-        <div className="flex items-center gap-3 mb-5 flex-wrap">
-          <div className="relative flex-1 min-w-[220px] max-w-[440px]">
-            <Search size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-creme-faint" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Buscar por nome, cliente, setor ou canal…"
-              className="glass-panel w-full bg-surface-2 border border-default rounded-xl pl-10 pr-3 py-2.5 text-[13.5px] text-creme placeholder-creme-faint outline-none transition-colors focus:border-brand"
-            />
-          </div>
-          <div className="flex items-center gap-0.5 p-1 rounded-xl bg-surface-2 border border-default shrink-0">
-            {([['empresa', 'Empresa', Building2], ['setor', 'Setor', Layers], ['colaborador', 'Colaborador', Users], ['organograma', 'Organograma', Network]] as const).map(([key, label, Icon]) => (
+        <div className={clsx('flex items-center gap-3 flex-wrap', isOffice ? 'mb-4 shrink-0' : 'mb-5')}>
+          {!isOffice && (
+            <div className="relative flex-1 min-w-[220px] max-w-[440px]">
+              <Search size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-creme-faint" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Buscar por nome, cliente, setor ou canal…"
+                className="glass-panel w-full bg-surface-2 border border-default rounded-xl pl-10 pr-3 py-2.5 text-[13.5px] text-creme placeholder-creme-faint outline-none transition-colors focus:border-brand"
+              />
+            </div>
+          )}
+          <div className="flex items-center gap-0.5 p-1 rounded-xl bg-surface-2 border border-default shrink-0 max-w-full overflow-x-auto">
+            {([['empresa', 'Empresa', Building2], ['setor', 'Setor', Layers], ['colaborador', 'Colaborador', Users], ['organograma', 'Organograma', Network], ['escritorio', 'Escritório', Box]] as const).map(([key, label, Icon]) => (
               <button
                 key={key}
                 onClick={() => setGroupBy(key)}
-                title={`Agrupar por ${label.toLowerCase()}`}
+                title={key === 'escritorio' ? 'Ver o time trabalhando no escritório 3D' : `Agrupar por ${label.toLowerCase()}`}
                 className={clsx(
-                  'flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12.5px] font-semibold transition-colors',
+                  'flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12.5px] font-semibold whitespace-nowrap transition-colors',
                   groupBy === key ? 'bg-brand/15 text-brand-bright' : 'text-creme-mute hover:text-creme hover:bg-surface-hover',
                 )}
               >
@@ -227,6 +281,20 @@ export function AgentsPage() {
             <Plus size={13} /> Criar primeiro colaborador
           </button>
         </div>
+      ) : isOffice ? (
+        // ─── Escritório 3D (time trabalhando ao vivo) ────────────────────────
+        <OfficeView
+          agents={agents}
+          sectors={sectors}
+          demands={demands}
+          byAgent={byAgent}
+          demandsConfigured={demandsConfigured}
+          ceoName={ceoName}
+          userId={userId}
+          onOpenChat={goToChat}
+          onConfig={(a) => setSelected(a)}
+          onExit={() => setGroupBy('organograma')}
+        />
       ) : filtered.length === 0 ? (
         <div className="glass-panel bg-surface-2 border border-default rounded-2xl px-8 py-12 text-center">
           <p className="text-[13.5px] text-creme-mute">Nenhum colaborador corresponde a "{search}"</p>
@@ -293,6 +361,6 @@ export function AgentsPage() {
 
       {selected && <AgentDetailModal agent={selected} onClose={() => setSelected(null)} />}
       {showNew && <NewAgentModal onClose={() => setShowNew(false)} />}
-    </>
+    </div>
   );
 }

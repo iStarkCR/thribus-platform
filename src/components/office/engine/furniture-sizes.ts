@@ -1,0 +1,78 @@
+/**
+ * Medidas canônicas dos móveis (metros) — fonte única para a planta (pegadas,
+ * encostar na parede) e para os construtores (dimensões do modelo).
+ * w = largura em X local, d = profundidade em Z local (frente = +Z), h = altura.
+ * Itens de parede (`wall: true`) têm a face de trás encostada no plano z = -d/2.
+ */
+import type { FurnitureType } from './types';
+
+export interface FurnitureSize {
+  w: number;
+  d: number;
+  h: number;
+  /** Altura do assento (cadeiras/sofás). */
+  seat?: number;
+  /** Fixado na parede (TV, quadro, placa). */
+  wall?: boolean;
+  /** Altura da base quando montado na parede. */
+  mount?: number;
+  /** Bloqueia navegação por padrão. */
+  blocks: boolean;
+}
+
+export const SEAT_Y = 0.32;
+export const DESK_H = 0.64;
+
+export const FURNITURE_SIZES: Record<FurnitureType, FurnitureSize> = {
+  desk: { w: 1.2, d: 0.65, h: DESK_H, blocks: true },
+  deskChair: { w: 0.55, d: 0.55, h: 0.9, seat: SEAT_Y, blocks: false },
+  monitor: { w: 0.6, d: 0.2, h: 0.45, blocks: false },
+  ceoDesk: { w: 1.8, d: 0.85, h: 0.66, blocks: true },
+  execChair: { w: 0.65, d: 0.65, h: 1.0, seat: SEAT_Y, blocks: false },
+  meetingTable: { w: 3.2, d: 1.2, h: DESK_H, blocks: true },
+  meetingChair: { w: 0.5, d: 0.5, h: 0.85, seat: SEAT_Y, blocks: false },
+  tvScreen: { w: 1.8, d: 0.08, h: 1.05, wall: true, mount: 0.85, blocks: false },
+  whiteboard: { w: 1.6, d: 0.06, h: 1.0, wall: true, mount: 0.8, blocks: false },
+  sofa: { w: 2.0, d: 0.85, h: 0.72, seat: 0.34, blocks: true },
+  sofaL: { w: 2.4, d: 1.7, h: 0.72, seat: 0.34, blocks: true },
+  armchair: { w: 0.85, d: 0.8, h: 0.75, seat: 0.34, blocks: true },
+  beanbag: { w: 0.75, d: 0.75, h: 0.5, seat: 0.2, blocks: true },
+  coffeeTable: { w: 1.0, d: 0.6, h: 0.36, blocks: true },
+  rug: { w: 2.4, d: 1.6, h: 0.01, blocks: false },
+  coffeeMachine: { w: 0.6, d: 0.5, h: 1.25, blocks: true },
+  kitchenCounter: { w: 3.0, d: 0.65, h: 0.92, blocks: true },
+  fridge: { w: 0.75, d: 0.7, h: 1.85, blocks: true },
+  waterCooler: { w: 0.35, d: 0.35, h: 1.15, blocks: true },
+  barStool: { w: 0.4, d: 0.4, h: 0.66, seat: 0.62, blocks: false },
+  diningTable: { w: 1.6, d: 0.9, h: DESK_H, blocks: true },
+  diningChair: { w: 0.45, d: 0.45, h: 0.8, seat: SEAT_Y, blocks: false },
+  toiletStall: { w: 1.1, d: 1.5, h: 2.0, blocks: true },
+  sinkCounter: { w: 1.6, d: 0.55, h: 0.85, blocks: true },
+  bookshelf: { w: 1.2, d: 0.35, h: 1.9, blocks: true },
+  cabinet: { w: 0.9, d: 0.45, h: 0.9, blocks: true },
+  plantLarge: { w: 0.6, d: 0.6, h: 1.6, blocks: true },
+  plantSmall: { w: 0.35, d: 0.35, h: 0.7, blocks: true },
+  plantHanging: { w: 0.4, d: 0.4, h: 1.2, blocks: true },
+  floorLamp: { w: 0.4, d: 0.4, h: 1.7, blocks: true },
+  pendantLamp: { w: 0.5, d: 0.5, h: 1.2, blocks: false },
+  receptionDesk: { w: 2.4, d: 0.8, h: 1.0, blocks: true },
+  logoWall: { w: 3.2, d: 0.12, h: 2.3, wall: true, mount: 0, blocks: true },
+  nameplate: { w: 0.6, d: 0.04, h: 0.15, wall: true, mount: 1.45, blocks: false },
+  outdoorSofa: { w: 2.2, d: 0.9, h: 0.7, seat: 0.34, blocks: true },
+  pergola: { w: 4.0, d: 3.5, h: 2.6, blocks: false },
+  tree: { w: 2.6, d: 2.6, h: 4.5, blocks: true },
+  bush: { w: 1.0, d: 1.0, h: 0.8, blocks: true },
+  rock: { w: 0.8, d: 0.6, h: 0.45, blocks: true },
+  groundLight: { w: 0.15, d: 0.15, h: 0.4, blocks: false },
+  bench: { w: 1.4, d: 0.45, h: 0.45, seat: 0.4, blocks: true },
+  printer: { w: 0.7, d: 0.55, h: 1.0, blocks: true },
+  phoneBooth: { w: 1.1, d: 1.1, h: 2.2, blocks: true },
+};
+
+/** Pegada que bloqueia a navegação. Árvore bloqueia só o tronco. */
+export function blockingFootprint(type: FurnitureType, size?: { w: number; d: number }): { w: number; d: number } | undefined {
+  const s = FURNITURE_SIZES[type];
+  if (!s.blocks) return undefined;
+  if (type === 'tree') return { w: 0.6, d: 0.6 };
+  return { w: size?.w ?? s.w, d: size?.d ?? s.d };
+}
