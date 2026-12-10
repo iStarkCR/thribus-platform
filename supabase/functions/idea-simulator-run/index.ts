@@ -779,7 +779,10 @@ async function finalize(admin: SupabaseClient, body: Json): Promise<Response> {
     const user = [
       `# FICHA\n${briefBlock(sim.brief as Brief | null, String(sim.idea_text ?? ''), true)}`,
       `# MÉTRICAS (calculadas pelo código — únicos números permitidos)\n${metricsBlock(d, segLabel)}`,
-      material ? `# MATERIAL\n${material}` : '# MATERIAL\nNenhum material enviado: material_coverage deve ser lista vazia.',
+      // gpt-4o-mini returned an empty material_coverage in prod when this was only implied by the system rule.
+      material
+        ? `# MATERIAL\n${material}\n\nmaterial_coverage é OBRIGATÓRIO aqui: 1 item para cada categoria de "Objeções por categoria" das MÉTRICAS (use a chave entre colchetes, até 6), dizendo se o material responde (sim, parcial ou nao) e onde está a resposta ou o que falta.`
+        : '# MATERIAL\nNenhum material enviado: material_coverage deve ser lista vazia.',
       `# AMOSTRA ESTRATIFICADA (${sample.length} de ${personas.length} personas, por segmento × sentimento)\n${sample.map((p) => sampleLine(p, segLabel)).join('\n')}`,
     ].join('\n\n');
 
