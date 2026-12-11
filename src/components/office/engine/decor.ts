@@ -643,7 +643,19 @@ export function applyDecor(base: FloorPlan, ov: DecorOverrides | null | undefine
       const m = Math.min(sz.w, sz.d) / 2;
       return ax < r.x + m || ax > r.x + r.w - m || az < r.z + m || az > r.z + r.d - m;
     });
-    if (outside) continue;
+    // Peça presa que cairia em cima de outro móvel ou cadeira (a planta ganhou peças presas
+    // depois de salvo, ex.: cadeiras de visita das suítes): mesma regra, volta à pose gerada.
+    const own = new Set([f.id, ...furniture.filter((a) => a.attachedTo === f.id).map((a) => a.id)]);
+    const onTop = furniture.some((a) => {
+      if (a.attachedTo !== f.id) return false;
+      const [ax, az] = move.point(a.x, a.z);
+      return furniture.some((o) => {
+        if (own.has(o.id) || levelOf(o) !== levelOf(f)) return false;
+        const box = footprintBox(o) ?? (FURNITURE_SIZES[o.type].seat !== undefined ? chairBox(o) : null);
+        return box !== null && covers(box, ax, az);
+      });
+    });
+    if (outside || onTop) continue;
     furniture[i] = { ...f, x, z, rot, roomId };
     const owners = new Set([f.id]);
     furniture.forEach((a, k) => {

@@ -3306,7 +3306,8 @@ function helipadMarking(k: Kit): void {
   const R = Math.min(w, d) * 0.36;
   const ring = new THREE.RingGeometry(R - 0.45, R, 72, 1);
   ring.rotateX(-Math.PI / 2);
-  addOnce(b, ring, HELI_YELLOW, { y }, 0);
+  // Plano (sem espessura) um pouco mais alto que as faixas: não cintila com o asfalto no zoom longe.
+  addOnce(b, ring, HELI_YELLOW, { y: slab + 0.004 }, 0);
   // H largo o bastante para as pernas aparecerem dos lados da fuselagem (fora dos esquis).
   const hh = Math.min(4.8, R * 1.0);
   const hw = hh * 0.75;

@@ -3422,8 +3422,12 @@ export class OfficeSim {
     const head = visitors.find((s) => s.agentId === lead.id && s.group !== undefined && this.roomKind.get(s.roomId) === 'coo');
     if (!head || !this.canUse(head, lead)) return null;
     const others = people.filter((p) => p !== lead);
-    const seats = visitors
-      .filter((s) => s !== head && s.group === head.group && !s.agentId && !this.occ.has(s.id))
+    const table = visitors.filter((s) => s !== head && s.group === head.group && !s.agentId);
+    // Visita de fora sentada à mesa (esperando o dono da sala): reunião privativa não acontece ali.
+    const inMeeting = new Set(people);
+    if (table.some((s) => { const who = this.occ.get(s.id); return who !== undefined && !inMeeting.has(who); })) return null;
+    const seats = table
+      .filter((s) => !this.occ.has(s.id))
       .sort((p, q) => Math.hypot(p.x - head.x, p.z - head.z) - Math.hypot(q.x - head.x, q.z - head.z));
     if (seats.length < others.length) return null;
     return [[lead, head], ...others.map((p, i): [Actor, Spot] => [p, seats[i]])];
