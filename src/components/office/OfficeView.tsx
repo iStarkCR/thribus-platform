@@ -63,6 +63,13 @@ import {
   type OfficeLayoutDraft,
   type OfficeLayoutScope,
 } from '@/services/office-layout';
+import {
+  listStatusComponents,
+  listStatusIncidents,
+  platformConfigured,
+  type StatusComponent,
+  type StatusIncident,
+} from '@/services/platform';
 import { createOfficeEngine } from './engine/engine';
 import type { OfficeEngineApi, OfficeStats } from './engine/contracts';
 import {
@@ -78,6 +85,8 @@ import {
   type OfficeInput,
   type OfficeSector,
   type QualityMode,
+  type SystemComponentStatus,
+  type SystemStatus,
   type TimeOfDayMode,
   type WallMode,
 } from './engine/types';
@@ -96,6 +105,10 @@ const FEED_KEEP = 50;
 /** Fator aplicado à distância da câmera (< 1 aproxima). */
 const ZOOM_STEP = 0.8;
 const DECOR_IDLE: DecorState = { active: false, dirty: false, canUndo: false, canRedo: false, placing: null, invalid: null };
+const STATUS_POLL_MS = 60_000;
+const STATUS_INCIDENTS_LIMIT = 50;
+/** Falhas seguidas antes de o telão cair para "Sem dados" (rede voltando do sono, soluço do Supabase). */
+const STATUS_FAILURES_TO_CLEAR = 3;
 
 interface LayoutNotice {
   tone: 'busy' | 'ok' | 'info' | 'error';
@@ -233,6 +246,39 @@ function exitFullscreen(): void {
   if (typeof document !== 'undefined' && document.fullscreenElement) void document.exitFullscreen().catch(() => {});
 }
 
+// ─── Status dos sistemas (telão da sala de servidores) ───────────────────────
+
+/** status_components.status → telão. Valor fora da lista conta como degradado, como na página de Status. */
+const COMPONENT_STATUS: Record<string, SystemComponentStatus | undefined> = {
+  operational: 'operational',
+  degraded_performance: 'degraded',
+  degraded: 'degraded',
+  partial_outage: 'partial_outage',
+  major_outage: 'major_outage',
+  maintenance: 'maintenance',
+};
+
+function toSystemStatus(components: StatusComponent[], incidents: StatusIncident[], updatedAt: string): SystemStatus | null {
+  const openIncidents = incidents.filter((i) => i.status !== 'resolved').length;
+  if (components.length === 0 && openIncidents === 0) return null;
+  return {
+    updatedAt,
+    components: components.map((c) => ({
+      id: c.id,
+      name: c.name,
+      status: COMPONENT_STATUS[c.status] ?? 'degraded',
+      uptime30d: Number.isFinite(c.uptime30dPct) ? c.uptime30dPct : null,
+    })),
+    openIncidents,
+  };
+}
+
+/** Mesmo estado, ignorando a hora da consulta. */
+function sameStatus(a: SystemStatus | null, b: SystemStatus | null): boolean {
+  if (!a || !b) return a === b;
+  return a.openIncidents === b.openIncidents && JSON.stringify(a.components) === JSON.stringify(b.components);
+}
+
 // ─── Componente ──────────────────────────────────────────────────────────────
 
 export interface OfficeViewProps {
@@ -251,6 +297,11 @@ export interface OfficeViewProps {
   chatDisabledReason?: string;
   /** Usuário logado: sem ele o layout do modo decoração fica só neste navegador. */
   userId?: string | null;
+  /**
+   * Status para o telão da sala de servidores. Informado (inclusive null), substitui a consulta
+   * periódica a status_components/status_incidents (pré-visualização).
+   */
+  systemStatus?: SystemStatus | null;
 }
 
 type Phase = 'loading' | 'ready' | 'error';
@@ -267,6 +318,7 @@ export function OfficeView({
   onExit,
   chatDisabledReason,
   userId = null,
+  systemStatus,
 }: OfficeViewProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
@@ -511,6 +563,60 @@ export function OfficeView({
   useEffect(() => {
     engine?.setDemands(companyDemands);
   }, [engine, companyDemands]);
+
+  // ─── Status dos sistemas (telão da sala de servidores) ─────────────────────
+  const [fetchedStatus, setFetchedStatus] = useState<SystemStatus | null>(null);
+  const statusFromProp = systemStatus !== undefined;
+  useEffect(() => {
+    if (statusFromProp || !platformConfigured) return;
+    let alive = true;
+    let busy = false;
+    let lastAt = 0;
+    let warned = false;
+    let failures = 0;
+    const load = async () => {
+      if (busy || document.hidden) return;
+      busy = true;
+      lastAt = Date.now();
+      try {
+        const [components, incidents] = await Promise.all([listStatusComponents(), listStatusIncidents(STATUS_INCIDENTS_LIMIT)]);
+        if (!alive) return;
+        const next = toSystemStatus(components, incidents, new Date().toISOString());
+        // Estado igual: mantém o objeto (e a hora em que ele apareceu) para o telão não ser
+        // redesenhado nem gerar textura nova a cada consulta.
+        setFetchedStatus((prev) => (sameStatus(prev, next) ? prev : next));
+        failures = 0;
+        warned = false;
+      } catch (err) {
+        if (!alive) return;
+        if (!warned) {
+          warned = true;
+          console.warn('[office] status dos sistemas indisponível', err);
+        }
+        // Uma ou duas consultas falhas mantêm o último estado bom: zerar derrubaria o monitor
+        // do NOC e a volta anunciaria o mesmo incidente de novo no feed.
+        if (++failures >= STATUS_FAILURES_TO_CLEAR) setFetchedStatus(null);
+      } finally {
+        busy = false;
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), STATUS_POLL_MS);
+    const onVisibility = () => {
+      if (!document.hidden && Date.now() - lastAt >= STATUS_POLL_MS) void load();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [statusFromProp]);
+
+  const liveStatus = systemStatus !== undefined ? systemStatus : fetchedStatus;
+  useEffect(() => {
+    engine?.setSystemStatus(liveStatus);
+  }, [engine, liveStatus]);
 
   // ─── Preferências ──────────────────────────────────────────────────────────
   const updatePrefs = useCallback((patch: Partial<OfficePrefs>) => {

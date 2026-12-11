@@ -6,6 +6,7 @@
 import * as THREE from 'three';
 import type { MonitorScreenKind, TextureKit } from './contracts';
 import { C, hashString, safeHex } from './palette';
+import type { SystemComponentStatus, SystemStatus } from './types';
 
 const DISPLAY_FONT = '"Space Grotesk", Manrope, sans-serif';
 const TEXT_FONT = 'Manrope, "Space Grotesk", sans-serif';
@@ -569,6 +570,308 @@ function drawTv(title: string): Draw {
   };
 }
 
+// ─── telão de status (sala de servidores) ────────────────────────────────────
+
+const STATUS_STYLE: Record<SystemComponentStatus, { label: string; color: string; rank: number }> = {
+  operational: { label: 'Operacional', color: '#58DCA0', rank: 0 },
+  maintenance: { label: 'Manutenção', color: '#5AB0FF', rank: 1 },
+  degraded: { label: 'Degradado', color: '#FFB340', rank: 2 },
+  partial_outage: { label: 'Falha parcial', color: '#FF7A3D', rank: 3 },
+  major_outage: { label: 'Fora do ar', color: '#FF453A', rank: 4 },
+};
+
+const STATUS_ORDER: readonly SystemComponentStatus[] = ['operational', 'degraded', 'partial_outage', 'major_outage', 'maintenance'];
+
+function statusStyle(s: SystemComponentStatus): { label: string; color: string; rank: number } {
+  return STATUS_STYLE[s] ?? STATUS_STYLE.operational;
+}
+
+function formatUptime(v: number | null): string | null {
+  if (v === null || !Number.isFinite(v)) return null;
+  const pct = Math.max(0, Math.min(100, v));
+  return `${pct >= 99.995 ? '100' : pct.toFixed(2).replace('.', ',')}%`;
+}
+
+function formatUpdatedAt(iso: string | null): string | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  try {
+    const txt = new Intl.DateTimeFormat('pt-BR', {
+      timeZone: 'America/Sao_Paulo',
+      day: '2-digit',
+      month: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(d);
+    return `Atualizado em ${txt}`;
+  } catch {
+    return null;
+  }
+}
+
+/** Chave de cache: só o que aparece no desenho. */
+function nocKey(status: SystemStatus | null): string {
+  if (!status) return 'noc|null';
+  const parts = status.components.map((c) => [c.name, c.status, formatUptime(c.uptime30d) ?? ''].join('\u0001'));
+  return `noc|${formatUpdatedAt(status.updatedAt) ?? ''}|${status.openIncidents}|${parts.join('\u0002')}`;
+}
+
+function statusDot(g: Ctx2D, x: number, y: number, r: number, color: string): void {
+  dot(g, x, y, r * 1.9, rgba(color, 0.16));
+  dot(g, x, y, r, color);
+  dot(g, x - r * 0.3, y - r * 0.3, r * 0.35, 'rgba(255,255,255,0.35)');
+}
+
+function drawNocHeader(g: Ctx2D, w: number, sub: string | null): void {
+  const k = 1.55;
+  drawMark(g, 56 - 8 * k, 84 - 32 * k, k, MARK_LIGHT);
+  g.textAlign = 'left';
+  g.textBaseline = 'alphabetic';
+  setFont(g, 700, 62, DISPLAY_FONT);
+  g.fillStyle = MARK_LIGHT;
+  drawSpaced(g, 'Status dos sistemas', 150, sub ? 86 : 106, -0.01 * 62);
+  if (sub) {
+    setFont(g, 500, 30, TEXT_FONT);
+    g.fillStyle = 'rgba(169,191,160,0.85)';
+    g.fillText(sub, 152, 130);
+  }
+  g.fillStyle = rgba(C.gold, 0.7);
+  g.fillRect(56, 168, w - 112, 3);
+}
+
+function drawNoc(status: SystemStatus | null): Draw {
+  return (g, w, h) => {
+    const bg = g.createLinearGradient(0, 0, 0, h);
+    bg.addColorStop(0, '#0d1511');
+    bg.addColorStop(1, '#070b09');
+    g.fillStyle = bg;
+    g.fillRect(0, 0, w, h);
+    g.fillStyle = 'rgba(107,143,94,0.07)';
+    for (let x = 64; x < w; x += 64) for (let y = 64; y < h; y += 64) g.fillRect(x - 1.5, y - 1.5, 3, 3);
+
+    if (!status) {
+      drawNocHeader(g, w, null);
+      const k = 3.6;
+      g.globalAlpha = 0.5;
+      drawMark(g, w / 2 - 32 * k, h * 0.5 - 34 * k, k, MARK_LIGHT);
+      g.globalAlpha = 1;
+      setFont(g, 700, 76, DISPLAY_FONT);
+      g.textAlign = 'center';
+      g.fillStyle = 'rgba(240,236,226,0.9)';
+      g.fillText('Sem dados de status', w / 2, h * 0.5 + 200);
+      return;
+    }
+
+    drawNocHeader(g, w, formatUpdatedAt(status.updatedAt));
+
+    // Resumo à direita do cabeçalho.
+    const comps = status.components;
+    const problems = comps.filter((c) => statusStyle(c.status).rank >= 2).length;
+    const inMaint = comps.filter((c) => c.status === 'maintenance').length;
+    if (comps.length > 0) {
+      const worst = comps.reduce((a, c) => (statusStyle(c.status).rank > statusStyle(a.status).rank ? c : a));
+      const col = statusStyle(worst.status).color;
+      const text =
+        problems > 0
+          ? `${problems} ${problems === 1 ? 'sistema com problema' : 'sistemas com problema'}`
+          : inMaint > 0
+            ? `${inMaint} em manutenção`
+            : 'Todos operacionais';
+      setFont(g, 700, 34, TEXT_FONT);
+      const tw = g.measureText(text).width;
+      const pw = tw + 110;
+      const px = w - 56 - pw;
+      fillRR(g, px, 56, pw, 72, 36, rgba(col, 0.16));
+      rr(g, px, 56, pw, 72, 36);
+      g.strokeStyle = rgba(col, 0.6);
+      g.lineWidth = 3;
+      g.stroke();
+      statusDot(g, px + 44, 92, 13, col);
+      g.textAlign = 'left';
+      g.fillStyle = MARK_LIGHT;
+      g.fillText(text, px + 76, 104);
+    }
+
+    // Grade de componentes (piores primeiro para o problema ficar à vista).
+    const top = 200;
+    const bottom = h - 96;
+    const left = 56;
+    const right = w - 56;
+    if (comps.length === 0) {
+      setFont(g, 600, 52, TEXT_FONT);
+      g.textAlign = 'center';
+      g.fillStyle = 'rgba(240,236,226,0.7)';
+      g.fillText('Nenhum componente monitorado', w / 2, (top + bottom) / 2 + 18);
+    } else {
+      const sorted = comps
+        .map((c, i) => ({ c, i }))
+        .sort((a, b) => statusStyle(b.c.status).rank - statusStyle(a.c.status).rank || a.i - b.i)
+        .map((e) => e.c);
+      const n = sorted.length;
+      const cols = n <= 2 ? n : n <= 4 ? 2 : n <= 9 ? 3 : 4;
+      const maxRows = 5;
+      const cap = cols * maxRows;
+      const overflow = n > cap ? n - (cap - 1) : 0;
+      const shown = overflow ? sorted.slice(0, cap - 1) : sorted;
+      const cells = shown.length + (overflow ? 1 : 0);
+      const rows = Math.ceil(cells / cols);
+      const gap = 22;
+      const cw = (right - left - gap * (cols - 1)) / cols;
+      const ch = Math.min(200, (bottom - top - gap * (rows - 1)) / rows);
+      const s = Math.max(0.62, Math.min(1, ch / 190));
+      const y0 = top + (bottom - top - (rows * ch + (rows - 1) * gap)) / 2;
+      for (let i = 0; i < cells; i++) {
+        const x = left + (i % cols) * (cw + gap);
+        const y = y0 + Math.floor(i / cols) * (ch + gap);
+        fillRR(g, x, y, cw, ch, 18, 'rgba(255,255,255,0.045)');
+        if (i >= shown.length) {
+          setFont(g, 600, Math.round(40 * s), TEXT_FONT);
+          g.textAlign = 'center';
+          g.fillStyle = 'rgba(240,236,226,0.7)';
+          g.fillText(`+${overflow} componentes`, x + cw / 2, y + ch / 2 + 14 * s);
+          continue;
+        }
+        const c = shown[i];
+        const st = statusStyle(c.status);
+        fillRR(g, x, y, 10, ch, 5, st.color);
+        if (st.rank >= 2) {
+          rr(g, x, y, cw, ch, 18);
+          g.strokeStyle = rgba(st.color, 0.45);
+          g.lineWidth = 3;
+          g.stroke();
+        }
+        const pad = 30 * s;
+        statusDot(g, x + 24 + pad, y + ch / 2, 16 * s, st.color);
+        const tx = x + 24 + pad * 2 + 20 * s;
+        const uptime = formatUptime(c.uptime30d);
+        setFont(g, 700, Math.round(44 * s), TEXT_FONT);
+        const upW = uptime ? g.measureText(uptime).width : 0;
+        const nameMax = cw - (tx - x) - (uptime ? upW + 44 : 24);
+        g.textAlign = 'left';
+        g.textBaseline = 'alphabetic';
+        fitFont(g, c.name || '—', 700, TEXT_FONT, Math.round(44 * s), Math.round(26 * s), nameMax);
+        g.fillStyle = MARK_LIGHT;
+        g.fillText(ellipsize(g, c.name || '—', nameMax), tx, y + ch / 2 - 6 * s);
+        setFont(g, 600, Math.round(30 * s), TEXT_FONT);
+        g.fillStyle = st.color;
+        g.fillText(st.label, tx, y + ch / 2 + 36 * s);
+        if (uptime) {
+          g.textAlign = 'right';
+          setFont(g, 700, Math.round(44 * s), TEXT_FONT);
+          g.fillStyle = MARK_LIGHT;
+          g.fillText(uptime, x + cw - 26, y + ch / 2 - 4 * s);
+          setFont(g, 500, Math.round(24 * s), TEXT_FONT);
+          g.fillStyle = 'rgba(169,191,160,0.8)';
+          g.fillText('uptime 30 dias', x + cw - 26, y + ch / 2 + 30 * s);
+        }
+      }
+    }
+
+    // Rodapé: incidentes abertos + legenda.
+    const fy = h - 46;
+    if (Number.isFinite(status.openIncidents)) {
+      const inc = Math.max(0, Math.floor(status.openIncidents));
+      const incCol = inc === 0 ? '#58DCA0' : '#FF453A';
+      const incText = inc === 0 ? 'Nenhum incidente aberto' : `${inc} ${inc === 1 ? 'incidente aberto' : 'incidentes abertos'}`;
+      statusDot(g, 70, fy - 10, 10, incCol);
+      setFont(g, 600, 32, TEXT_FONT);
+      g.textAlign = 'left';
+      g.fillStyle = 'rgba(240,236,226,0.88)';
+      g.fillText(incText, 94, fy);
+    }
+    setFont(g, 500, 24, TEXT_FONT);
+    let lx = w - 56;
+    g.textAlign = 'right';
+    for (let i = STATUS_ORDER.length - 1; i >= 0; i--) {
+      const st = statusStyle(STATUS_ORDER[i]);
+      g.fillStyle = 'rgba(240,236,226,0.6)';
+      g.fillText(st.label, lx, fy - 2);
+      lx -= g.measureText(st.label).width + 22;
+      dot(g, lx, fy - 10, 8, st.color);
+      lx -= 36;
+    }
+  };
+}
+
+// ─── slide do auditório ──────────────────────────────────────────────────────
+
+function drawSlides(title: string): Draw {
+  return (g, w, h) => {
+    const r = mulberry32(hashString(`slides|${title}`));
+    const bg = g.createLinearGradient(0, 0, w, h);
+    bg.addColorStop(0, C.creme);
+    bg.addColorStop(1, C.linen);
+    g.fillStyle = bg;
+    g.fillRect(0, 0, w, h);
+    g.fillStyle = FOREST_TOP;
+    g.fillRect(0, 0, 18, h);
+    g.fillStyle = C.gold;
+    g.fillRect(18, 0, 4, h);
+
+    const k = 1.05;
+    drawMark(g, 70 - 8 * k, 64 - 32 * k, k, MARK_DARK);
+    drawWordmark(g, 128, 78, 36, MARK_DARK);
+    setFont(g, 600, 24, TEXT_FONT);
+    g.textAlign = 'right';
+    g.fillStyle = 'rgba(63,90,54,0.7)';
+    g.fillText('01', w - 64, 74);
+
+    const tx = 96;
+    const maxW = w * 0.56;
+    const text = title.trim() || 'Treinamento';
+    g.textAlign = 'left';
+    g.textBaseline = 'alphabetic';
+    let px = 84;
+    setFont(g, 700, px, DISPLAY_FONT);
+    let lines = wrapLines(g, text, maxW, 2);
+    while (px > 48 && lines.some((l) => l.endsWith('…'))) {
+      px -= 4;
+      setFont(g, 700, px, DISPLAY_FONT);
+      lines = wrapLines(g, text, maxW, 2);
+    }
+    g.fillStyle = FOREST_TOP;
+    const ty = 230;
+    lines.forEach((line, i) => g.fillText(line, tx, ty + i * px * 1.08));
+    const ly = ty + (lines.length - 1) * px * 1.08 + 34;
+    fillRR(g, tx, ly, 120, 7, 3.5, C.gold);
+
+    // Marcadores (texto abstrato: barras).
+    const by = ly + 70;
+    for (let i = 0; i < 4; i++) {
+      const y = by + i * 62;
+      dot(g, tx + 10, y, 9, i === 0 ? C.gold : BRAND_SAGE);
+      pill(g, tx + 40, y - 9, 220 + r() * 300, 18, 'rgba(20,32,20,0.55)');
+      if (r() < 0.5) pill(g, tx + 40, y + 16, 120 + r() * 160, 10, 'rgba(20,32,20,0.22)');
+    }
+
+    // Quadro à direita: gráfico simples na paleta.
+    const cx = w * 0.66;
+    const cy = 200;
+    const cw = w - cx - 72;
+    const chh = h - cy - 130;
+    fillRR(g, cx, cy, cw, chh, 22, '#ffffff');
+    rr(g, cx, cy, cw, chh, 22);
+    g.strokeStyle = 'rgba(107,143,94,0.35)';
+    g.lineWidth = 3;
+    g.stroke();
+    pill(g, cx + 30, cy + 30, cw * 0.5, 14, 'rgba(20,32,20,0.5)');
+    const n = 5;
+    const slot = (cw - 60) / n;
+    const base = cy + chh - 40;
+    const maxBar = chh - 120;
+    for (let i = 0; i < n; i++) {
+      const bh = maxBar * (0.3 + (i / n) * 0.5 + r() * 0.2);
+      fillRR(g, cx + 30 + i * slot + slot * 0.18, base - bh, slot * 0.64, bh, 10, i === n - 1 ? C.gold : i % 2 ? BRAND_SAGE : C.sageDeep);
+    }
+    g.fillStyle = 'rgba(20,32,20,0.2)';
+    g.fillRect(cx + 24, base, cw - 48, 3);
+
+    pill(g, 96, h - 52, w - 192, 6, 'rgba(20,32,20,0.1)');
+    pill(g, 96, h - 52, (w - 192) * 0.2, 6, BRAND_SAGE);
+  };
+}
+
 // ─── telas de monitor (tira vertical repetível) ──────────────────────────────
 
 function drawCode(g: Ctx2D, a: string, r: Rand, W: number, H: number): void {
@@ -943,7 +1246,29 @@ export function createTextureKit(): TextureKit {
     return tex;
   }
 
+  // Telão de status: o conteúdo muda com os dados reais; guarda só os últimos (o world usa o mais recente).
+  const NOC_KEEP = 3;
+  const nocKeys: string[] = [];
+
   return {
+    nocWall(status) {
+      const key = nocKey(status);
+      const at = nocKeys.indexOf(key);
+      if (at >= 0) nocKeys.splice(at, 1);
+      nocKeys.push(key);
+      const tex = make(key, 2048, 1024, drawNoc(status), { text: true });
+      while (nocKeys.length > NOC_KEEP) {
+        const old = nocKeys.shift();
+        if (old === undefined) break;
+        pending.delete(old);
+        cache.get(old)?.dispose();
+        cache.delete(old);
+      }
+      return tex;
+    },
+    slides(title) {
+      return make(`slides|${title}`, 1280, 720, drawSlides(title), { text: true });
+    },
     logoSign(companyName, dark) {
       return make(`logoSign|${dark ? 1 : 0}|${companyName}`, 1024, 512, drawLogoSign(companyName, dark), { text: true });
     },
@@ -976,6 +1301,7 @@ export function createTextureKit(): TextureKit {
     },
     dispose() {
       pending.clear();
+      nocKeys.length = 0;
       for (const t of cache.values()) {
         t.dispose();
         const img = t.image as HTMLCanvasElement | undefined;

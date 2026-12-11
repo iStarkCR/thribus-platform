@@ -18,7 +18,7 @@ import {
   unreachableSpots,
 } from './decor';
 import { FURNITURE_SIZES, blockingFootprint } from './furniture-sizes';
-import { buildFloorPlan } from './layout';
+import { T_EXT, buildFloorPlan } from './layout';
 import { NavGrid } from './nav';
 import { CEO_ID } from './types';
 import type { DecorOverrides, DecorPlacement, FloorPlan, FurnitureSpec, FurnitureType, OfficeAgent, OfficeInput, RoomSpec, Spot, Vec2, WallSpec } from './types';
@@ -54,6 +54,33 @@ function input(): OfficeInput {
 }
 
 const BASE = buildFloorPlan(input());
+
+/** Composição parecida com a de produção (supervisor sem colegas na Gestão, CEO presente). */
+function prodLikeInput(): OfficeInput {
+  const team = (sectorId: string, names: string[]): OfficeAgent[] => names.map((n, i) => agent(`${sectorId}-${i}`, n, sectorId));
+  return {
+    companyName: 'Empresa Exemplo',
+    ceoName: 'Diretora Teste',
+    sectors: [
+      { id: 'g', name: 'Gestão', color: '#6B8F5E', sortOrder: 0 },
+      { id: 't', name: 'Tecnologia · Operações', color: '#6366f1', sortOrder: 1 },
+      { id: 'r', name: 'Receita · Crescimento', color: '#10b981', sortOrder: 2 },
+      { id: 's', name: 'Suporte', color: '#8b5cf6', sortOrder: 2 },
+      { id: 'c', name: 'Cliente · Atendimento', color: '#14b8a6', sortOrder: 3 },
+      { id: 'j', name: 'Governança', color: '#64748b', sortOrder: 4 },
+      { id: 'm', name: 'Marketing · Conteúdo', color: '#e56b6f', sortOrder: 5 },
+    ],
+    agents: [
+      agent('sup', 'Orion', 'g', { isSupervisor: true }),
+      ...team('t', ['Ara', 'Crux', 'Lepus', 'Mensa', 'Norma', 'Pavo']),
+      ...team('r', ['Tucana', 'Volans', 'Lyra', 'Vega']),
+      ...team('c', ['Atlas', 'Hydra', 'Pyxis', 'Draco']),
+      ...team('s', ['Lynx']),
+      ...team('j', ['Carina']),
+      ...team('m', ['Indus', 'Musca']),
+    ],
+  };
+}
 
 /** A mesma empresa depois de crescer: dois setores novos de 4 pessoas alargam o prédio. */
 function grownInput(): OfficeInput {
@@ -149,6 +176,12 @@ function spec(type: FurnitureType, x: number, z: number, rot = 0, id = 'ghost:te
   return makeAddedSpec(BASE, type, id, x, z, rot);
 }
 
+/** Ponto relativo ao canto noroeste da sala (a mobília da sala é gerada relativa a ele). */
+function inRoom(plan: FloorPlan, roomId: string, dx: number, dz: number): Vec2 {
+  const r = room(plan, roomId).rect;
+  return [r.x + dx, r.z + dz];
+}
+
 const lounge = room(BASE, 'lounge');
 const loungeCenter: Vec2 = [lounge.rect.x + lounge.rect.w / 2, lounge.rect.z + lounge.rect.d / 2];
 
@@ -175,11 +208,14 @@ describe('ligações da planta (layout.ts)', () => {
     for (const f of BASE.furniture) {
       if (f.type === 'deskChair' || (f.type === 'execChair' && f.roomId !== 'meeting')) {
         expect(f.attachedTo, f.id).toBeDefined();
-        // Mesa de trabalho, ou a mesa da reunião privativa da Diretoria.
-        expect(['desk', 'ceoDesk', 'meetingTable']).toContain(furn(BASE, f.attachedTo!).type);
+        // Mesa de trabalho, mesa da reunião privativa da Diretoria ou console da sala de servidores.
+        expect(['desk', 'ceoDesk', 'meetingTable', 'consoleDesk']).toContain(furn(BASE, f.attachedTo!).type);
       }
       if (f.type === 'coffeeTable' || f.type === 'meetingTable') expect(f.attachedTo, f.id).toBeUndefined();
-      if (f.type === 'meetingChair') expect(Boolean(f.attachedTo), f.id).toBe(f.roomId === 'coo' || f.roomId === 'ceo');
+      // Visitas do COO, reunião privativa da Diretoria e lugares do podcast.
+      if (f.type === 'meetingChair') expect(Boolean(f.attachedTo), f.id).toBe(f.roomId === 'coo' || f.roomId === 'ceo' || f.roomId === 'studio');
+      if (f.type === 'microwave') expect(furn(BASE, f.attachedTo!).type).toBe('kitchenCounter');
+      if (f.type === 'auditoriumSeat') expect(f.attachedTo, f.id).toBeUndefined();
     }
   });
 });
@@ -619,9 +655,12 @@ describe('checkPlacement: lugares dos outros móveis', () => {
   });
 
   it('recusa móvel que tampa o acesso a outro lugar (vaso, pia, visita)', () => {
-    expect(checkPlacement(BASE, spec('bookshelf', 5.9, 3.75, 0), none)).toBe('Bloqueia o acesso a cabine do banheiro');
-    expect(checkPlacement(BASE, spec('bookshelf', 5.9, 3.75, Math.PI / 2), none)).toBe('Bloqueia o acesso a pia');
-    expect(checkPlacement(BASE, spec('bookshelf', 0.85, -5.75, 0), none)).toBe('Bloqueia o acesso a mesa');
+    const [bx, bz] = inRoom(BASE, 'bathroom', 1.05, 2.55);
+    expect(checkPlacement(BASE, spec('bookshelf', bx, bz, 0), none)).toBe('Bloqueia o acesso a cabine do banheiro');
+    expect(checkPlacement(BASE, spec('bookshelf', bx, bz, Math.PI / 2), none)).toBe('Bloqueia o acesso a pia');
+    // Estante colada no ponto de visita da primeira mesa: não cobre o ponto, só o acesso.
+    const visit = linked(BASE, 'sector-sec-prod:desk-0').find((s) => s.kind === 'visitor')!;
+    expect(checkPlacement(BASE, spec('bookshelf', visit.x - 0.3, visit.z - 0.2, 0), none)).toBe('Bloqueia o acesso a mesa');
   });
 
   it('pose aceita mantém o approach de todos os outros lugares numa célula andável', () => {
@@ -652,9 +691,12 @@ describe('checkPlacement x clamp do applyDecor', () => {
   const none = new Set<string>();
 
   it('recusa pegada que passa da borda de uma sala sem parede', () => {
-    expect(checkPlacement(BASE, spec('outdoorSofa', 20.65, 5), none)).toBe('Passa da borda da sala');
-    expect(checkPlacement(BASE, spec('kitchenCounter', 8.15, 0), none)).toBe('Passa da borda da sala');
-    expect(checkPlacement(BASE, spec('kitchenCounter', 8.65, 0), none)).toBe('Passa da borda da sala');
+    // Borda sul do terraço (jardim do outro lado) e passagem aberta corredor → lounge (z = 0).
+    const terrace = room(BASE, 'terrace').rect;
+    const lounge = room(BASE, 'lounge').rect;
+    expect(checkPlacement(BASE, spec('outdoorSofa', terrace.x + 3.11, terrace.z + terrace.d), none)).toBe('Passa da borda da sala');
+    expect(checkPlacement(BASE, spec('kitchenCounter', lounge.x - 0.3, 0), none)).toBe('Passa da borda da sala');
+    expect(checkPlacement(BASE, spec('kitchenCounter', lounge.x + 0.2, 0), none)).toBe('Passa da borda da sala');
   });
 
   it('pose aceita é exatamente a pose aplicada (o clamp não desloca nada)', () => {
@@ -757,8 +799,8 @@ describe('jardim quando a equipe cresce', () => {
   });
 
   it('assento no jardim encostado na parede externa tem approach no jardim, não na sala', () => {
-    // Encostado na parede oeste, num trecho sem arbustos.
-    const bench = makeAddedSpec(BASE, 'bench', 'user:banco', -18.065, -7.5, Math.PI / 2);
+    // Junto da parede oeste (0,3 m da face externa), num trecho sem arbustos.
+    const bench = makeAddedSpec(BASE, 'bench', 'user:banco', west(BASE) - T_EXT / 2 - FURNITURE_SIZES.bench.d / 2 - 0.3, BASE.bounds.z + 0.7, Math.PI / 2);
     expect(roomAt(BASE, bench.x, bench.z)).toBe('site');
     expect(checkPlacement(BASE, bench, none)).toBeNull();
     const plan = applyDecor(BASE, decor({ added: [{ id: bench.id, ...toPlacement(BASE, bench)! }] }));
@@ -790,7 +832,7 @@ describe('decorLock e catálogo', () => {
   });
 
   it('catálogo com rótulos PT-BR e todo tipo com nome', () => {
-    expect(DECOR_CATALOG.map((c) => c.label)).toEqual(['Escritório', 'Estar', 'Copa', 'Plantas e luz', 'Jardim']);
+    expect(DECOR_CATALOG.map((c) => c.label)).toEqual(['Escritório', 'Estar', 'Copa', 'Lazer e estúdio', 'Plantas e luz', 'Jardim']);
     for (const c of DECOR_CATALOG) for (const it of c.items) expect(it.label).toBe(furnitureLabel(it.type));
     for (const t of Object.keys(FURNITURE_SIZES) as FurnitureType[]) expect(furnitureLabel(t)).not.toBe(t);
     expect(furnitureLabel('sofa')).toBe('Sofá');
@@ -840,6 +882,201 @@ describe('spotsForFurniture', () => {
       // Olhando para a máquina.
       expect(Math.sin(s.rot) * (machine.x - s.x) + Math.cos(s.rot) * (machine.z - s.z)).toBeGreaterThan(0);
     }
+  });
+});
+
+// ─── Salas novas (servidores, estúdio, auditório, jogos, copa maior) ─────────
+
+describe('salas novas no modo decoração', () => {
+  const none = new Set<string>();
+  const of = (plan: FloorPlan, type: FurnitureType): FurnitureSpec[] => plan.furniture.filter((f) => f.type === type);
+  const sameSpot = (a: Spot, b: Spot): boolean =>
+    a.kind === b.kind && a.pose === b.pose && Math.abs(a.x - b.x) < 1e-3 && Math.abs(a.z - b.z) < 1e-3 && Math.abs(angleDiff(a.rot, b.rot)) < 1e-6;
+
+  it('composição de produção: reaplicar não muda nada e nenhum móvel gerado é recusado onde está', () => {
+    const plan = buildFloorPlan(prodLikeInput());
+    const ov = emptyDecor();
+    for (const f of plan.furniture) {
+      if (!decorLock(plan, f).movable) continue;
+      expect(checkPlacement(plan, f, ignoreOf(plan, f.id)), f.id).toBeNull();
+      const pl = toPlacement(plan, f);
+      if (pl) ov.moved[f.id] = pl;
+    }
+    expect(JSON.stringify(applyDecor(plan, ov))).toBe(JSON.stringify(plan));
+    expect(unreachableSpots(plan)).toEqual([]);
+  });
+
+  it('travas: itens de parede, palco, micro-ondas e cadeiras do podcast', () => {
+    for (const type of ['nocWall', 'projectionScreen', 'acousticPanel', 'dartboard'] as const) {
+      const f = of(BASE, type)[0];
+      expect(f, type).toBeDefined();
+      expect(decorLock(BASE, f), type).toEqual({ movable: false, removable: false, reason: 'Preso na parede' });
+    }
+    const stage = of(BASE, 'stage')[0];
+    expect(decorLock(BASE, stage)).toEqual({ movable: true, removable: false, reason: 'Palco do auditório: dá para mover, não remover' });
+    const removed = applyDecor(BASE, decor({ removed: [{ id: stage.id, type: 'stage' }] }));
+    expect(JSON.stringify(removed)).toBe(JSON.stringify(BASE));
+    const mw = of(BASE, 'microwave')[0];
+    expect(decorLock(BASE, mw)).toEqual({ movable: false, removable: false, reason: 'Fica em cima da bancada' });
+    const podcast = of(BASE, 'podcastTable')[0];
+    for (const c of BASE.furniture.filter((f) => f.attachedTo === podcast.id)) expect(decorLock(BASE, c).reason).toBe('Acompanha a mesa');
+    for (const type of ['backdrop', 'consoleDesk', 'poolTable', 'serverRack', 'auditoriumSeat', 'podium'] as const) {
+      expect(decorLock(BASE, of(BASE, type)[0]), type).toEqual({ movable: true, removable: true });
+    }
+  });
+
+  it('remover leva junto o que está preso: bancada → micro-ondas, mesa de podcast → cadeiras e lugares', () => {
+    const counter = furn(BASE, of(BASE, 'microwave')[0].attachedTo!);
+    const podcast = of(BASE, 'podcastTable')[0];
+    const plan = applyDecor(BASE, decor({ removed: [{ id: counter.id, type: 'kitchenCounter' }, { id: podcast.id, type: 'podcastTable' }] }));
+    expect(of(plan, 'microwave')).toHaveLength(0);
+    expect(plan.furniture.some((f) => f.attachedTo === podcast.id)).toBe(false);
+    expect(plan.spots.filter((s) => s.kind === 'studioSeat')).toHaveLength(0);
+    expect(plan.spots.filter((s) => s.kind === 'studioStage')).toHaveLength(1);
+  });
+
+  it('mesa de sinuca nova não é aceita com jogador na parede, fora da sala ou dentro de móvel', () => {
+    // Quem joga vai até o próprio ponto em pé: um ponto na parede do corredor faria o personagem
+    // atravessar a parede e mirar de fora da sala.
+    const game = room(BASE, 'gameRoom').rect;
+    let accepted = 0;
+    const reasons = new Set<string>();
+    for (let x = game.x + 0.25; x < game.x + game.w; x += 0.5) {
+      for (let z = game.z + 0.25; z < game.z + game.d; z += 0.5) {
+        for (const rot of [0, Math.PI / 2]) {
+          const table = makeAddedSpec(BASE, 'poolTable', 'user:sinuca', x, z, rot);
+          const why = checkPlacement(BASE, table, none);
+          if (why !== null) {
+            reasons.add(why);
+            continue;
+          }
+          accepted++;
+          for (const s of spotsForFurniture(BASE, table).filter((sp) => sp.pose === 'stand')) {
+            const at = `${s.id} @ ${(x - game.x).toFixed(2)},${(z - game.z).toFixed(2)} rot ${rot.toFixed(2)}`;
+            expect(s.x > game.x && s.x < game.x + game.w && s.z > game.z && s.z < game.z + game.d, at).toBe(true);
+            expect(inWall(BASE.walls, s.x, s.z), at).toBe(false);
+            for (const f of BASE.furniture) expect(insideFootprint(f, s.x, s.z), `${at} em ${f.id}`).toBe(false);
+          }
+        }
+      }
+    }
+    expect(accepted).toBeGreaterThan(5);
+    expect([...reasons].some((r) => r.startsWith('O ponto de uso'))).toBe(true);
+  });
+
+  it('mover a mesa de sinuca leva os dois jogadores junto', () => {
+    const table = of(BASE, 'poolTable')[0];
+    const r = room(BASE, table.roomId).rect;
+    const plan = applyDecor(BASE, decor({ moved: { [table.id]: placement(BASE, 'poolTable', table.roomId, table.x - 0.5, table.z, table.rot) } }));
+    const after = furn(plan, table.id);
+    expect(after.x).toBeCloseTo(table.x - 0.5, 4);
+    expect(after.x).toBeGreaterThan(r.x);
+    for (const sb of linked(BASE, table.id)) expectRigid(table, after, sb, plan.spots.find((s) => s.id === sb.id)!);
+    expect(unreachableSpots(plan)).toEqual([]);
+  });
+
+  it('spotsForFurniture repete os lugares que a planta gera para os tipos novos', () => {
+    const plan = buildFloorPlan(prodLikeInput());
+    let compared = 0;
+    for (const f of plan.furniture) {
+      const generated = linked(plan, f.id);
+      const fresh = spotsForFurniture(plan, f);
+      // Mesa de podcast fica de fora: os lugares gerados vêm com as cadeiras presas a ela; a do catálogo não tem assento.
+      if (!['poolTable', 'serverRack', 'arcadeCabinet', 'consoleDesk', 'auditoriumSeat', 'sofa'].includes(f.type)) continue;
+      // Racks sem lugar e sofás fora da sala de jogos não entram na comparação.
+      if (generated.length === 0) continue;
+      if (f.type === 'sofa' && f.roomId !== 'gameRoom') continue;
+      expect(fresh.length, f.id).toBe(generated.length);
+      for (const g of generated) expect(fresh.some((s) => sameSpot(s, g)), `${g.id} (${f.id})`).toBe(true);
+      for (const s of fresh) expect(s.furnitureId).toBe(f.id);
+      compared++;
+    }
+    expect(compared).toBeGreaterThanOrEqual(30);
+  });
+
+  it('itens novos do catálogo ganham lugares com grupo, approach livre e alcançável', () => {
+    // Sala 8 x 8 isolada com porta ao sul: o resultado não depende da planta gerada.
+    const rect = { x: 0, z: 0, w: 8, d: 8 };
+    const wall = (id: string, a: Vec2, b: Vec2, normal: Vec2, openings: WallSpec['openings'] = []): WallSpec => ({ id, a, b, exterior: true, normal, thickness: 0.18, height: 2.6, openings });
+    const box: FloorPlan = {
+      bounds: rect,
+      site: { x: -4, z: -4, w: 16, d: 16 },
+      rooms: [{ id: 'sala', kind: 'lounge', label: 'Sala', rect, floor: 'wood', accent: '#6B8F5E' }],
+      walls: [
+        wall('n', [-0.09, 0], [8.09, 0], [0, -1]),
+        wall('s', [-0.09, 8], [8.09, 8], [0, 1], [{ t0: 3.59, t1: 4.59, kind: 'door' }]),
+        wall('w', [0, -0.09], [0, 8.09], [-1, 0]),
+        wall('e', [8, -0.09], [8, 8.09], [1, 0]),
+      ],
+      furniture: [],
+      spots: [],
+      entrance: [4, 9.5],
+      deskByAgent: {},
+      roomBySector: {},
+      companyName: 'Teste',
+    };
+    const cases: Array<{ id: string; type: FurnitureType; kinds: string[]; group?: string | null }> = [
+      { id: 'user:sinuca', type: 'poolTable', kinds: ['pool', 'pool'], group: 'user:sinuca' },
+      { id: 'user:rack', type: 'serverRack', kinds: ['rack'] },
+      { id: 'user:fliper', type: 'arcadeCabinet', kinds: ['arcade'] },
+      // Sem cadeiras, sem assento (como a mesa de refeição): ninguém grava sentado no ar.
+      { id: 'user:podcast', type: 'podcastTable', kinds: [] },
+      { id: 'user:poltrona', type: 'auditoriumSeat', kinds: ['audience'], group: null },
+      { id: 'user:console', type: 'consoleDesk', kinds: ['nocSeat'] },
+      { id: 'user:video', type: 'consoleStand', kinds: [] },
+      { id: 'user:ring', type: 'ringLight', kinds: [] },
+    ];
+    for (const c of cases) {
+      const ghost = makeAddedSpec(box, c.type, c.id, 4, 4, Math.PI / 2);
+      expect(checkPlacement(box, ghost, none), c.id).toBeNull();
+      const applied = applyDecor(box, decor({ added: [{ id: c.id, ...toPlacement(box, ghost)! }] }));
+      const spots = linked(applied, c.id);
+      expect(spots.map((s) => s.kind), c.id).toEqual(c.kinds);
+      for (const s of spots) {
+        if (c.group !== undefined) expect(s.group ?? null, s.id).toBe(c.group);
+        const f = furn(applied, c.id);
+        if (f.footprint) expect(insideFootprint(f, s.approach![0], s.approach![1]), s.id).toBe(false);
+        // Quem usa olha para o móvel (exceto quem senta nele mesmo).
+        if (Math.hypot(f.x - s.x, f.z - s.z) > 0.1) expect(Math.sin(s.rot) * (f.x - s.x) + Math.cos(s.rot) * (f.z - s.z), s.id).toBeGreaterThan(0);
+      }
+      expect(unreachableSpots(applied), c.id).toEqual([]);
+    }
+    // Na planta: poltrona no auditório entra no grupo do treinamento; sofá na sala de jogos vira lugar de videogame.
+    const plan = buildFloorPlan(prodLikeInput());
+    const game = room(plan, 'gameRoom');
+    const aud = room(plan, 'auditorium');
+    const seat = makeAddedSpec(plan, 'auditoriumSeat', 'user:p2', aud.rect.x + aud.rect.w - 1.0, aud.rect.z + 1.0, -Math.PI / 2);
+    expect(seat.roomId).toBe('auditorium');
+    expect(spotsForFurniture(plan, seat).map((s) => [s.kind, s.group])).toEqual([['audience', 'auditorium']]);
+    const sofa = makeAddedSpec(plan, 'sofa', 'user:s2', game.rect.x + 3.5, game.rect.z + 1.5, 0);
+    expect(sofa.roomId).toBe('gameRoom');
+    expect(spotsForFurniture(plan, sofa).map((s) => s.kind)).toEqual(['gaming', 'gaming', 'gaming']);
+  });
+
+  it('móveis das salas novas são de área interna', () => {
+    const gx = BASE.site.x + 1.5;
+    const gz = BASE.site.z + 1.5;
+    for (const type of ['poolTable', 'arcadeCabinet', 'consoleStand', 'ringLight', 'studioCamera', 'podcastTable', 'auditoriumSeat', 'serverRack', 'microwave'] as const) {
+      expect(checkPlacement(BASE, spec(type, gx, gz), none), type).toBe('Esse móvel é de área interna');
+    }
+  });
+
+  it('catálogo: categoria Lazer e estúdio e tipos novos nas categorias da casa', () => {
+    const items = (id: string) => DECOR_CATALOG.find((c) => c.id === id)!.items.map((i) => i.type);
+    expect(items('leisure')).toEqual(['poolTable', 'arcadeCabinet', 'consoleStand', 'ringLight', 'studioCamera', 'podcastTable', 'auditoriumSeat']);
+    expect(items('office')).toContain('serverRack');
+    // Micro-ondas só existe em cima da bancada gerada: fora do catálogo (e, por isso, sem duplicar).
+    expect(DECOR_CATALOG.flatMap((c) => c.items.map((i) => i.type))).not.toContain('microwave');
+    expect(furnitureLabel('poolTable')).toBe('Mesa de sinuca');
+    expect(furnitureLabel('arcadeCabinet')).toBe('Fliperama');
+    expect(furnitureLabel('auditoriumSeat')).toBe('Poltrona de auditório');
+    const all = DECOR_CATALOG.flatMap((c) => c.items.map((i) => i.type));
+    expect(new Set(all).size).toBe(all.length);
+  });
+
+  it('poltrona de auditório bloqueia: nada fica em cima dela', () => {
+    const seat = of(BASE, 'auditoriumSeat')[0];
+    expect(checkPlacement(BASE, spec('plantSmall', seat.x, seat.z), none)).toBe('Ocupado por poltrona de auditório');
   });
 });
 

@@ -19,6 +19,7 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import { GeoBuilder, xfMatrix } from './geo';
 import { C, hashString, mix, safeHex, shade } from './palette';
 import { FURNITURE_SIZES } from './furniture-sizes';
+import { NOC_WALL_MESH, RACK_LED_MESH, updateRackLeds } from './furniture';
 import { SURFACE_WORLD_SIZE, createSurfaceTexture, disposeSurfaceTexture } from './floor-textures';
 import type { FurnitureContext, RoomLabel, WorldBuildOptions, WorldHandles, WorldItems } from './contracts';
 import type {
@@ -30,6 +31,7 @@ import type {
   QualityMode,
   Rect,
   RoomSpec,
+  SystemStatus,
   Vec2,
   WallMode,
   WallSpec,
@@ -887,6 +889,26 @@ interface Screen {
   phase: number;
 }
 
+type MappedMaterial = THREE.Material & { map: THREE.Texture | null };
+
+interface NocScreen {
+  /** Material original (o fantasma do modo decoração troca o da malha por um clone). */
+  mat: MappedMaterial;
+  /** Id do móvel: sai da lista quando o item é removido no modo editável. */
+  owner: string;
+}
+
+function hasMap(m: THREE.Material): m is MappedMaterial {
+  return 'map' in m;
+}
+
+function setMap(m: THREE.Material, map: THREE.Texture): void {
+  if (!hasMap(m) || m.map === map) return;
+  // Sem map -> com map muda o programa do shader; troca entre texturas não.
+  if (!m.map) m.needsUpdate = true;
+  m.map = map;
+}
+
 // ─── Móveis editáveis ────────────────────────────────────────────────────────
 
 interface GhostSlot {
@@ -1528,6 +1550,62 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
     }
   };
 
+  // ── Sala de servidores: telão de status e LEDs dos racks ──
+  const nocScreens: NocScreen[] = [];
+  let nocStatus: SystemStatus | null = null;
+  let nocStatusSet = false;
+  /** Textura do status atual (do TextureKit, que é o dono: nunca descartada aqui). */
+  let nocTex: THREE.Texture | null = null;
+  /** Há racks com LEDs (material compartilhado de furniture.ts): o update pisca. */
+  let rackLeds = false;
+
+  const applyNoc = (n: NocScreen) => {
+    if (!nocStatusSet) return;
+    nocTex ??= tex.nocWall(nocStatus);
+    setMap(n.mat, nocTex);
+    const ghost = ghostMats.get(n.mat);
+    if (ghost?.plain) setMap(ghost.plain, nocTex);
+    if (ghost?.invalid) setMap(ghost.invalid, nocTex);
+  };
+
+  const collectServerRoom = (objs: readonly THREE.Object3D[], owner: string) => {
+    for (const o of objs) {
+      o.traverse((c) => {
+        const mesh = c as THREE.Mesh;
+        if (!mesh.isMesh) return;
+        if (mesh.name === RACK_LED_MESH) rackLeds = true;
+        if (mesh.name !== NOC_WALL_MESH || Array.isArray(mesh.material) || !hasMap(mesh.material)) return;
+        const n: NocScreen = { mat: mesh.material, owner };
+        nocScreens.push(n);
+        applyNoc(n);
+      });
+    }
+  };
+
+  /** Telões do item removido: o material é dele (furniture.ts cria um por telão). */
+  const dropNoc = (owner: string) => {
+    for (let i = nocScreens.length - 1; i >= 0; i--) {
+      const n = nocScreens[i];
+      if (n.owner !== owner) continue;
+      nocScreens.splice(i, 1);
+      if (nocScreens.some((o) => o.mat === n.mat)) continue;
+      const ghost = ghostMats.get(n.mat);
+      if (ghost) {
+        ghost.plain?.dispose();
+        ghost.invalid?.dispose();
+        ghostMats.delete(n.mat);
+      }
+      n.mat.dispose();
+    }
+  };
+
+  function setSystemStatus(status: SystemStatus | null): void {
+    nocStatus = status;
+    nocStatusSet = true;
+    nocTex = null;
+    for (const n of nocScreens) applyNoc(n);
+  }
+
   const padMesh = (spec: FurnitureSpec): THREE.Mesh | null => {
     const size = spec.size ?? FURNITURE_SIZES[spec.type];
     const b = new GeoBuilder();
@@ -1597,6 +1675,7 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
       if (mesh.isMesh) mesh.geometry.dispose();
     });
     for (const s of e.screens) unregisterScreen(s);
+    dropNoc(e.spec.id);
   };
 
   /** Móvel no referencial LOCAL dentro de um Group próprio (null se o furnish falhar). */
@@ -1640,6 +1719,7 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
     for (const o of local) group.add(o);
     const e: ItemEntry = { spec, group, screens: [], pad: null, ghost: null };
     for (const [agentId, mesh] of localScreens) e.screens.push(registerScreen(agentId, mesh, group));
+    collectServerRoom(local, spec.id);
     freeze(group);
     placeEntry(e);
     return e;
@@ -1804,6 +1884,7 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
         grp.rotation.y = spec.rot;
         for (const o of local) grp.add(o);
         for (const [id, mesh] of localScreens) registerScreen(id, mesh, grp);
+        collectServerRoom(local, spec.id);
         freeze(grp);
         if (host) {
           let node = wallItemNodes.get(host);
@@ -2050,6 +2131,7 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
       }
       s.mat.color.setScalar(gain * (0.95 + 0.05 * Math.sin(time * 1.3 + s.phase)));
     }
+    if (rackLeds) updateRackLeds(mats, time);
   }
 
   function deskAnchor(agentId: string): THREE.Vector3 | null {
@@ -2188,6 +2270,8 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
     surfaceTextures.length = 0;
     screens.clear();
     screenList.length = 0;
+    nocScreens.length = 0;
+    nocTex = null;
     root.clear();
   }
 
@@ -2199,6 +2283,7 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
     update,
     setRoof,
     items: editable ? itemsApi : null,
+    setSystemStatus,
     restyleRooms,
     updateRoof,
     roomLabels,

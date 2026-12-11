@@ -792,6 +792,91 @@ const CEO_REPLY: readonly string[] = [
   'Muito bom. Vamos manter o ritmo.',
 ];
 
+// ─── Salas novas: sala de jogos, auditório, estúdio, servidores ──────────────
+
+/** Sinuca: fala de quem acabou de tacar e passa a vez (a sim fala pelo jogador que saiu da mira). */
+export const POOL_LINES: readonly string[] = [
+  'Essa foi direto na caçapa do canto.',
+  'Tacada difícil, mas arrisquei.',
+  'Quase! Faltou um pouco de efeito.',
+  'Sua vez. Capricha.',
+  'Deixei a mesa complicada pra você.',
+  'Fui de tabela e deu certo.',
+  'Agora quero ver você acertar essa.',
+  'Última bola. Quem perder paga o café.',
+];
+
+export const GAME_LINES: readonly string[] = [
+  'Mais uma partida e eu volto.',
+  'Essa fase é mais difícil do que parece.',
+  'Quase! Faltou muito pouco.',
+  'Bati meu recorde!',
+  'Revanche na próxima pausa.',
+  'Cinco minutos de jogo e a cabeça descansa.',
+  'Esse controle responde muito bem.',
+];
+
+export const TRAINING_OPEN_LINES: readonly string[] = [
+  'Pessoal, hoje o tema é integração de clientes novos.',
+  'Próximo slide: como organizamos o atendimento.',
+  'Esse é o ponto que mais faz diferença no dia a dia.',
+  'Vou mostrar um exemplo real do nosso fluxo.',
+  'Alguma dúvida até aqui? Podem perguntar.',
+  'Anotem esse passo: ele evita retrabalho.',
+  'Resumindo: processo claro e resposta rápida.',
+];
+
+export const TRAINING_MEMBER_LINES: readonly string[] = [
+  'Faz sentido. Dá para aplicar já nesta semana.',
+  'Esse exemplo ajudou bastante.',
+  'Dá para compartilhar os slides depois?',
+  'Anotado. Vou repassar para o time.',
+  'Isso resolve uma dúvida que eu tinha.',
+  'Posso fazer uma pergunta sobre esse fluxo?',
+];
+
+export const STUDIO_LINES: readonly string[] = [
+  'Gravando! Três, dois, um...',
+  'Vou repetir essa parte com mais energia.',
+  'Esse take ficou bom. Próxima cena.',
+  'No episódio de hoje: produtividade no dia a dia.',
+  'Luz boa, áudio limpo. Vamos lá.',
+  'Corta! Ficou ótimo.',
+  'Bem-vindos a mais um episódio.',
+];
+
+/** Rotina da sala de servidores: nada de afirmar status (o telão mostra o real). */
+export const SERVER_LINES: readonly string[] = [
+  'Conferindo os alertas da madrugada.',
+  'Organizando os cabos deste rack.',
+  'Ventilação do rack em ordem.',
+  'Checando os backups da noite.',
+  'Revisando os logs de acesso.',
+  'Hora de atualizar a documentação da infra.',
+];
+
+const SERVER_INCIDENT: ReadonlyArray<(c: string) => string> = [
+  (c) => `${c}: acompanhando de perto.`,
+  (c) => `Monitorando ${c} até normalizar.`,
+  (c) => `Logs de ${c} abertos. Investigando a causa.`,
+  (c) => `Alerta em ${c}. Já estou olhando.`,
+  (c) => `${c} ainda fora do normal. Sigo no posto.`,
+];
+
+/** Manutenção programada: trabalho planejado, tom calmo (nada de alerta). */
+const SERVER_MAINTENANCE: ReadonlyArray<(c: string) => string> = [
+  (c) => `Manutenção programada em ${c}. Acompanhando.`,
+  (c) => `${c} em manutenção programada. Sigo de olho.`,
+  (c) => `Acompanhando a janela de manutenção de ${c}.`,
+  (c) => `Manutenção de ${c} no cronograma. Conferindo o andamento.`,
+];
+
+/** Fala que ainda não está em DialogueApi (types.ts); SimOptions.dialogue exige as duas. */
+export interface MaintenanceDialogue {
+  /** Sala de servidores durante manutenção programada; vazio/espaços = rotina. */
+  maintenanceLine(component: string, rng: Rng): string;
+}
+
 function ceoReport(ceoName: string, doneToday: number, open: number, rng: Rng): string {
   const ceo = firstName(ceoName);
   const n = Math.max(0, Math.round(doneToday));
@@ -816,7 +901,7 @@ function ceoReport(ceoName: string, doneToday: number, open: number, rng: Rng): 
 
 // ─── API ─────────────────────────────────────────────────────────────────────
 
-export const dialogue: DialogueApi = {
+export const dialogue: DialogueApi & MaintenanceDialogue = {
   topicFor(sectorName, role) {
     const bySector = topicOf(sectorName);
     return bySector !== 'general' ? bySector : topicOf(role);
@@ -864,4 +949,17 @@ export const dialogue: DialogueApi = {
   allHandsMember: (title, rng) => (title ? pick(ALL_HANDS_UPDATE, rng)(title) : pick(ALL_HANDS_IDLE, rng)),
   ceoReport,
   ceoReply: (rng) => pick(CEO_REPLY, rng),
+  poolLine: (rng) => pick(POOL_LINES, rng),
+  gameLine: (rng) => pick(GAME_LINES, rng),
+  trainingOpen: (rng) => pick(TRAINING_OPEN_LINES, rng),
+  trainingMember: (rng) => pick(TRAINING_MEMBER_LINES, rng),
+  studioLine: (rng) => pick(STUDIO_LINES, rng),
+  serverLine: (component, rng) => {
+    const c = component?.trim();
+    return c ? pick(SERVER_INCIDENT, rng)(c) : pick(SERVER_LINES, rng);
+  },
+  maintenanceLine: (component, rng) => {
+    const c = component.trim();
+    return c ? pick(SERVER_MAINTENANCE, rng)(c) : pick(SERVER_LINES, rng);
+  },
 };

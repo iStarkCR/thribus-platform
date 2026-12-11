@@ -68,7 +68,11 @@ export type RoomKind =
   | 'bathroom'
   | 'reception'
   | 'corridor'
-  | 'terrace';
+  | 'terrace'
+  | 'noc'
+  | 'studio'
+  | 'auditorium'
+  | 'gameRoom';
 
 export type FloorKind = 'wood' | 'woodDark' | 'tile' | 'carpet' | 'concrete' | 'deck' | 'marble';
 
@@ -161,7 +165,25 @@ export type FurnitureType =
   | 'groundLight'
   | 'bench'
   | 'printer'
-  | 'phoneBooth';
+  | 'phoneBooth'
+  // Salas novas: servidores, estúdio, auditório, jogos, copa.
+  | 'serverRack'
+  | 'nocWall'
+  | 'consoleDesk'
+  | 'studioCamera'
+  | 'ringLight'
+  | 'podcastTable'
+  | 'backdrop'
+  | 'acousticPanel'
+  | 'stage'
+  | 'podium'
+  | 'auditoriumSeat'
+  | 'projectionScreen'
+  | 'poolTable'
+  | 'arcadeCabinet'
+  | 'consoleStand'
+  | 'dartboard'
+  | 'microwave';
 
 export interface FurnitureSpec {
   id: string;
@@ -212,7 +234,16 @@ export type SpotKind =
   | 'outdoorSeat'
   | 'whiteboard'
   | 'printer'
-  | 'reception';
+  | 'reception'
+  | 'rack'
+  | 'nocSeat'
+  | 'studioSeat'
+  | 'studioStage'
+  | 'audience'
+  | 'stage'
+  | 'pool'
+  | 'gaming'
+  | 'arcade';
 
 export type SpotPose = 'sit' | 'stand';
 
@@ -309,7 +340,11 @@ export type AnimState =
   | 'stretch'
   | 'think'
   | 'celebrate'
-  | 'present';
+  | 'present'
+  /** Sinuca: inclinado sobre a mesa, taco indo e vindo. */
+  | 'aim'
+  /** Videogame: mãos juntas segurando o controle (sentado ou em pé). */
+  | 'game';
 
 export type ActivityKind =
   | 'working'
@@ -327,7 +362,27 @@ export type ActivityKind =
 /** Cor/estado do marcador Δ flutuante sobre a cabeça. */
 export type IndicatorState = 'working' | 'idle' | 'waiting' | 'error' | 'talking' | 'away';
 
-export type HeldItem = 'mug' | 'papers' | 'laptop' | 'phone' | null;
+export type HeldItem = 'mug' | 'papers' | 'laptop' | 'phone' | 'cue' | 'controller' | null;
+
+// ─── Status dos sistemas (telão da sala de servidores) ───────────────────────
+
+export type SystemComponentStatus = 'operational' | 'degraded' | 'partial_outage' | 'major_outage' | 'maintenance';
+
+export interface SystemComponent {
+  id: string;
+  name: string;
+  status: SystemComponentStatus;
+  /** Uptime 30 dias (%), quando conhecido. */
+  uptime30d: number | null;
+}
+
+/** Dados REAIS (status_components/status_incidents); null = sem dados (nunca inventar). */
+export interface SystemStatus {
+  updatedAt: string | null;
+  components: SystemComponent[];
+  /** Incidentes abertos (não resolvidos). */
+  openIncidents: number;
+}
 
 export interface AgentPose {
   id: string;
@@ -430,7 +485,17 @@ export interface DialogueApi {
   /** Reunião geral: atualização de um participante (título da demanda em andamento, se houver). */
   allHandsMember(title: string | null, rng: Rng): string;
   ceoReport(ceoName: string, doneToday: number, open: number, rng: Rng): string;
-  ceoReply(rng: Rng): string;
+  ceoReply(rng: Rng): string;  /** Sinuca entre dois (fala de quem joga). */
+  poolLine(rng: Rng): string;
+  /** Videogame/fliperama. */
+  gameLine(rng: Rng): string;
+  /** Treinamento no auditório: quem apresenta abre; plateia comenta. */
+  trainingOpen(rng: Rng): string;
+  trainingMember(rng: Rng): string;
+  /** Estúdio (gravação/podcast). */
+  studioLine(rng: Rng): string;
+  /** Sala de servidores; `component` = nome do sistema com problema, se houver. */
+  serverLine(component: string | null, rng: Rng): string;
 }
 
 // ─── Engine → React ──────────────────────────────────────────────────────────

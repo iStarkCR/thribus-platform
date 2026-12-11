@@ -3,9 +3,9 @@
  *
  * Corpo = UMA SkinnedMesh com esqueleto procedural e skinning rígido: cada peça é
  * montada com o GeoBuilder (cor por vértice) já na pose de ligação e fica 100% presa
- * a um osso. Itens de mão (caneca, papéis, notebook, celular) e o ponto ouro do
- * marcador também são peças do corpo, ligadas a ossos próprios que vão a escala ~0
- * quando não usados — tudo continua numa única draw call com `mats.solid`.
+ * a um osso. Itens de mão (caneca, papéis, notebook, celular, taco, controle) e o
+ * ponto ouro do marcador também são peças do corpo, ligadas a ossos próprios que vão
+ * a escala ~0 quando não usados — tudo continua numa única draw call com `mats.solid`.
  *
  * Convenções da pose de ligação: personagem olhando para +Z, esquerda dele em +X.
  * Rotação em X: membros pendurados (braços/coxas) vão para a FRENTE com ângulo
@@ -61,6 +61,10 @@ const TAU = Math.PI * 2;
 /** Caneca relativa ao centro da mão direita (referencial do personagem). */
 const MUG_OFF: readonly [number, number, number] = [0.05, 0.03, 0.035];
 const PHONE_OFF: readonly [number, number, number] = [0.03, 0.015, 0.012];
+/** Taco de sinuca: modelado ao longo de +Z a partir da pegada (mão direita). */
+const CUE_LEN = 1.1;
+/** Quanto do taco sobra atrás da mão na tacada. */
+const CUE_BACK = 0.15;
 
 // ─── Esqueleto ───────────────────────────────────────────────────────────────
 
@@ -86,7 +90,9 @@ const B_PHONE = 18;
 const B_PAPERS = 19;
 const B_LAPTOP = 20;
 const B_MARKER = 21;
-const BONE_COUNT = 22;
+const B_CUE = 22;
+const B_PAD = 23;
+const BONE_COUNT = 24;
 
 /** Ossos com slot de quaternion no vetor de pose (0..16). */
 const QN = 17;
@@ -96,7 +102,15 @@ const S_ROOT_Y = S_HIP_Y + 2;
 const S_SHIN = S_HIP_Y + 3;
 const S_MUG_TILT = S_HIP_Y + 4;
 const S_PHONE_EAR = S_HIP_Y + 5;
-const CHANNELS = S_HIP_Y + 6;
+/** Taco: 0 = em pé ao lado do corpo, 1 = alinhado da mão direita à ponte (mão esquerda). */
+const S_CUE_AIM = S_HIP_Y + 6;
+/** Altura da base do taco em relação ao chão quando ele está em pé. */
+const S_CUE_LIFT = S_HIP_Y + 7;
+/** Controle: 0 = na mão direita, 1 = entre as duas mãos. */
+const S_PAD = S_HIP_Y + 8;
+const S_PAD_PITCH = S_HIP_Y + 9;
+const S_PAD_ROLL = S_HIP_Y + 10;
+const CHANNELS = S_HIP_Y + 11;
 const BLEND_BONES = [B_HIPS, B_SPINE, B_HEAD, B_SHL, B_ELL, B_HAL, B_SHR, B_ELR, B_HAR, B_THL, B_KNL, B_FTL, B_THR, B_KNR, B_FTR] as const;
 
 interface BoneDef {
@@ -134,6 +148,8 @@ function boneDefs(bw: number): BoneDef[] {
     d('papers', B_HAL, sx, HAND_Y),
     d('laptop', B_HAL, sx, HAND_Y),
     d('marker', B_ROOT, 0, MARKER_Y),
+    d('cue', B_HAR, -sx, HAND_Y),
+    d('controller', B_HAR, -sx, HAND_Y),
   ];
 }
 
@@ -720,6 +736,44 @@ function buildBody(look: CharacterLook): BodyOut {
     logo.dispose();
     lp.sphere(0.006, C.goldBright, { x: lx + 0.012, y: ly + 0.02 + 0.033, z: 0.02 }, 6, 4);
   }
+  {
+    // Segmentos ao longo de +Z (cyl gira com rx = π/2: rTop fica do lado da ponta).
+    const cue = G[B_CUE];
+    const seg = (z0: number, z1: number, rBack: number, rFront: number, color: string) =>
+      cue.cyl(rFront, rBack, z1 - z0, color, { x: -sx, y: HAND_Y, z: (z0 + z1) / 2, rx: HALF_PI }, 8, { grad: 0 });
+    const b = -CUE_BACK;
+    const tip = CUE_LEN - CUE_BACK;
+    seg(b, b + 0.012, 0.0158, 0.0165, '#1E1A18');
+    seg(b + 0.012, b + 0.33, 0.0165, 0.0148, C.walnutDark);
+    seg(b + 0.33, b + 0.344, 0.0152, 0.0152, C.gold);
+    seg(b + 0.344, b + 0.47, 0.0148, 0.0134, C.sageDeep);
+    seg(b + 0.47, tip - 0.03, 0.0128, 0.0086, mix(C.oakLight, C.creme, 0.45));
+    seg(tip - 0.03, tip - 0.008, 0.0086, 0.0086, C.white);
+    seg(tip - 0.008, tip, 0.0084, 0.0078, '#4E6E8E');
+  }
+  {
+    // Controle: +Y = face de cima (botões), -Z = lado das pegadas (voltado para quem joga).
+    const pad = G[B_PAD];
+    const body = '#2E3330';
+    const dark = '#191C1A';
+    pad.push({ x: -sx, y: HAND_Y }, () => {
+      pad.rbox(0.16, 0.03, 0.068, 0.013, body, {}, { grad: 0.15 });
+      for (const side of [1, -1] as const) {
+        pad.sphere(1, body, { x: side * 0.062, y: -0.009, z: -0.034, rx: 0.45, sx: 0.029, sy: 0.024, sz: 0.046 }, 8, 6);
+        pad.box(0.036, 0.01, 0.014, dark, { x: side * 0.052, y: 0.007, z: 0.034 }, { grad: 0 });
+      }
+      pad.cyl(0.011, 0.012, 0.013, dark, { x: 0.04, y: 0.019, z: 0.007 }, 8, { grad: 0 });
+      pad.cyl(0.011, 0.012, 0.013, dark, { x: -0.022, y: 0.019, z: -0.016 }, 8, { grad: 0 });
+      pad.box(0.026, 0.005, 0.008, dark, { x: 0.022, y: 0.016, z: -0.016 }, { grad: 0 });
+      pad.box(0.008, 0.005, 0.026, dark, { x: 0.022, y: 0.016, z: -0.016 }, { grad: 0 });
+      const buttons = [C.sageBright, C.goldBright, C.creme, C.sage] as const;
+      buttons.forEach((col, i) => {
+        const a = (i * TAU) / 4;
+        pad.sphere(0.0065, col, { x: -0.048 + Math.cos(a) * 0.013, y: 0.016, z: 0.005 + Math.sin(a) * 0.013 }, 6, 4);
+      });
+      pad.box(0.034, 0.004, 0.006, C.sageBright, { y: 0.0155, z: 0.026 }, { grad: 0 });
+    });
+  }
   // Ponto ouro no ápice do Δ (o anel em si é uma malha à parte, com cor de estado).
   G[B_MARKER].sphere(0.021, C.goldBright, { y: MARKER_Y + MARKER_R + 0.006 }, 10, 8);
 
@@ -1049,6 +1103,24 @@ const Q_PHONE_TEXT = new THREE.Quaternion()
   .setFromAxisAngle(X_AXIS, -2.18)
   .multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), -HALF_PI));
 const Q_LAP = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), -HALF_PI);
+const Z_AXIS = new THREE.Vector3(0, 0, 1);
+const Q_CUE_UP = new THREE.Quaternion().setFromUnitVectors(Z_AXIS, new THREE.Vector3(0, 1, 0));
+const _qc = new THREE.Quaternion();
+const _qd = new THREE.Quaternion();
+const _hr = new THREE.Vector3();
+const _hl = new THREE.Vector3();
+const _w = new THREE.Vector3();
+/** Origem dos ossos de item no referencial da mão (centro da mão). */
+const ITEM_REST = new THREE.Vector3(0, HAND_Y - WRIST_Y, 0);
+/** Linha da tacada (referencial raiz): pegada ao lado do quadril direito e ponte sobre a mesa. */
+const AIM_GRIP: readonly [number, number, number] = [-0.15, 0.775, -0.1];
+const AIM_BRIDGE: readonly [number, number, number] = [-0.03, 0.755, 0.44];
+/** Meia distância entre as pegadas do controle (= mãos na pose de jogo). */
+const PAD_GRIP_X = 0.064;
+/** Centro do controle relativo à mão direita (referencial do corpo) quando seguro com uma mão. */
+const PAD_ONE_HAND = new THREE.Vector3(0.058, 0.01, 0.034);
+/** Centro do controle relativo ao ponto médio das mãos: as pegadas ficam nas palmas. */
+const PAD_TWO_HANDS = new THREE.Vector3(0, 0.024, 0.028);
 
 function writeQ(o: Float32Array, bone: number, q: THREE.Quaternion): void {
   const i = bone * 4;
@@ -1191,6 +1263,11 @@ function evaluate(o: Float32Array, anim: AnimState, e: EvalIn): void {
   let haRz = 0;
   let mugTilt = 0;
   let phoneEar = 0;
+  let cueAim = 0;
+  let cueLift = 0.012;
+  let pad = 0;
+  let padPitch = -0.25;
+  let padRoll = 0;
   let rightBusy = false;
   let leftBusy = false;
   const L = e.ikL;
@@ -1380,6 +1457,60 @@ function evaluate(o: Float32Array, anim: AnimState, e: EvalIn): void {
       leftBusy = g > 0.2;
       break;
     }
+    case 'aim': {
+      // Lado direito do quadril para trás, perna esquerda à frente, tronco ~35° sobre a mesa.
+      hipY -= 0.025 * st;
+      hipZ = -0.06 * st;
+      hpY = -0.22;
+      spX = 0.61 + 0.01 * br;
+      spY = -0.12;
+      spZ = 0;
+      hdX = -0.42 + 0.02 * Math.sin(tt * 0.6);
+      hdY = 0.3;
+      hdZ = 0;
+      thLx = thSit - 0.28 * st;
+      knL = knSit + 0.3 * st;
+      thLz = 0.1 * st + 0.07 * s;
+      thRx = thSit + 0.12 * st;
+      knR = knSit + 0.05 * st;
+      thRz = -0.1 * st - 0.07 * s;
+      const [gx, gy, gz] = AIM_GRIP;
+      const [bx, by, bz] = AIM_BRIDGE;
+      const k = cueStroke(e.tau) / Math.hypot(bx - gx, by - gy, bz - gz);
+      req(R, 1, F_ROOT, gx + (bx - gx) * k, gy + (by - gy) * k, gz + (bz - gz) * k, -0.35, 0.3, -1);
+      req(L, 1, F_ROOT, bx, by + 0.003 * Math.sin(tt * 1.3), bz, 0.5, -0.4, 0);
+      haLx = -0.3;
+      cueAim = 1;
+      rightBusy = true;
+      leftBusy = true;
+      break;
+    }
+    case 'game': {
+      // Polegares/antebraços tremendo de leve; de vez em quando uma "curva" inclina corpo e controle.
+      const jit = 0.5 * Math.sin(tt * 19) + 0.5 * Math.sin(tt * 31 + 1.3);
+      const jit2 = 0.5 * Math.sin(tt * 23 + 0.7) + 0.5 * Math.sin(tt * 29 + 2.1);
+      const steer = Math.sin(tt * 0.9) * bump(fract(tt / 6.5 + e.phase), 0.45, 0.85, 0.12);
+      spX = 0.1 + 0.05 * s + 0.01 * br + 0.03 * Math.abs(steer);
+      spZ = -0.05 * steer;
+      hdX = 0.05 + 0.015 * Math.sin(tt * 1.1);
+      hdY = 0.06 * steer;
+      hdZ = 0.05 * steer;
+      const sway = 0.015 * Math.sin(tt * 0.5) * st;
+      hpZ = sway;
+      thLz -= sway;
+      thRz -= sway;
+      padRoll = 0.3 * steer;
+      padPitch = -0.5 + 0.03 * jit;
+      const lift = PAD_GRIP_X * Math.sin(padRoll);
+      req(L, 1, F_SPINE, PAD_GRIP_X, 0.07 + lift + 0.004 * jit, 0.22 + 0.003 * jit2, 0.35, -0.3, -0.1);
+      req(R, 1, F_SPINE, -PAD_GRIP_X, 0.07 - lift + 0.004 * jit2, 0.22 + 0.003 * jit, -0.35, -0.3, -0.1);
+      haLx = 0.1 * jit;
+      haRx = 0.1 * jit2;
+      pad = 1;
+      rightBusy = true;
+      leftBusy = true;
+      break;
+    }
   }
 
   // ── Itens nas mãos ──
@@ -1399,6 +1530,26 @@ function evaluate(o: Float32Array, anim: AnimState, e: EvalIn): void {
     if (s < 0.5) {
       shLz = e.held === 'laptop' ? 0.22 : 0.17;
       elL = Math.min(elL, -0.3);
+    }
+  }
+  // Taco e controle prevalecem sobre gestos: a mão não larga o item para gesticular.
+  if (e.held === 'cue' && anim !== 'aim') {
+    if (anim === 'walk') {
+      shRx *= 0.15;
+      elR = -0.3;
+      cueLift = 0.06;
+    } else {
+      req(R, 1, F_SPINE, -(e.sx + 0.07), 0.03 + 0.005 * Math.sin(tt * 0.8), 0.13, -0.3, -0.25, -0.2);
+    }
+  } else if (e.held === 'controller' && anim !== 'game') {
+    if (anim === 'walk' || anim === 'wave' || anim === 'stretch' || anim === 'celebrate') {
+      if (anim === 'walk') shRx *= 0.4;
+      padPitch = -0.2;
+    } else {
+      req(L, 1, F_SPINE, PAD_GRIP_X, 0.035, 0.2, 0.35, -0.3, -0.1);
+      req(R, 1, F_SPINE, -PAD_GRIP_X, 0.035, 0.2, -0.35, -0.3, -0.1);
+      pad = 1;
+      padPitch = -0.35;
     }
   }
 
@@ -1424,6 +1575,11 @@ function evaluate(o: Float32Array, anim: AnimState, e: EvalIn): void {
   o[S_SHIN] = 1 + (e.shinK - 1) * s;
   o[S_MUG_TILT] = mugTilt;
   o[S_PHONE_EAR] = phoneEar;
+  o[S_CUE_AIM] = cueAim;
+  o[S_CUE_LIFT] = cueLift;
+  o[S_PAD] = pad;
+  o[S_PAD_PITCH] = padPitch;
+  o[S_PAD_ROLL] = padRoll;
 
   // ── IK por cima do FK ──
   if (L.w > 0.001) solveArm(o, 1, e.sx, L);
@@ -1439,6 +1595,19 @@ function carryMug(e: EvalIn, hipZ: number, out: THREE.Vector3): number {
   }
   out.set(-0.15, 0.03, 0.17);
   return F_SPINE;
+}
+
+/**
+ * Deslocamento da mão do taco ao longo da linha (negativo = para trás): duas puxadas
+ * lentas de ensaio, pausa atrás, tacada rápida, segura e volta.
+ */
+function cueStroke(t: number): number {
+  const c = t % 4.6;
+  if (c < 2.6) return -0.045 * (1 - Math.cos((c / 1.3) * TAU));
+  if (c < 3.2) return -0.1 * sstep(2.6, 3.0, c);
+  if (c < 3.4) return -0.1 + 0.18 * sstep(3.2, 3.36, c);
+  if (c < 4.0) return 0.08;
+  return 0.08 * (1 - sstep(4.0, 4.6, c));
 }
 
 /** Pernas sentadas: inclinação das coxas e alongamento da canela para o pé tocar o chão. */
@@ -1504,9 +1673,9 @@ export function createCharacter(id: string, look: CharacterLook, mats: Materials
   root.updateMatrixWorld(true);
   const skeleton = new THREE.Skeleton(bones);
   body.bind(skeleton);
-  // Esfera generosa fixa: evita recomputar o bounding do skinning e cobre braços para cima + marcador.
+  // Esfera generosa fixa: evita recomputar o bounding do skinning e cobre braços para cima, marcador e taco.
   body.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0.98, 0), 1.25);
-  body.boundingBox = new THREE.Box3(new THREE.Vector3(-0.9, -0.1, -0.9), new THREE.Vector3(0.9, 2.2, 0.9));
+  body.boundingBox = new THREE.Box3(new THREE.Vector3(-1, -0.1, -1), new THREE.Vector3(1, 2.2, 1));
 
   // Marcador Δ: anel com material próprio (cor de estado) preso ao osso do marcador.
   const markerGeo = triangleRing(MARKER_R, 0.024, 0.022);
@@ -1604,9 +1773,11 @@ export function createCharacter(id: string, look: CharacterLook, mats: Materials
   let sSm = 0;
   let hipSm = HIP_Y;
   let walkPh = phase * TAU;
-  const itemScale = [0, 0, 0, 0];
-  const itemBones = [B_MUG, B_PHONE, B_PAPERS, B_LAPTOP];
-  const itemKinds: HeldItem[] = ['mug', 'phone', 'papers', 'laptop'];
+  const itemScale = [0, 0, 0, 0, 0, 0];
+  const itemBones = [B_MUG, B_PHONE, B_PAPERS, B_LAPTOP, B_CUE, B_PAD];
+  const itemKinds: HeldItem[] = ['mug', 'phone', 'papers', 'laptop', 'cue', 'controller'];
+  const cueSlot = itemBones.indexOf(B_CUE);
+  const padSlot = itemBones.indexOf(B_PAD);
   let indState: IndicatorState = 'idle';
   let indVisible = true;
   let colorState: IndicatorState = 'idle';
@@ -1628,8 +1799,48 @@ export function createCharacter(id: string, look: CharacterLook, mats: Materials
     bones[B_FTR].scale.y = 1 / k;
   }
 
+  /** Centro da mão (referencial do corpo) a partir das rotações já aplicadas aos ossos. */
+  function handCenter(hand: number, out: THREE.Vector3): THREE.Vector3 {
+    out.copy(ITEM_REST);
+    for (let b = hand; b >= 0; b = defs[b].parent) out.applyQuaternion(bones[b].quaternion).add(bones[b].position);
+    return out;
+  }
+
+  /**
+   * Taco: em pé com a base no chão (a mão desliza ao longo dele) ou, mirando, apontado
+   * da mão direita para a ponte. `inv` = inversa da rotação da mão direita no corpo.
+   */
+  function placeCue(o: Float32Array, inv: THREE.Quaternion): void {
+    const k = clamp(o[S_CUE_AIM], 0, 1);
+    handCenter(B_HAR, _hr);
+    _qc.copy(Q_CUE_UP);
+    if (k > 0.001) {
+      handCenter(B_HAL, _hl).sub(_hr);
+      if (_hl.lengthSq() > 1e-6) _qc.slerp(_qd.setFromUnitVectors(Z_AXIS, _hl.normalize()), k);
+    }
+    const slide = (1 - k) * clamp(CUE_BACK + o[S_CUE_LIFT] - _hr.y, CUE_BACK + 0.12 - CUE_LEN, CUE_BACK);
+    _w.copy(Z_AXIS).applyQuaternion(_qc).multiplyScalar(slide).applyQuaternion(inv);
+    bones[B_CUE].position.copy(ITEM_REST).add(_w);
+    bones[B_CUE].quaternion.copy(inv).multiply(_qc);
+  }
+
+  /** Controle entre as duas mãos (ou só na direita), com inclinação própria. */
+  function placePad(o: Float32Array, inv: THREE.Quaternion): void {
+    const k = clamp(o[S_PAD], 0, 1);
+    handCenter(B_HAR, _hr);
+    _w.copy(PAD_ONE_HAND);
+    if (k > 0.001) {
+      handCenter(B_HAL, _hl).sub(_hr).multiplyScalar(0.5).add(PAD_TWO_HANDS);
+      _w.lerp(_hl, k);
+    }
+    _e.set(o[S_PAD_PITCH], 0, o[S_PAD_ROLL], 'ZXY');
+    _qc.setFromEuler(_e);
+    bones[B_PAD].position.copy(ITEM_REST).add(_w.applyQuaternion(inv));
+    bones[B_PAD].quaternion.copy(inv).multiply(_qc);
+  }
+
   /** Mantém os itens "em pé" no referencial do personagem, seja qual for a pose do braço. */
-  function orientItems(o: Float32Array, s: number): void {
+  function orientItems(o: Float32Array, s: number, held: HeldItem): void {
     const qH = bones[B_HIPS].quaternion;
     const qS = bones[B_SPINE].quaternion;
     // Mão direita.
@@ -1639,6 +1850,8 @@ export function createCharacter(id: string, look: CharacterLook, mats: Materials
     bones[B_MUG].quaternion.copy(_qa).multiply(_qb);
     _qb.copy(Q_PHONE_TEXT).slerp(_q.identity(), clamp(o[S_PHONE_EAR], 0, 1));
     bones[B_PHONE].quaternion.copy(_qa).multiply(_qb);
+    if (held === 'cue' || itemScale[cueSlot] > 0.001) placeCue(o, _qa);
+    if (held === 'controller' || itemScale[padSlot] > 0.001) placePad(o, _qa);
     // Mão esquerda (papéis/notebook deitam no colo quando sentado).
     _qa.copy(qH).multiply(qS).multiply(bones[B_SHL].quaternion).multiply(bones[B_ELL].quaternion).multiply(bones[B_HAL].quaternion).invert();
     _qb.identity().slerp(Q_LAP, sstep(0.4, 0.9, s));
@@ -1724,7 +1937,7 @@ export function createCharacter(id: string, look: CharacterLook, mats: Materials
       for (let i = S_HIP_Y; i < CHANNELS; i++) cur[i] = from[i] + (tgt[i] - from[i]) * k;
     }
     applyBones(cur);
-    orientItems(cur, sSm);
+    orientItems(cur, sSm, pose.held);
 
     // Itens: surgem/somem com uma escala rápida.
     const kI = snap ? 1 : 1 - Math.exp(-dt * 18);
@@ -1821,7 +2034,7 @@ export function createCharacter(id: string, look: CharacterLook, mats: Materials
   // Pose inicial válida antes do primeiro apply (evita um frame na pose de ligação).
   evaluate(cur, 'idle', ein);
   applyBones(cur);
-  orientItems(cur, 0);
+  orientItems(cur, 0, null);
 
   return { id, root, hitbox, anchor, apply, setIndicator, setHighlight, dispose };
 }

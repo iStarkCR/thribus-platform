@@ -9,6 +9,12 @@ import { clsx } from 'clsx';
 import {
   Archive,
   Armchair,
+  Camera,
+  Gamepad2,
+  Joystick,
+  Mic,
+  Microwave,
+  Server,
   Briefcase,
   BriefcaseBusiness,
   Check,
@@ -97,6 +103,15 @@ const ITEM_ICON: Partial<Record<FurnitureType, LucideIcon>> = {
   rock: Mountain,
   bench: StretchHorizontal,
   groundLight: Lightbulb,
+  poolTable: CircleDot,
+  arcadeCabinet: Joystick,
+  consoleStand: Gamepad2,
+  ringLight: Circle,
+  studioCamera: Camera,
+  podcastTable: Mic,
+  auditoriumSeat: Armchair,
+  serverRack: Server,
+  microwave: Microwave,
 };
 
 const CATEGORY_ICON: Record<CatalogCategory['id'], LucideIcon> = {
@@ -105,6 +120,7 @@ const CATEGORY_ICON: Record<CatalogCategory['id'], LucideIcon> = {
   kitchen: Coffee,
   plants: Sprout,
   garden: Trees,
+  leisure: Gamepad2,
 };
 
 /** Paleta Thribus + alguns neutros. null = cor padrão da planta. */

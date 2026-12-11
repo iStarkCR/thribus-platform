@@ -1,5 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { DESK_TOPIC_LINES, GENERIC_THREADS, SOLO_LINES, TOPIC_THREADS, dialogue } from './dialogue';
+import {
+  DESK_TOPIC_LINES,
+  GAME_LINES,
+  GENERIC_THREADS,
+  POOL_LINES,
+  SERVER_LINES,
+  SOLO_LINES,
+  STUDIO_LINES,
+  TOPIC_THREADS,
+  TRAINING_MEMBER_LINES,
+  TRAINING_OPEN_LINES,
+  dialogue,
+} from './dialogue';
 import type { Persona, Rng, SectorTopic, SoloPlace } from './types';
 
 function mulberry32(seed: number): Rng {
@@ -50,6 +62,19 @@ const workLines = (): string[] => [
   ...allVariants((r) => dialogue.kickoffMember(TITLE, r)),
   ...[0, 1, 2, 7].flatMap((n) => [0, 1, 4].flatMap((o) => allVariants((r) => dialogue.ceoReport(LONG_NAME, n, o, r)))),
   ...allVariants((r) => dialogue.ceoReply(r)),
+  ...roomLines(),
+];
+
+/** Falas das salas novas (todas as variações). */
+const roomLines = (): string[] => [
+  ...allVariants((r) => dialogue.poolLine(r)),
+  ...allVariants((r) => dialogue.gameLine(r)),
+  ...allVariants((r) => dialogue.trainingOpen(r)),
+  ...allVariants((r) => dialogue.trainingMember(r)),
+  ...allVariants((r) => dialogue.studioLine(r)),
+  ...allVariants((r) => dialogue.serverLine(null, r)),
+  ...allVariants((r) => dialogue.serverLine('Banco de dados', r)),
+  ...allVariants((r) => dialogue.maintenanceLine('Banco de dados', r)),
 ];
 
 describe('banco de conversas', () => {
@@ -314,5 +339,78 @@ describe('falas de trabalho', () => {
       ];
     };
     expect(run(11)).toEqual(run(11));
+  });
+});
+
+describe('falas das salas novas', () => {
+  const banks: Array<[string, readonly string[], (r: Rng) => string]> = [
+    ['poolLine', POOL_LINES, (r) => dialogue.poolLine(r)],
+    ['gameLine', GAME_LINES, (r) => dialogue.gameLine(r)],
+    ['trainingOpen', TRAINING_OPEN_LINES, (r) => dialogue.trainingOpen(r)],
+    ['trainingMember', TRAINING_MEMBER_LINES, (r) => dialogue.trainingMember(r)],
+    ['studioLine', STUDIO_LINES, (r) => dialogue.studioLine(r)],
+    ['serverLine', SERVER_LINES, (r) => dialogue.serverLine(null, r)],
+  ];
+
+  it.each(banks)('%s: ≥ 5 variações curtas, todas alcançáveis, sem placeholder', (_name, bank, fn) => {
+    expect(bank.length).toBeGreaterThanOrEqual(5);
+    const variants = allVariants(fn);
+    expect(new Set(variants)).toEqual(new Set(bank));
+    for (const s of bank) {
+      expect(s.length, s).toBeLessThanOrEqual(72);
+      expect(s, s).not.toMatch(/[{}]|null|undefined/);
+    }
+  });
+
+  it('serverLine cita o sistema com problema; vazio/espaços = rotina', () => {
+    const withC = allVariants((r) => dialogue.serverLine('Integrações de pagamento', r));
+    expect(withC.length).toBeGreaterThanOrEqual(3);
+    for (const s of withC) {
+      expect(s).toContain('Integrações de pagamento');
+      expect(s.replace('Integrações de pagamento', '').length).toBeLessThanOrEqual(72);
+    }
+    const routine = new Set(SERVER_LINES);
+    for (const c of [null, '', '   ']) {
+      for (const s of allVariants((r) => dialogue.serverLine(c, r))) expect(routine.has(s), s).toBe(true);
+    }
+  });
+
+  it('poolLine é de quem acabou de tacar: não anuncia a próxima tacada nem reage à do outro', () => {
+    for (const s of POOL_LINES) expect(s, s).not.toMatch(/\b(vou|vai)\b|pra mim|boa tacada/i);
+  });
+
+  it('maintenanceLine cita o sistema em tom calmo (nenhuma fala de incidente); vazio/espaços = rotina', () => {
+    const c = 'Integrações de pagamento';
+    const withC = allVariants((r) => dialogue.maintenanceLine(c, r));
+    expect(withC.length).toBeGreaterThanOrEqual(3);
+    const incident = new Set(allVariants((r) => dialogue.serverLine(c, r)));
+    for (const s of withC) {
+      expect(s).toContain(c);
+      expect(s).toMatch(/manutenção/i);
+      expect(s).not.toMatch(/alerta|fora do normal|investigando/i);
+      expect(incident.has(s), s).toBe(false);
+      expect(s.replace(c, '').length).toBeLessThanOrEqual(72);
+    }
+    const routine = new Set(SERVER_LINES);
+    for (const e of ['', '   ']) {
+      for (const s of allVariants((r) => dialogue.maintenanceLine(e, r))) expect(routine.has(s), s).toBe(true);
+    }
+  });
+
+  it('é determinístico com rng semeado', () => {
+    const run = (seed: number) => {
+      const rng = mulberry32(seed);
+      return [
+        dialogue.poolLine(rng),
+        dialogue.gameLine(rng),
+        dialogue.trainingOpen(rng),
+        dialogue.trainingMember(rng),
+        dialogue.studioLine(rng),
+        dialogue.serverLine('API', rng),
+        dialogue.serverLine(null, rng),
+        dialogue.maintenanceLine('API', rng),
+      ];
+    };
+    expect(run(21)).toEqual(run(21));
   });
 });

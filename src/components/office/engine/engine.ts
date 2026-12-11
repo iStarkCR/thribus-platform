@@ -36,6 +36,7 @@ import type {
   QualityMode,
   Rect,
   SimEvent,
+  SystemStatus,
   TimeOfDayMode,
   WallMode,
 } from './types';
@@ -352,6 +353,13 @@ export function createOfficeEngine(
   let decor: DecorController | null = null;
   /** Tempo congelado dos personagens enquanto decora (pose parada, sem respirar/digitar). */
   let decorTime = 0;
+  /** Status real dos sistemas (telão + infra); sobrevive aos rebuilds. */
+  let systemStatus: SystemStatus | null = null;
+  let systemStatusKey = 'null';
+  /** Componentes fora do normal (degradado ou fora do ar). */
+  let incidentNames: string[] = [];
+  /** Componentes em manutenção programada (não são incidente). */
+  let maintenanceNames: string[] = [];
   const steerKeys = new Set<string>();
   let steerSent: [number, number] = [0, 0];
   let rafId = 0;
@@ -637,6 +645,8 @@ export function createOfficeEngine(
     applyLighting();
     shadowDirty = true;
     world.setRoof(roofOn);
+    world.setSystemStatus(systemStatus);
+    sim.setIncidents(incidentNames, maintenanceNames);
     steerSent = [0, 0];
     if (avatarControl) {
       if (ceoId) sim.setControlled(CEO_ID, true);
@@ -1212,6 +1222,12 @@ export function createOfficeEngine(
         });
       }
     },
+    focusRoom(roomId) {
+      const room = current?.plan.rooms.find((r) => r.id === roomId);
+      if (!room) return;
+      const { x, z, w, d } = room.rect;
+      cam.focus(x + w / 2, z + d / 2, Math.max(11, Math.max(w, d) * 2.6));
+    },
     focusSector(sectorId) {
       if (!current) return;
       const roomId = current.plan.roomBySector[sectorId];
@@ -1273,6 +1289,17 @@ export function createOfficeEngine(
       decorOverrides = next;
       // Decorando, a sessão manda: os novos só aparecem se ela for descartada.
       if (!decor && lastInput) scheduleBuild(lastInput);
+    },
+    setSystemStatus(status) {
+      const key = JSON.stringify(status);
+      if (key === systemStatusKey) return;
+      systemStatusKey = key;
+      systemStatus = status;
+      const components = status?.components ?? [];
+      incidentNames = components.filter((c) => c.status !== 'operational' && c.status !== 'maintenance').map((c) => c.name);
+      maintenanceNames = components.filter((c) => c.status === 'maintenance').map((c) => c.name);
+      current?.world.setSystemStatus(systemStatus);
+      current?.sim.setIncidents(incidentNames, maintenanceNames);
     },
     setDecorMode(on, commit = false) {
       if (on) {

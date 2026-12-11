@@ -21,6 +21,7 @@ import type {
   Rect,
   RoomKind,
   RoomSpec,
+  SystemStatus,
   TimeOfDayMode,
   Vec2,
   WallMode,
@@ -38,6 +39,10 @@ export interface TextureKit {
   logoMark(transparent: boolean): THREE.Texture;
   /** Pintura do telhado 16:5 — Δ + nome da empresa em letras grandes, fundo floresta com filete ouro. */
   roofSign(companyName: string): THREE.Texture;
+  /** Telão da sala de servidores 2:1 com o status REAL; null = "Sem dados de status". Cache por conteúdo. */
+  nocWall(status: SystemStatus | null): THREE.Texture;
+  /** Slide 16:9 do auditório (marca Thribus + título). */
+  slides(title: string): THREE.Texture;
   /** Plaquinha de porta/mesa: texto principal + subtítulo opcional, filete na cor de destaque. 4:1 */
   nameplate(text: string, sub: string | undefined, accent: string): THREE.Texture;
   /** Quadro branco com rabiscos/diagramas determinísticos. 16:9 */
@@ -129,6 +134,8 @@ export interface WorldHandles {
   setRoof(on: boolean): void;
   /** Presente só com WorldBuildOptions.editable. */
   items: WorldItems | null;
+  /** Redesenha o(s) telão(ões) da sala de servidores com o status real (null = sem dados). */
+  setSystemStatus(status: SystemStatus | null): void;
   /**
    * Refaz pintura das paredes e pisos a partir de `rooms` (RoomSpec.paint/floor), sem
    * reconstruir móveis. Retorna true (o engine refaz a sombra).
@@ -236,6 +243,8 @@ export interface OfficeEngineApi {
   resetView(): void;
   focusAgent(id: string, follow?: boolean): void;
   focusSector(sectorId: string): void;
+  /** Centraliza a câmera numa sala qualquer (servidores, estúdio, auditório...). */
+  focusRoom(roomId: string): void;
   select(id: string | null): void;
   /** Balão disparado pela UI (ex.: resposta do chat inline aparece sobre o personagem). */
   say(agentId: string, text: string, kind?: BubbleKind): void;
@@ -248,6 +257,8 @@ export interface OfficeEngineApi {
   setRoof(on: boolean): void;
   /** Overrides salvos da empresa atual: aplicados em todo build (reconstrói se mudaram). */
   setDecorOverrides(ov: DecorOverrides | null): void;
+  /** Status real dos sistemas (telão + comportamento da infra). Reaplicado após rebuild. */
+  setSystemStatus(status: SystemStatus | null): void;
   /**
    * Entra/sai do modo decoração (pausa a simulação, móveis editáveis, sem avatar/telhado/reunião).
    * Ao sair: commit=true mantém as edições como overrides em vigor; false descarta as da sessão.

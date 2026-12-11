@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { dialogue as realDialogue } from './dialogue';
+import type { MaintenanceDialogue } from './dialogue';
+import { FURNITURE_SIZES } from './furniture-sizes';
 import { buildFloorPlan } from './layout';
 import { NavGrid } from './nav';
 import { OfficeSim } from './sim';
@@ -86,7 +89,7 @@ const straightNav: NavLike = {
   lineClear: () => true,
 };
 
-const fakeDialogue: DialogueApi = {
+const fakeDialogue: DialogueApi & MaintenanceDialogue = {
   topicFor: () => 'general',
   smallTalk: (a, b) => [
     { speaker: 0, text: `oi ${b.name}` },
@@ -111,6 +114,13 @@ const fakeDialogue: DialogueApi = {
   allHandsMember: (title) => `allhands ${title ?? '-'}`,
   ceoReport: (ceoName, doneToday, open) => `report ${ceoName} ${doneToday} ${open}`,
   ceoReply: () => 'reply',
+  poolLine: () => 'pool',
+  gameLine: () => 'game',
+  trainingOpen: () => 'training open',
+  trainingMember: () => 'training member',
+  studioLine: () => 'studio',
+  serverLine: (component) => `server ${component ?? '-'}`,
+  maintenanceLine: (component) => `maintenance ${component}`,
 };
 
 const SECTORS: OfficeSector[] = [
@@ -561,6 +571,371 @@ describe('OfficeSim', () => {
   });
 });
 
+// ─── Salas novas (servidores, estúdio, auditório, jogos) ─────────────────────
+
+/**
+ * Planta mínima + faixa sul com as salas novas: sala de servidores (2 racks + posto),
+ * estúdio (palco de gravação + 2 lugares de podcast), auditório (palco + 6 poltronas),
+ * sala de jogos (sinuca, sofá do videogame com 3 lugares, fliperama). Mesmos `group`
+ * que o layout usa (mesa de sinuca/podcast, 'gaming', 'auditorium').
+ */
+function makeRoomsPlan(): FloorPlan {
+  const plan = makePlan();
+  plan.bounds = { x: 0, z: 0, w: 26, d: 18 };
+  plan.site = { x: -5, z: -5, w: 36, d: 28 };
+  plan.rooms.push(
+    room('noc', 'noc', 0, 12, 5, 6),
+    room('studio', 'studio', 5, 12, 5, 6),
+    room('aud', 'auditorium', 10, 12, 8, 6),
+    room('games', 'gameRoom', 18, 12, 8, 6),
+  );
+  plan.spots.push(
+    sit('desk-a4', 'desk', 1.5, 4.5, Math.PI, 'sec', { agentId: 'a4' }),
+    sit('desk-a5', 'desk', 4, 4.5, Math.PI, 'sec', { agentId: 'a5' }),
+    sit('desk-a6', 'desk', 6.5, 4.5, Math.PI, 'sec', { agentId: 'a6' }),
+    sit('desk-a7', 'desk', 7.5, 3.2, Math.PI, 'sec', { agentId: 'a7' }),
+    stand('rack-1', 'rack', 1, 14.5, Math.PI / 2, 'noc'),
+    stand('rack-2', 'rack', 1, 16, Math.PI / 2, 'noc'),
+    sit('noc-seat', 'nocSeat', 3.5, 13.5, Math.PI, 'noc'),
+    stand('studio-stage', 'studioStage', 7.5, 13, 0, 'studio'),
+    sit('studio-seat-1', 'studioSeat', 6.5, 16, Math.PI / 2, 'studio', { group: 'pod-table' }),
+    sit('studio-seat-2', 'studioSeat', 8.5, 16, -Math.PI / 2, 'studio', { group: 'pod-table' }),
+    stand('stage', 'stage', 11, 15, Math.PI / 2, 'aud'),
+    ...Array.from({ length: 6 }, (_, i) => sit(`audience-${i}`, 'audience', 13.5 + Math.floor(i / 3), 14 + (i % 3) * 0.7, -Math.PI / 2, 'aud', { group: 'auditorium' })),
+    stand('pool-1', 'pool', 20, 13.2, Math.PI, 'games', { group: 'pool-table' }),
+    stand('pool-2', 'pool', 21, 15.8, 0, 'games', { group: 'pool-table' }),
+    ...Array.from({ length: 3 }, (_, i) => sit(`gaming-${i}`, 'gaming', 23.5, 14 + i * 0.6, -Math.PI / 2, 'games', { group: 'gaming' })),
+    stand('arcade-1', 'arcade', 25, 17, 0, 'games'),
+  );
+  Object.assign(plan.deskByAgent, { a4: 'desk-a4', a5: 'desk-a5', a6: 'desk-a6', a7: 'desk-a7' });
+  return plan;
+}
+
+const ROOM_SECTORS: OfficeSector[] = [
+  ...SECTORS,
+  { id: 's3', name: 'Marketing', color: '#C6A45A', sortOrder: 2 },
+  { id: 's4', name: 'Infraestrutura', color: '#3F5A36', sortOrder: 3 },
+];
+
+function makeRoomsAgents(): OfficeAgent[] {
+  const extra: OfficeAgent[] = [
+    { id: 'a4', name: 'Argos', role: 'SRE', sectorId: 's4', status: 'online', isSupervisor: false },
+    { id: 'a5', name: 'Lia', role: 'Social media', sectorId: 's3', status: 'online', isSupervisor: false },
+    { id: 'a6', name: 'Nina', role: 'Analista', sectorId: 's2', status: 'online', isSupervisor: false },
+    { id: 'a7', name: 'Caio', role: 'Analista', sectorId: 's2', status: 'online', isSupervisor: false },
+  ];
+  return [...makeAgents(), ...extra].map((a) => (a.id === 'a2' ? { ...a, role: 'Conteúdo', sectorId: 's3' } : a));
+}
+
+/** Roda até `stop` devolver true (ou `seconds`). Devolve se parou. */
+function runUntil(sim: OfficeSim, seconds: number, stop: (events: SimEvent[]) => boolean): boolean {
+  const steps = Math.round(seconds / DT);
+  for (let i = 0; i < steps; i++) {
+    sim.update(DT, 0);
+    if (stop(sim.drainEvents())) return true;
+  }
+  return false;
+}
+
+function makeRoomsSim(seed: number, agents: OfficeAgent[] = makeRoomsAgents()): { sim: OfficeSim; plan: FloorPlan } {
+  const plan = makeRoomsPlan();
+  const sim = new OfficeSim(plan, straightNav, agents, ROOM_SECTORS, {
+    seed,
+    dialogue: fakeDialogue,
+    ceoId: CEO_ID,
+    supervisorId: 'sup',
+    ceoName: 'Charles',
+  });
+  return { sim, plan };
+}
+
+interface Seen {
+  poolAim: boolean;
+  game: boolean;
+  arcade: boolean;
+  training: boolean;
+  studio: boolean;
+  server: boolean;
+  lines: Set<string>;
+  feeds: Set<string>;
+}
+
+/** Observa uma rodada inteira e registra cada atividade nova vista com a pose certa. */
+function observeRooms(sim: OfficeSim, seconds: number, seen: Seen): void {
+  run(sim, seconds, (ev) => {
+    for (const e of ev) {
+      if (e.type === 'say') seen.lines.add(e.text);
+      if (e.type === 'feed') seen.feeds.add(e.text);
+    }
+    const { at } = sim.debugOccupancy();
+    const pose = (id: string) => sim.getPose(id);
+    const who = (spot: string) => Object.keys(at).find((id) => at[id] === spot);
+    const p1 = who('pool-1');
+    const p2 = who('pool-2');
+    if (p1 && p2) {
+      const a = pose(p1);
+      const b = pose(p2);
+      if (a?.held === 'cue' && b?.held === 'cue' && (a.anim === 'aim') !== (b.anim === 'aim') && a.indicator === 'talking') seen.poolAim = true;
+    }
+    for (const [id, spot] of Object.entries(at)) {
+      if (!spot) continue;
+      const p = pose(id);
+      if (!p) continue;
+      if (spot.startsWith('gaming-') && p.anim === 'game' && p.held === 'controller' && p.y > 0) seen.game = true;
+      if (spot === 'arcade-1' && p.anim === 'game' && p.y === 0) seen.arcade = true;
+      if ((id === 'a2' || id === 'a5') && ((spot === 'studio-stage' && p.anim === 'present') || (spot.startsWith('studio-seat') && p.activity === 'working'))) seen.studio = true;
+      if (id === 'a4' && ((spot.startsWith('rack-') && p.anim === 'think') || (spot === 'noc-seat' && p.anim === 'sitType'))) seen.server = true;
+    }
+    if (at.sup === 'stage' && pose('sup')?.anim === 'present') {
+      const seated = Object.values(at).filter((s) => s?.startsWith('audience-')).length;
+      if (seated >= 3) seen.training = true;
+    }
+  });
+}
+
+describe('OfficeSim nas salas novas', () => {
+  it('sinuca, videogame, fliperama, estúdio, servidores e treinamento acontecem com as poses certas', () => {
+    const seen: Seen = { poolAim: false, game: false, arcade: false, training: false, studio: false, server: false, lines: new Set(), feeds: new Set() };
+    for (const seed of [1, 2, 3, 4, 5, 6]) observeRooms(makeRoomsSim(seed).sim, 1800, seen);
+    expect(seen.poolAim).toBe(true);
+    expect(seen.game).toBe(true);
+    expect(seen.arcade).toBe(true);
+    expect(seen.studio).toBe(true);
+    expect(seen.server).toBe(true);
+    expect(seen.training).toBe(true);
+    for (const line of ['pool', 'game', 'training open', 'training member', 'studio', 'server -']) expect(seen.lines.has(line), line).toBe(true);
+    expect(seen.feeds.has('Treinamento no auditório')).toBe(true);
+    expect([...seen.feeds].some((f) => f.endsWith('jogando sinuca'))).toBe(true);
+  });
+
+  it('sinuca: os dois seguram o taco e a tacada alterna (nunca os dois ao mesmo tempo)', () => {
+    let aims = new Set<string>();
+    let both = false;
+    for (const seed of [1, 2, 3, 4]) {
+      const { sim } = makeRoomsSim(seed);
+      run(sim, 1500, () => {
+        const { at } = sim.debugOccupancy();
+        const players = Object.keys(at).filter((id) => at[id] === 'pool-1' || at[id] === 'pool-2');
+        const aiming = players.filter((id) => sim.getPose(id)?.anim === 'aim');
+        if (aiming.length > 1) both = true;
+        for (const id of aiming) {
+          expect(sim.getPose(id)?.held).toBe('cue');
+          aims.add(`${seed}:${id}`);
+        }
+      });
+      // Numa mesma partida os dois jogadores chegam a dar tacada.
+      const bySeed = [...aims].filter((k) => k.startsWith(`${seed}:`));
+      if (bySeed.length >= 2) {
+        expect(both).toBe(false);
+        return;
+      }
+      aims = new Set();
+    }
+    throw new Error('nenhuma partida de sinuca com tacadas dos dois jogadores');
+  });
+
+  it('sinuca: a fala sai de quem acabou de tacar (estava na mira e passou a vez)', () => {
+    let lines = 0;
+    for (const seed of [1, 2, 3, 4]) {
+      const { sim } = makeRoomsSim(seed);
+      const prevAnim = new Map<string, string | undefined>();
+      run(sim, 1500, (ev) => {
+        for (const e of ev) {
+          if (e.type !== 'say' || e.text !== 'pool') continue;
+          lines++;
+          expect(prevAnim.get(e.agentId)).toBe('aim');
+          expect(sim.getPose(e.agentId)?.anim).not.toBe('aim');
+        }
+        for (const p of sim.poses()) prevAnim.set(p.id, p.anim);
+      });
+    }
+    expect(lines).toBeGreaterThan(0);
+  });
+
+  it('incidente: o mais infra vai para o posto da sala de servidores e fica até normalizar', () => {
+    const { sim } = makeRoomsSim(5);
+    run(sim, 20);
+    sim.setIncidents(['API', 'Banco de dados']);
+    let arrivedAt = -1;
+    let away = 0;
+    const events = run(sim, 300, (_ev, step) => {
+      const at = sim.debugOccupancy().at;
+      if (arrivedAt < 0 && at.a4 === 'noc-seat') arrivedAt = step;
+      else if (arrivedAt >= 0 && at.a4 !== 'noc-seat') away++;
+    });
+    expect(arrivedAt).toBeGreaterThanOrEqual(0);
+    expect(arrivedAt * DT).toBeLessThan(60);
+    // Só sai do posto para algo inadiável (banheiro); o resto do tempo está lá.
+    expect(away / (3000 - arrivedAt)).toBeLessThan(0.2);
+    const p = sim.getPose('a4');
+    if (sim.debugOccupancy().at.a4 === 'noc-seat') {
+      expect(p?.activityLabel).toBe('Monitorando: API e Banco de dados');
+      expect(p?.anim === 'sitType' || p?.anim === 'sit').toBe(true);
+    }
+    expect(events.filter((e) => e.type === 'feed' && e.text === 'Argos monitorando: API e Banco de dados')).toHaveLength(1);
+    expect(says(events, 'a4').some((e) => e.text === 'server API')).toBe(true);
+
+    // Mesma lista de novo: nada muda (o engine reaplica a cada busca).
+    sim.setIncidents(['API', 'Banco de dados']);
+    expect(sim.drainEvents().some((e) => e.type === 'feed')).toBe(false);
+
+    sim.setIncidents([]);
+    let left = false;
+    run(sim, 30, () => {
+      if (sim.debugOccupancy().at.a4 !== 'noc-seat') left = true;
+    });
+    expect(left).toBe(true);
+    expect(sim.getPose('a4')?.activityLabel.startsWith('Monitorando')).toBe(false);
+  });
+
+  it('manutenção programada: sem alarme, uma visita calma à sala de servidores e sem posto fixo', () => {
+    const { sim } = makeRoomsSim(5);
+    run(sim, 20);
+    // Como o engine manda: todos os não operacionais em `names` e os em manutenção à parte.
+    sim.setIncidents(['Bots'], ['Bots']);
+    const SERVER_SPOTS = new Set(['noc-seat', 'rack-1', 'rack-2']);
+    let arrivedAt = -1;
+    let leftAt = -1;
+    const labels = new Set<string>();
+    const events = run(sim, 300, (_ev, step) => {
+      const inRoom = SERVER_SPOTS.has(sim.debugOccupancy().at.a4 ?? '');
+      if (arrivedAt < 0 && inRoom) arrivedAt = step;
+      else if (arrivedAt >= 0 && leftAt < 0 && !inRoom) leftAt = step;
+      labels.add(sim.getPose('a4')?.activityLabel ?? '');
+    });
+    const feeds = events.filter((e): e is Extract<SimEvent, { type: 'feed' }> => e.type === 'feed');
+    expect(feeds.some((e) => e.kind === 'error')).toBe(false);
+    expect(feeds.filter((e) => e.text === 'Argos acompanhando manutenção programada: Bots')).toHaveLength(1);
+    expect(feeds.find((e) => e.text.startsWith('Argos acompanhando'))?.kind).toBe('started');
+    const lines = says(events, 'a4').map((e) => e.text);
+    expect(lines).toContain('maintenance Bots');
+    expect(lines).not.toContain('server Bots');
+    expect(labels.has('Acompanhando manutenção: Bots')).toBe(true);
+    expect([...labels].some((l) => l.startsWith('Monitorando'))).toBe(false);
+    // Passa na sala e volta: a visita dura uma rotina (≤ 60 s), não a janela inteira.
+    expect(arrivedAt).toBeGreaterThanOrEqual(0);
+    expect(arrivedAt * DT).toBeLessThan(60);
+    expect(leftAt).toBeGreaterThan(arrivedAt);
+    expect((leftAt - arrivedAt) * DT).toBeLessThan(70);
+
+    // Mesmas listas de novo: nada muda.
+    sim.setIncidents(['Bots'], ['Bots']);
+    const again = run(sim, 30);
+    expect(again.some((e) => e.type === 'feed' && (e.kind === 'error' || e.text.includes('manutenção')))).toBe(false);
+
+    // A manutenção vira incidente: aí sim alarme e posto.
+    sim.setIncidents(['Bots']);
+    const after = run(sim, 60);
+    expect(after.filter((e) => e.type === 'feed' && e.kind === 'error' && e.text === 'Argos monitorando: Bots')).toHaveLength(1);
+  });
+
+  it('incidente sem ninguém de infra no escritório: ninguém é escalado', () => {
+    const agents = makeRoomsAgents().map((a) => (a.id === 'a4' ? { ...a, status: 'offline' as const } : a));
+    const { sim } = makeRoomsSim(5, agents);
+    sim.setIncidents(['API']);
+    const events = run(sim, 60);
+    expect(events.some((e) => e.type === 'feed' && e.text.includes('monitorando'))).toBe(false);
+    expect(Object.values(sim.debugOccupancy().at)).not.toContain('noc-seat');
+    // Argos volta: assume o posto.
+    sim.setStatus('a4', 'online');
+    let atSeat = false;
+    run(sim, 90, () => {
+      if (sim.debugOccupancy().at.a4 === 'noc-seat') atSeat = true;
+    });
+    expect(atSeat).toBe(true);
+  });
+
+  it('nunca dois agentes no mesmo spot e sem saltos de pose (salas novas, incidentes e reuniões)', () => {
+    const FDT = 0.05;
+    const bad: string[] = [];
+    for (const seed of [1, 2, 3]) {
+      const { sim } = makeRoomsSim(seed);
+      const prev = new Map<string, { x: number; z: number; visible: boolean }>();
+      const steps = Math.round(1200 / FDT);
+      for (let i = 0; i < steps && bad.length < 5; i++) {
+        if (i === Math.round(300 / FDT)) sim.setIncidents(['Bots']);
+        if (i === Math.round(500 / FDT)) sim.pushEvents([{ kind: 'kickoff', lead: 'a1', members: ['a3', 'a6'], title: 'Plano', demandId: `k${seed}` }]);
+        if (i === Math.round(700 / FDT)) sim.setIncidents([]);
+        if (i === Math.round(800 / FDT)) sim.callAllHands();
+        if (i === Math.round(860 / FDT)) sim.endAllHands();
+        sim.update(FDT, 0);
+        sim.drainEvents();
+        const tag = `seed ${seed} t=${(i * FDT).toFixed(2)}`;
+        const { at, reserved } = sim.debugOccupancy();
+        const used = new Set<string>();
+        for (const [agentId, spotId] of Object.entries(at)) {
+          if (!spotId) continue;
+          if (used.has(spotId)) bad.push(`${tag} ${spotId} com dois agentes`);
+          used.add(spotId);
+          if (reserved[spotId] !== agentId) bad.push(`${tag} ${agentId} em ${spotId} reservado por ${reserved[spotId]}`);
+        }
+        for (const p of sim.poses()) {
+          const q = prev.get(p.id);
+          const d = q && q.visible && p.visible ? Math.hypot(p.x - q.x, p.z - q.z) : 0;
+          if (d >= 0.2) bad.push(`${tag} ${p.id} salto ${d.toFixed(3)} m (${p.anim}, ${p.activityLabel})`);
+          if (p.y < 0 || p.y >= 0.6) bad.push(`${tag} ${p.id} y=${p.y}`);
+          prev.set(p.id, { x: p.x, z: p.z, visible: p.visible });
+        }
+      }
+    }
+    expect(bad).toEqual([]);
+  });
+
+  it('treinamento cede lugar à reunião geral e ao kickoff', () => {
+    for (const interrupter of ['allHands', 'kickoff'] as const) {
+      const { sim } = makeRoomsSim(2);
+      const started = runUntil(sim, 1500, (ev) => ev.some((e) => e.type === 'feed' && e.text === 'Treinamento no auditório'));
+      expect(started).toBe(true);
+      if (interrupter === 'allHands') sim.callAllHands();
+      else sim.pushEvents([{ kind: 'kickoff', lead: 'a1', members: ['a3', 'a6'], title: 'Lançamento', demandId: 'k1' }]);
+      let presented = false;
+      let kickoff = false;
+      run(sim, 60, () => {
+        const at = sim.debugOccupancy().at;
+        if (at.sup === 'stage' && sim.getPose('sup')?.anim === 'present') presented = true;
+        if (at.a1 === 'meet-host' && sim.getPose('a1')?.anim === 'present') kickoff = true;
+      });
+      expect(presented).toBe(false);
+      if (interrupter === 'kickoff') expect(kickoff).toBe(true);
+      else {
+        expect(sim.allHandsActive()).toBe(true);
+        const at = sim.debugOccupancy().at;
+        expect(Object.values(at).some((s) => s?.startsWith('audience-'))).toBe(false);
+      }
+    }
+  });
+
+  it('kickoff que não acontece (membros fora) não encerra o treinamento em curso', () => {
+    const agents = makeRoomsAgents().map((a) => (a.id === 'a7' ? { ...a, status: 'offline' as const } : a));
+    const { sim } = makeRoomsSim(2, agents);
+    const started = runUntil(sim, 1500, (ev) => ev.some((e) => e.type === 'feed' && e.text === 'Treinamento no auditório'));
+    expect(started).toBe(true);
+    sim.pushEvents([{ kind: 'kickoff', lead: 'a1', members: ['a7', 'ghost'], title: 'Lançamento', demandId: 'k1' }]);
+    let presented = false;
+    let kickoff = false;
+    run(sim, 60, () => {
+      const at = sim.debugOccupancy().at;
+      if (at.sup === 'stage' && sim.getPose('sup')?.anim === 'present') presented = true;
+      if (Object.values(at).some((s) => s === 'meet-host' || s?.startsWith('meet-'))) kickoff = true;
+    });
+    expect(kickoff).toBe(false);
+    expect(presented).toBe(true);
+  });
+
+  it('avatar controlado senta nas poltronas, no sofá do videogame, no podcast e no posto', () => {
+    const agents: OfficeAgent[] = [...makeRoomsAgents(), { id: CEO_ID, name: 'Charles', role: 'CEO', sectorId: null, status: 'online', isSupervisor: false, human: true }];
+    const { sim, plan } = makeRoomsSim(7, agents);
+    sim.setControlled(CEO_ID, true);
+    for (const id of ['audience-0', 'gaming-1', 'studio-seat-1', 'noc-seat']) {
+      const s = plan.spots.find((x) => x.id === id) as Spot;
+      expect(sim.commandMove(CEO_ID, s.x + 0.1, s.z + 0.1)).toBe(true);
+      run(sim, 25);
+      expect(sim.debugOccupancy().at[CEO_ID]).toBe(id);
+      expect(sim.getPose(CEO_ID)?.y).toBeGreaterThan(0);
+    }
+  });
+});
+
 // ─── Planta e NavGrid reais ──────────────────────────────────────────────────
 
 const REAL_DT = 1 / 20;
@@ -790,5 +1165,57 @@ describe('OfficeSim com planta e NavGrid reais', () => {
       });
       expect(bad).toEqual([]);
     }
+  });
+});
+
+function auditoriumInput(n: number, per: number) {
+  const sectors: OfficeSector[] = Array.from({ length: n }, (_, i) => ({ id: `s${i}`, name: `Setor ${i}`, color: '#6B8F5E', sortOrder: i }));
+  const agents: OfficeAgent[] = sectors.flatMap((s, i) => Array.from({ length: per }, (_, k) => ({ id: `t${i}-${k}`, name: `T${i}${k}`, role: 'Colaborador', sectorId: s.id, status: 'online' as const, isSupervisor: i === 0 && k === 0 })));
+  return { companyName: 'Thribus', sectors, agents, ceoName: 'Diretora' };
+}
+
+describe('OfficeSim no auditório', () => {
+  it('treinamento: ninguém atravessa poltrona alheia no caminho até o seu lugar', () => {
+    let trainings = 0;
+    const bad: string[] = [];
+    for (const [n, per, seed] of [[6, 3, 5], [6, 3, 11], [4, 4, 23]] as const) {
+      const inp = auditoriumInput(n, per);
+      const plan = buildFloorPlan(inp);
+      const nav = NavGrid.fromPlan(plan);
+      const seats = plan.furniture.filter((f) => f.type === 'auditoriumSeat');
+      const fs = FURNITURE_SIZES.auditoriumSeat;
+      const spotBy = new Map(plan.spots.map((s) => [s.id, s] as const));
+      const people: OfficeAgent[] = [...inp.agents, { id: CEO_ID, name: 'Diretora', role: 'CEO', sectorId: null, status: 'online', isSupervisor: false, human: true }];
+      const sim = new OfficeSim(plan, nav, people, inp.sectors, { seed, dialogue: realDialogue, ceoId: CEO_ID, supervisorId: inp.agents[0].id, ceoName: 'Diretora' });
+      const lane = (x: number, z: number, s?: Spot) => {
+        if (!s) return false;
+        const a = s.approach ?? [s.x, s.z];
+        const vx = a[0] - s.x, vz = a[1] - s.z, l2 = vx * vx + vz * vz;
+        const k = l2 > 0 ? Math.max(0, Math.min(1, ((x - s.x) * vx + (z - s.z) * vz) / l2)) : 0;
+        return Math.hypot(x - (s.x + vx * k), z - (s.z + vz * k)) <= 0.15;
+      };
+      const last = new Map<string, string>();
+      const DT = 1 / 20;
+      for (let i = 0; i < Math.round(2400 / DT); i++) {
+        sim.update(DT, i * DT * 1000);
+        for (const e of sim.drainEvents()) if (e.type === 'feed' && e.text === 'Treinamento no auditório') trainings++;
+        const { at, reserved } = sim.debugOccupancy();
+        for (const p of sim.poses()) {
+          if (at[p.id]) last.set(p.id, at[p.id] as string);
+          if (!p.visible) continue;
+          for (const f of seats) {
+            const c = Math.cos(f.rot), s = Math.sin(f.rot);
+            const dx = p.x - f.x, dz = p.z - f.z;
+            const lx = dx * c - dz * s, lz = dx * s + dz * c;
+            if (Math.abs(lx) > fs.w / 2 - 0.05 || Math.abs(lz) > fs.d / 2 - 0.05) continue;
+            const own = [at[p.id], last.get(p.id), ...Object.entries(reserved).filter(([, a]) => a === p.id).map(([sid]) => sid)];
+            if (own.some((sid) => sid && lane(p.x, p.z, spotBy.get(sid)))) continue;
+            if (bad.length < 2000) bad.push(`${n}x${per}/${seed} t=${(i * DT).toFixed(1)} ${p.id} em ${f.id} (${p.activityLabel})`);
+          }
+        }
+      }
+    }
+    expect(trainings).toBeGreaterThan(0);
+    expect(bad).toEqual([]);
   });
 });

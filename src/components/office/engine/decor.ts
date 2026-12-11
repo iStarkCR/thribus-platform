@@ -19,6 +19,7 @@ import type {
   FurnitureSpec,
   FurnitureType,
   Rect,
+  RoomKind,
   RoomSpec,
   Spot,
   SpotKind,
@@ -34,7 +35,7 @@ export interface CatalogItem {
 }
 
 export interface CatalogCategory {
-  id: 'office' | 'living' | 'kitchen' | 'plants' | 'garden';
+  id: 'office' | 'living' | 'kitchen' | 'leisure' | 'plants' | 'garden';
   label: string;
   items: CatalogItem[];
 }
@@ -95,6 +96,23 @@ const LABELS: Record<FurnitureType, string> = {
   bench: 'Banco',
   printer: 'Impressora',
   phoneBooth: 'Cabine de ligação',
+  serverRack: 'Rack de servidores',
+  nocWall: 'Telão de status',
+  consoleDesk: 'Mesa de monitoramento',
+  studioCamera: 'Câmera',
+  ringLight: 'Ring light',
+  podcastTable: 'Mesa de podcast',
+  backdrop: 'Painel do estúdio',
+  acousticPanel: 'Painel acústico',
+  stage: 'Palco',
+  podium: 'Púlpito',
+  auditoriumSeat: 'Poltrona de auditório',
+  projectionScreen: 'Tela de projeção',
+  poolTable: 'Mesa de sinuca',
+  arcadeCabinet: 'Fliperama',
+  consoleStand: 'Videogame',
+  dartboard: 'Alvo de dardos',
+  microwave: 'Micro-ondas',
 };
 
 function category(id: CatalogCategory['id'], label: string, types: FurnitureType[]): CatalogCategory {
@@ -102,9 +120,11 @@ function category(id: CatalogCategory['id'], label: string, types: FurnitureType
 }
 
 export const DECOR_CATALOG: readonly CatalogCategory[] = [
-  category('office', 'Escritório', ['desk', 'deskChair', 'execChair', 'bookshelf', 'cabinet', 'printer', 'phoneBooth', 'meetingChair']),
+  category('office', 'Escritório', ['desk', 'deskChair', 'execChair', 'bookshelf', 'cabinet', 'printer', 'phoneBooth', 'meetingChair', 'serverRack']),
   category('living', 'Estar', ['sofa', 'sofaL', 'armchair', 'beanbag', 'coffeeTable', 'rug', 'floorLamp']),
+  // Sem micro-ondas: ele só existe em cima da bancada gerada (preso a ela).
   category('kitchen', 'Copa', ['coffeeMachine', 'waterCooler', 'fridge', 'kitchenCounter', 'diningTable', 'diningChair', 'barStool']),
+  category('leisure', 'Lazer e estúdio', ['poolTable', 'arcadeCabinet', 'consoleStand', 'ringLight', 'studioCamera', 'podcastTable', 'auditoriumSeat']),
   category('plants', 'Plantas e luz', ['plantLarge', 'plantSmall', 'plantHanging', 'pendantLamp']),
   category('garden', 'Jardim', ['tree', 'bush', 'rock', 'bench', 'outdoorSofa', 'groundLight']),
 ];
@@ -132,9 +152,26 @@ const INDOOR_ONLY: ReadonlySet<FurnitureType> = new Set<FurnitureType>([
   'tvScreen',
   'whiteboard',
   'monitor',
+  'serverRack',
+  'nocWall',
+  'consoleDesk',
+  'studioCamera',
+  'ringLight',
+  'podcastTable',
+  'backdrop',
+  'acousticPanel',
+  'stage',
+  'podium',
+  'auditoriumSeat',
+  'projectionScreen',
+  'poolTable',
+  'arcadeCabinet',
+  'consoleStand',
+  'dartboard',
+  'microwave',
 ]);
 /** Cadeiras soltas (não bloqueiam a navegação): um móvel bloqueante não pode ficar em cima delas. */
-const CHAIR_TYPES: ReadonlySet<FurnitureType> = new Set<FurnitureType>(['deskChair', 'execChair', 'meetingChair', 'diningChair', 'barStool']);
+const CHAIR_TYPES: ReadonlySet<FurnitureType> = new Set<FurnitureType>(['deskChair', 'execChair', 'meetingChair', 'diningChair', 'barStool', 'auditoriumSeat']);
 /** Rótulo dos spots sem móvel dono. */
 const LOOSE_SPOT_LABELS: Partial<Record<SpotKind, string>> = { standTalk: 'ponto de conversa', window: 'lugar da janela' };
 /** Folga de cada lado do vão de porta/aberto. */
@@ -617,13 +654,14 @@ export function decorLock(plan: FloorPlan, spec: FurnitureSpec, nameOf?: (agentI
   if (FURNITURE_SIZES[spec.type].wall) return { movable: false, removable: false, reason: 'Preso na parede' };
   // Sem a peça dona (planta antiga/inconsistente) a cadeira vira um móvel comum.
   if (spec.attachedTo && plan.furniture.some((f) => f.id === spec.attachedTo)) {
-    return { movable: false, removable: false, reason: 'Acompanha a mesa' };
+    return { movable: false, removable: false, reason: spec.type === 'microwave' ? 'Fica em cima da bancada' : 'Acompanha a mesa' };
   }
   if ((spec.type === 'desk' || spec.type === 'ceoDesk') && spec.agentId) {
     const name = nameOf?.(spec.agentId)?.trim();
     return { movable: true, removable: false, reason: `${name ? `Mesa de ${name}` : 'Mesa com dono'}: dá para mover, não remover` };
   }
   if (spec.type === 'toiletStall' || spec.type === 'sinkCounter') return { movable: true, removable: false, reason: 'Banheiro precisa dele' };
+  if (spec.type === 'stage') return { movable: true, removable: false, reason: 'Palco do auditório: dá para mover, não remover' };
   return { movable: true, removable: true };
 }
 
@@ -739,11 +777,11 @@ function spotLabel(plan: FloorPlan, s: Spot): string {
  */
 function checkLinked(plan: FloorPlan, spec: FurnitureSpec, ignore: ReadonlySet<string>, home: RoomSpec | 'site'): string | null {
   const orig = plan.furniture.find((f) => f.id === spec.id);
-  if (!orig) return null;
+  if (!orig) return checkNewSpots(plan, spec, ignore, home);
   const attached = plan.furniture.filter((a) => a.attachedTo === spec.id);
   const moving = new Set([spec.id, ...attached.map((a) => a.id)]);
   const pieces: Array<{ what: string; x: number; z: number }> = [
-    ...attached.map((a) => ({ what: 'A cadeira', x: a.x, z: a.z })),
+    ...attached.map((a) => ({ what: a.type === 'microwave' ? 'O micro-ondas' : 'A cadeira', x: a.x, z: a.z })),
     ...plan.spots
       .filter((s) => s.furnitureId !== undefined && moving.has(s.furnitureId))
       .map((s) => ({ what: s.pose === 'sit' ? 'O assento' : 'O ponto de uso', x: s.x, z: s.z })),
@@ -776,6 +814,29 @@ function checkLinked(plan: FloorPlan, spec: FurnitureSpec, ignore: ReadonlySet<s
     for (const c of chairs) {
       const b = chairBox(c);
       if (covers(b, x, z) && !covers(b, p.x, p.z)) return `${p.what} fica em cima de ${lowerLabel(c.type)}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Item novo (catálogo/duplicado): o personagem anda até o próprio ponto em pé (sinuca, cafeteira,
+ * rack...), então ele não pode cair fora da sala, na parede, em outro móvel ou numa cadeira.
+ * Assentos ficam de fora: a saída deles é procurada à parte, e cadeira encostada na mesa é normal.
+ */
+function checkNewSpots(plan: FloorPlan, spec: FurnitureSpec, ignore: ReadonlySet<string>, home: RoomSpec | 'site'): string | null {
+  const stands = spotsForFurniture(plan, spec).filter((s) => s.pose === 'stand');
+  if (stands.length === 0) return null;
+  const segs = plan.walls.flatMap(wallSegments);
+  const others = plan.furniture.filter((f) => f.id !== spec.id && !ignore.has(f.id));
+  const body = (x: number, z: number, half: number): Box => ({ x, z, hw: half, hd: half, rot: 0 });
+  for (const s of stands) {
+    if (!inHome(plan, home, s.x, s.z)) return `O ponto de uso fica fora ${home === 'site' ? 'do jardim' : 'da sala'}`;
+    if (segs.some((seg) => penetration(body(s.x, s.z, BODY_HALF), seg) > OVERLAP_TOL)) return 'O ponto de uso fica na parede';
+    for (const f of others) {
+      const fp = footprintBox(f);
+      const hit = fp ? penetration(body(s.x, s.z, SEAT_HALF), fp) > OVERLAP_TOL : CHAIR_TYPES.has(f.type) && covers(chairBox(f), s.x, s.z);
+      if (hit) return `O ponto de uso fica em cima de ${lowerLabel(f.type)}`;
     }
   }
   return null;
@@ -837,15 +898,30 @@ interface SpotTemplate {
 
 const FS = FURNITURE_SIZES;
 
+/** Em pé na frente do móvel, olhando para ele (mesma distância do layout.ts). */
+function frontStand(type: FurnitureType): number {
+  return FS[type].d / 2 + 0.45;
+}
+
 /** Mesmos deslocamentos que layout.ts usa para o tipo. */
-function templatesFor(type: FurnitureType, meetingRoom: boolean): SpotTemplate[] {
+function templatesFor(type: FurnitureType, roomKind: RoomKind | undefined): SpotTemplate[] {
   const seat = (kind: SpotKind, seatY: number | undefined, offsets: Vec2[], dir: number): SpotTemplate[] =>
     offsets.map(([lx, lz]) => ({ kind, pose: 'sit', lx, lz, face: 0, seatY, out: { dir, dist: 0.55 } }));
   const stand = (kind: SpotKind, offsets: Vec2[]): SpotTemplate[] =>
     offsets.map(([lx, lz]) => ({ kind, pose: 'stand', lx, lz, face: Math.PI, out: 'self' }));
+  /** Assento virado para o centro do móvel (lz > 0: olha para -Z local), saída por trás. */
+  const seatFacing = (kind: SpotKind, seatY: number | undefined, lz: number): SpotTemplate => ({
+    kind,
+    pose: 'sit',
+    lx: 0,
+    lz,
+    face: lz > 0 ? Math.PI : 0,
+    seatY,
+    out: { dir: lz > 0 ? 0 : Math.PI, dist: 0.55 },
+  });
   switch (type) {
     case 'sofa':
-      return seat('sofa', FS.sofa.seat, [[-0.6, 0.08], [0, 0.08], [0.6, 0.08]], 0);
+      return seat(roomKind === 'gameRoom' ? 'gaming' : 'sofa', FS.sofa.seat, [[-0.6, 0.08], [0, 0.08], [0.6, 0.08]], 0);
     case 'armchair':
       return seat('armchair', FS.armchair.seat, [[0, 0.05]], 0);
     case 'beanbag':
@@ -859,7 +935,9 @@ function templatesFor(type: FurnitureType, meetingRoom: boolean): SpotTemplate[]
     case 'barStool':
       return seat('counter', FS.barStool.seat, [[0, 0]], Math.PI);
     case 'meetingChair':
-      return seat(meetingRoom ? 'meeting' : 'visitor', FS.meetingChair.seat, [[0, 0]], Math.PI);
+      return seat(roomKind === 'meeting' ? 'meeting' : 'visitor', FS.meetingChair.seat, [[0, 0]], Math.PI);
+    case 'auditoriumSeat':
+      return seat('audience', FS.auditoriumSeat.seat, [[0, 0]], Math.PI);
     case 'coffeeMachine':
       return stand('coffee', [[-0.3, 0.8], [0.35, 0.8]]);
     case 'waterCooler':
@@ -868,20 +946,38 @@ function templatesFor(type: FurnitureType, meetingRoom: boolean): SpotTemplate[]
       return stand('fridge', [[0, 0.8]]);
     case 'printer':
       return stand('printer', [[0, 0.725]]);
+    case 'serverRack':
+      return stand('rack', [[0, frontStand('serverRack')]]);
+    case 'arcadeCabinet':
+      return stand('arcade', [[0, frontStand('arcadeCabinet')]]);
+    case 'poolTable': {
+      // Lados opostos, defasados; cada um olhando para a mesa.
+      const off = frontStand('poolTable');
+      return [
+        { kind: 'pool', pose: 'stand', lx: -0.5, lz: off, face: Math.PI, out: 'self' },
+        { kind: 'pool', pose: 'stand', lx: 0.5, lz: -off, face: 0, out: 'self' },
+      ];
+    }
+    case 'consoleDesk':
+      return [seatFacing('nocSeat', FS.deskChair.seat, FS.consoleDesk.d / 2 + 0.4)];
+    // podcastTable: como a mesa de refeição, sem assentos próprios (não traz cadeiras; quem
+    // senta usa as cadeiras que o usuário puser ao lado).
     default:
       return [];
   }
 }
 
-function groupFor(type: FurnitureType, kind: SpotKind, id: string): string | undefined {
+function groupFor(type: FurnitureType, kind: SpotKind, id: string, roomKind: RoomKind | undefined): string | undefined {
   if (kind === 'meeting') return 'meeting';
+  if (kind === 'audience') return roomKind === 'auditorium' ? 'auditorium' : undefined;
   if (type === 'sofa' || type === 'outdoorSofa' || type === 'bench' || type === 'diningChair' || type === 'barStool') return id;
+  if (type === 'poolTable') return id;
   return undefined;
 }
 
 function spotsWith(plan: FloorPlan, spec: FurnitureSpec, solver: ApproachSolver): Spot[] {
-  const meetingRoom = plan.rooms.find((r) => r.id === spec.roomId)?.kind === 'meeting';
-  const templates = templatesFor(spec.type, meetingRoom);
+  const roomKind = plan.rooms.find((r) => r.id === spec.roomId)?.kind;
+  const templates = templatesFor(spec.type, roomKind);
   if (templates.length === 0) return [];
   const seq = new Map<SpotKind, number>();
 
@@ -891,7 +987,7 @@ function spotsWith(plan: FloorPlan, spec: FurnitureSpec, solver: ApproachSolver)
     const n = seq.get(t.kind) ?? 0;
     const s: Spot = { id: `${spec.id}.${t.kind}-${n}`, kind: t.kind, x: r4(x), z: r4(z), rot: normRot(rot + t.face), pose: t.pose, roomId: spec.roomId };
     if (t.pose === 'sit') s.seatY = t.seatY;
-    const group = groupFor(spec.type, t.kind, spec.id);
+    const group = groupFor(spec.type, t.kind, spec.id, roomKind);
     if (group) s.group = group;
     return s;
   };

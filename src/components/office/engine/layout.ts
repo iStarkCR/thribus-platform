@@ -48,7 +48,7 @@ export const ENTRY_W = 1.8;
 export const WINDOW_W = 1.6;
 export const SILL = 0.8;
 export const WIN_TOP = 2.2;
-export const LOUNGE_W = 9.0;
+export const LOUNGE_W = 10.5;
 
 export const CEO_ROOM_W = 10.5;
 /** Largura antiga da Diretoria, usada só na distribuição dos setores pelas faixas. */
@@ -59,6 +59,16 @@ export const COO_ROOM_MIN_W = 5.0;
 export const RECEPTION_W = 6.0;
 export const MEETING_W = 7.0;
 export const BATHROOM_W = 3.6;
+/**
+ * Salas fixas que não entram na escolha de faixa dos setores (assignW 0).
+ * NOC + estúdio = auditório + jogos: as duas faixas ganham a mesma largura, então
+ * o espaço colaborativo, a recepção e a Diretoria ficam do tamanho de antes e a
+ * decoração salva nelas continua no lugar.
+ */
+export const NOC_W = 7.5;
+export const STUDIO_W = 8.0;
+export const AUDITORIUM_W = 8.5;
+export const GAME_W = 7.0;
 export const SECTOR_MIN_W = 5.0;
 /** Sala de uma pessoa só em setores de apoio (jurídico/governança/contabilidade). */
 export const COMPACT_ROOM_W = 3.8;
@@ -161,6 +171,8 @@ interface FurnitureExtra {
   agentId?: string;
   size?: { w: number; d: number; h?: number };
   attachedTo?: string;
+  /** Id fixo em vez do sequencial (jardim: ligado à posição, não à ordem de geração). */
+  id?: string;
 }
 
 interface SpotExtra {
@@ -182,7 +194,7 @@ class PlanBuilder {
   }
 
   add(roomId: string, type: FurnitureType, x: number, z: number, rot: number, extra: FurnitureExtra = {}): FurnitureSpec {
-    const spec: FurnitureSpec = { id: this.nextId(`${roomId}:${type}`), type, x: r4(x), z: r4(z), rot: normAngle(rot), roomId };
+    const spec: FurnitureSpec = { id: extra.id ?? this.nextId(`${roomId}:${type}`), type, x: r4(x), z: r4(z), rot: normAngle(rot), roomId };
     if (extra.color) spec.color = extra.color;
     if (extra.label) spec.label = extra.label;
     if (extra.agentId) spec.agentId = extra.agentId;
@@ -297,7 +309,7 @@ function westDoorU(f: Frame): number {
 
 // ─── Salas da faixa ──────────────────────────────────────────────────────────
 
-type BandKind = 'ceo' | 'coo' | 'sector' | 'reception' | 'meeting' | 'bathroom';
+type BandKind = 'ceo' | 'coo' | 'sector' | 'reception' | 'meeting' | 'bathroom' | 'noc' | 'studio' | 'auditorium' | 'gameRoom';
 
 interface BandRoom {
   kind: BandKind;
@@ -580,6 +592,139 @@ function furnishBathroom(b: PlanBuilder, f: Frame): BandResult {
   return { door: corridorDoor(b, f, westDoorU(f), 'Banheiros', 1) };
 }
 
+// ─── Salas fixas novas (servidores, estúdio, auditório, jogos) ───────────────
+
+/** Distância do centro do móvel ao ponto em pé na frente dele (mesma regra de spotsForFurniture). */
+function frontStand(type: FurnitureType): number {
+  return FS[type].d / 2 + 0.45;
+}
+
+function furnishNoc(b: PlanBuilder, f: Frame): BandResult {
+  const uc = (f.uMin + f.uMax) / 2;
+  // Telão no fundo (parede externa): de frente para a câmera padrão e para quem está no console.
+  put(b, f, 'nocWall', uc, f.vMin + FS.nocWall.d / 2, 0);
+  const deskV = f.vMin + 1.7;
+  const desk = put(b, f, 'consoleDesk', uc, deskV, 0);
+  const seatV = deskV + FS.consoleDesk.d / 2 + 0.4;
+  put(b, f, 'deskChair', uc, seatV, Math.PI, { color: f.accent, attachedTo: desk.id });
+  seatAt(b, f, 'nocSeat', uc, seatV, Math.PI, FS.deskChair.seat, { dir: 0, dist: 0.55 }, { furnitureId: desk.id });
+
+  // Duas fileiras de racks de frente uma para a outra (corredor frio no meio), no eixo da sala.
+  const rowOff = 0.6 + FS.serverRack.d / 2;
+  for (const side of [-1, 1] as const) {
+    const u = uc + side * rowOff;
+    const r = side < 0 ? HALF_PI : -HALF_PI;
+    [4.0, 4.6, 5.2].forEach((v, i) => {
+      const rack = put(b, f, 'serverRack', u, v, r);
+      // Lugares em zigue-zague no corredor frio: dois personagens não ficam ombro a ombro.
+      if ((side < 0) === (i === 1)) return;
+      standAt(b, f, 'rack', u - side * frontStand('serverRack'), v, r + Math.PI, { furnitureId: rack.id });
+    });
+  }
+  put(b, f, 'plantSmall', f.uMax - 0.4, f.vMax - 0.4, 0);
+  return { door: corridorDoor(b, f, westDoorU(f), 'Sala de servidores', 1) };
+}
+
+function furnishStudio(b: PlanBuilder, f: Frame, companyName: string): BandResult {
+  const uc = (f.uMin + f.uMax) / 2;
+  // Set de vídeo no fundo: painel da marca, quem grava olha para a câmera (e para a câmera padrão).
+  const backdrop = put(b, f, 'backdrop', uc, f.vMin + FS.backdrop.d / 2, 0, { label: companyName });
+  const sv = f.vMin + FS.backdrop.d + 0.7;
+  standAt(b, f, 'studioStage', uc, sv, 0, { furnitureId: backdrop.id });
+  put(b, f, 'studioCamera', uc, sv + 2.0, Math.PI);
+  for (const side of [-1, 1] as const) put(b, f, 'ringLight', uc + side * 1.15, sv + 1.15, (side * -3 * Math.PI) / 4);
+  const bw = FS.backdrop.w / 2;
+  for (const side of [-1, 1] as const) {
+    const edge = side < 0 ? f.uMin : f.uMax;
+    put(b, f, 'acousticPanel', (edge + uc + side * bw) / 2, f.vMin + FS.acousticPanel.d / 2, 0);
+  }
+  for (const v of [3.2, 5.0]) put(b, f, 'acousticPanel', f.uMin + FS.acousticPanel.d / 2, v, HALF_PI);
+
+  // Podcast: mesa no eixo norte-sul, dois lugares frente a frente (vistos de perfil pela câmera padrão).
+  const tv = 4.9;
+  const table = put(b, f, 'podcastTable', uc, tv, HALF_PI);
+  rugAt(b, f, uc, tv, 2.8, 2.2, C.sageDeep);
+  const seatOff = FS.podcastTable.d / 2 + 0.35;
+  for (const side of [-1, 1] as const) {
+    const r = side < 0 ? HALF_PI : -HALF_PI;
+    put(b, f, 'meetingChair', uc + side * seatOff, tv, r, { color: f.accent, attachedTo: table.id });
+    seatAt(b, f, 'studioSeat', uc + side * seatOff, tv, r, FS.meetingChair.seat, { dir: r + Math.PI, dist: 0.55 }, { group: table.id, furnitureId: table.id });
+  }
+  put(b, f, 'plantLarge', f.uMax - 0.45, f.vMax - 0.45, 0);
+  return { door: corridorDoor(b, f, westDoorU(f), 'Estúdio', 1) };
+}
+
+function furnishAuditorium(b: PlanBuilder, f: Frame, companyName: string): BandResult {
+  const vc = BAND_D / 2;
+  // Palco na parede oeste (tela visível da câmera padrão); plateia olhando para oeste.
+  put(b, f, 'projectionScreen', f.uMin + FS.projectionScreen.d / 2, vc, HALF_PI, { label: `Treinamento ${companyName}` });
+  const stage = put(b, f, 'stage', f.uMin + FS.stage.d / 2, vc, HALF_PI);
+  // Púlpito e quem apresenta na ponta do palco do lado da câmera: não tampam o meio da tela.
+  const podiumU = f.uMin + 1.25;
+  put(b, f, 'podium', podiumU, vc - 2.05, HALF_PI);
+  standAt(b, f, 'stage', podiumU, vc - 1.2, HALF_PI, { furnitureId: stage.id });
+
+  // 4 fileiras x 6 poltronas, corredor central.
+  const rowU0 = f.uMin + FS.stage.d + 1.2;
+  const pitch = 0.6;
+  // Fileiras espaçadas para sobrar passagem atrás de cada poltrona (elas bloqueiam a NavGrid).
+  const rowPitch = 1.2;
+  const rows = 4;
+  for (let i = 0; i < rows; i++) {
+    const u = rowU0 + i * rowPitch;
+    for (const side of [-1, 1] as const) {
+      for (let k = 0; k < 3; k++) {
+        const v = vc + side * (0.5 + pitch / 2 + k * pitch);
+        const seat = put(b, f, 'auditoriumSeat', u, v, -HALF_PI, { color: f.accent });
+        seatAt(b, f, 'audience', u, v, -HALF_PI, FS.auditoriumSeat.seat, { dir: HALF_PI, dist: 0.6 }, { group: 'auditorium', furnitureId: seat.id });
+      }
+    }
+  }
+  rugAt(b, f, rowU0 + ((rows - 1) * rowPitch) / 2, vc, (rows - 1) * rowPitch + 1.6, 0.9, f.accent);
+  put(b, f, 'plantLarge', f.uMin + 0.45, f.vMin + 0.45, 0);
+  put(b, f, 'plantLarge', f.uMin + 0.45, f.vMax - 0.45, 0);
+  put(b, f, 'plantLarge', f.uMax - 0.45, f.vMin + 0.45, 0);
+  return { door: corridorDoor(b, f, f.uMax - 0.35 - DOOR_W, 'Auditório', -1) };
+}
+
+function furnishGameRoom(b: PlanBuilder, f: Frame): BandResult {
+  // Canto do videogame na parede oeste: rack baixo + TV, sofá de frente para ela.
+  const gv = 2.2;
+  put(b, f, 'consoleStand', f.uMin + FS.consoleStand.d / 2, gv, HALF_PI);
+  put(b, f, 'tvScreen', f.uMin + FS.tvScreen.d / 2, gv, HALF_PI);
+  const sofaU = f.uMin + FS.consoleStand.d + 2.0 + FS.sofa.d / 2;
+  rugAt(b, f, (f.uMin + FS.consoleStand.d + sofaU) / 2 + 0.2, gv, 2.6, 2.6, f.accent);
+  const sofa = put(b, f, 'sofa', sofaU, gv, -HALF_PI, { color: f.accent });
+  for (const dv of [-0.6, 0, 0.6]) {
+    seatAt(b, f, 'gaming', sofaU - 0.08, gv + dv, -HALF_PI, FS.sofa.seat, { dir: -HALF_PI, dist: 0.55 }, { group: 'gaming', furnitureId: sofa.id });
+  }
+  put(b, f, 'floorLamp', sofaU, f.vMin + 0.45, 0);
+
+  const av = 4.5;
+  const arcade = put(b, f, 'arcadeCabinet', f.uMin + FS.arcadeCabinet.d / 2, av, HALF_PI);
+  standAt(b, f, 'arcade', f.uMin + FS.arcadeCabinet.d / 2 + frontStand('arcadeCabinet'), av, -HALF_PI, { furnitureId: arcade.id });
+
+  // Sinuca: dois jogadores em lados opostos da mesa, defasados para não ficarem frente a frente.
+  const pu = (f.uMin + f.uMax) / 2 + 1.1;
+  const pv = 4.9;
+  const table = put(b, f, 'poolTable', pu, pv, 0);
+  const off = frontStand('poolTable');
+  // No referencial do móvel (não do da sala, espelhado na faixa sul): igual a spotsForFurniture.
+  const c = Math.cos(table.rot);
+  const s = Math.sin(table.rot);
+  for (const [lx, lz, face] of [
+    [-0.5, off, Math.PI],
+    [0.5, -off, 0],
+  ] as const) {
+    b.spot(f.id, f.rect, 'pool', table.x + c * lx + s * lz, table.z - s * lx + c * lz, table.rot + face, 'stand', undefined, 'self', { group: table.id, furnitureId: table.id });
+  }
+
+  put(b, f, 'dartboard', f.uMin + 2.1, f.vMax - FS.dartboard.d / 2, Math.PI);
+  put(b, f, 'plantLarge', f.uMax - 0.45, f.vMin + 0.45, 0);
+  put(b, f, 'plantSmall', f.uMin + 0.4, f.vMax - 0.4, 0);
+  return { door: corridorDoor(b, f, f.uMax - 0.35 - DOOR_W, 'Sala de jogos', -1) };
+}
+
 // ─── Lounge, corredor, terraço ───────────────────────────────────────────────
 
 function furnishLounge(b: PlanBuilder, f: Frame, zN: number): void {
@@ -587,7 +732,7 @@ function furnishLounge(b: PlanBuilder, f: Frame, zN: number): void {
   const back = f.vMin;
 
   // Copa ao longo da parede norte.
-  put(b, f, 'kitchenCounter', 4.0, back + FS.kitchenCounter.d / 2, 0);
+  const counter = put(b, f, 'kitchenCounter', 4.0, back + FS.kitchenCounter.d / 2, 0);
   const fridge = put(b, f, 'fridge', 2.075, back + FS.fridge.d / 2, 0);
   standAt(b, f, 'fridge', 2.075, back + FS.fridge.d + 0.45, Math.PI, { furnitureId: fridge.id });
   const coffee = put(b, f, 'coffeeMachine', 5.85, back + FS.coffeeMachine.d / 2, 0);
@@ -666,6 +811,26 @@ function furnishLounge(b: PlanBuilder, f: Frame, zN: number): void {
   put(b, f, 'plantLarge', 0.45, V(1.9), 0);
   put(b, f, 'plantLarge', f.uMax - 0.46, back + 0.45, 0);
   put(b, f, 'plantLarge', f.uMax - 0.46, V(4.2), 0);
+
+  // Copa maior (sempre no fim: os ids acima não mudam). Micro-ondas na bancada, entre os
+  // enfeites e a cuba que furniture.ts desenha nela.
+  const coffee2 = put(b, f, 'coffeeMachine', 8.1, back + FS.coffeeMachine.d / 2, 0);
+  standAt(b, f, 'coffee', 7.8, back + 1.05, Math.PI, { furnitureId: coffee2.id });
+  standAt(b, f, 'coffee', 8.45, back + 1.05, Math.PI, { furnitureId: coffee2.id });
+  put(b, f, 'microwave', 4.3, back + 0.03 + FS.microwave.d / 2, 0, { attachedTo: counter.id });
+  const du2 = 9.3;
+  put(b, f, 'diningTable', du2, dv, 0);
+  for (const [du, side] of [
+    [-0.4, -1],
+    [0.4, -1],
+    [-0.4, 1],
+    [0.4, 1],
+  ] as const) {
+    const cv = dv + side * (FS.diningTable.d / 2 + 0.3);
+    const r = side < 0 ? 0 : Math.PI;
+    const chair = put(b, f, 'diningChair', du2 + du, cv, r);
+    seatAt(b, f, 'counter', du2 + du, cv, r, FS.diningChair.seat, { dir: r + Math.PI, dist: 0.55 }, { group: 'dining-2', furnitureId: chair.id });
+  }
 }
 
 interface Slot {
@@ -809,17 +974,19 @@ function buildGarden(b: PlanBuilder, g: GardenCtx): void {
     b.add(id, 'groundLight', entryX + 1.0, z, 0);
   }
 
-  // Arbustos ao longo das paredes externas (fora), com falhas por hash.
+  // Arbustos ao longo das paredes externas (fora), com falhas por hash. Ids de árvore, arbusto e
+  // pedra saem da posição (fileira + distância da parede oeste/norte), não da ordem de geração:
+  // quando o prédio alarga, o mesmo id continua sendo o mesmo item e a decoração salva não troca de item.
   const off = T_EXT / 2 + 0.75;
   const bush = (x: number, z: number, key: string): void => {
     if (hashString(key) % 5 === 0) return;
     if (!free(x, z, 0.5)) return;
-    b.add(id, 'bush', x, z, ((hashString(key) % 8) * Math.PI) / 4);
+    b.add(id, 'bush', x, z, ((hashString(key) % 8) * Math.PI) / 4, { id: `${id}:${key}` });
     discs.push({ x, z, r: 0.5 });
   };
   for (let x = xW + 0.9; x <= xE - 0.9 + EPS; x += 2.3) {
-    bush(x, zN - off, `bush-n-${Math.round(x * 10)}`);
-    if (Math.abs(x - entryX) > 2.7) bush(x, zS + off, `bush-s-${Math.round(x * 10)}`);
+    bush(x, zN - off, `bush-n-${Math.round((x - xW) * 10)}`);
+    if (Math.abs(x - entryX) > 2.7) bush(x, zS + off, `bush-s-${Math.round((x - xW) * 10)}`);
   }
   for (let z = zN + 0.9; z <= zS - 0.9 + EPS; z += 2.3) {
     bush(xW - off, z, `bush-w-${Math.round(z * 10)}`);
@@ -827,7 +994,7 @@ function buildGarden(b: PlanBuilder, g: GardenCtx): void {
   }
 
   // Árvores: atrás (norte/oeste) mais perto, na frente (sul/leste) longe o bastante para não tampar o prédio.
-  const trees: Disc[] = [];
+  const trees: Array<Disc & { key: string }> = [];
   const treeOk = (x: number, z: number): boolean => {
     if (!insideInset(site, x, z, 1.4)) return false;
     if (z > siteBottom - 3.2) return false;
@@ -845,8 +1012,8 @@ function buildGarden(b: PlanBuilder, g: GardenCtx): void {
     const tx = x + jx;
     const tz = z + jz;
     if (!treeOk(tx, tz)) return;
-    b.add(id, 'tree', tx, tz, ((h >>> 4) % 16) * (Math.PI / 8));
-    trees.push({ x: tx, z: tz, r: 1.3 });
+    b.add(id, 'tree', tx, tz, ((h >>> 4) % 16) * (Math.PI / 8), { id: `${id}:${key}` });
+    trees.push({ x: tx, z: tz, r: 1.3, key });
   };
   const northZ = Math.max(site.z + 2.0, zN - 4.0);
   for (let x = site.x + 2.2, i = 0; x <= siteRight - 2.2; x += 4.4, i++) tryTree(x, northZ, `tree-n-${i}`);
@@ -862,14 +1029,14 @@ function buildGarden(b: PlanBuilder, g: GardenCtx): void {
   let rocks = 0;
   trees.forEach((t, i) => {
     if (rocks >= 10 || i % 2 === 1) return;
-    const h = hashString(`rock-${i}`);
+    const h = hashString(`rock-${t.key}`);
     const a = ((h % 360) * Math.PI) / 180;
     const x = t.x + Math.sin(a) * 1.7;
     const z = t.z + Math.cos(a) * 1.7;
     if (!insideInset(site, x, z, 0.8) || z > siteBottom - 2.2) return;
     if (rectDist(bounds, x, z) < 1.4 || rectDist(terrace, x, z) < 0.6 || onPath(x, z, 1.6)) return;
     if (!free(x, z, 0.45)) return;
-    b.add(id, 'rock', x, z, a);
+    b.add(id, 'rock', x, z, a, { id: `${id}:rock-${t.key}` });
     discs.push({ x, z, r: 0.45 });
     rocks++;
   });
@@ -954,6 +1121,14 @@ const TALL_TYPES = new Set<FurnitureType>([
   'toiletStall',
   'coffeeMachine',
   'waterCooler',
+  'serverRack',
+  'backdrop',
+  'arcadeCabinet',
+  'projectionScreen',
+  // Itens de parede que cruzam a faixa da janela (peitoril 0.8 → topo 2.2).
+  'nocWall',
+  'acousticPanel',
+  'dartboard',
 ]);
 
 function furnitureAabb(f: FurnitureSpec): { x0: number; x1: number; z0: number; z1: number } {
@@ -1223,11 +1398,28 @@ export function buildFloorPlan(input: OfficeInput): FloorPlan {
   const reception: BandRoom = { kind: 'reception', id: 'reception', label: 'Recepção', w: RECEPTION_W, accent: C.sage, floor: 'marble', members: [], sups: [] };
   const meeting: BandRoom = { kind: 'meeting', id: 'meeting', label: 'Reunião geral', w: MEETING_W, accent: C.sageDeep, floor: 'carpet', members: [], sups: [] };
   const bathroom: BandRoom = { kind: 'bathroom', id: 'bathroom', label: 'Banheiros', w: BATHROOM_W, accent: C.sageMist, floor: 'tile', members: [], sups: [] };
+  const fixed = (kind: BandKind, label: string, w: number, accent: string, floor: FloorKind, paint?: string): BandRoom => {
+    const r: BandRoom = { kind, id: kind, label, w, assignW: 0, accent, floor, members: [], sups: [] };
+    if (paint) r.paint = paint;
+    return r;
+  };
+  // No fim das faixas, perto do lounge; assignW 0 mantém cada setor do lado do corredor de antes.
+  const northEnd = [
+    fixed('noc', 'Sala de servidores', NOC_W, C.sageBright, 'concrete', DARK_PAINT),
+    fixed('studio', 'Estúdio', STUDIO_W, C.sage, 'carpet'),
+  ];
+  const southEnd = [
+    meeting,
+    fixed('auditorium', 'Auditório', AUDITORIUM_W, C.sageDeep, 'carpet'),
+    fixed('gameRoom', 'Sala de jogos', GAME_W, C.gold, 'wood'),
+    bathroom,
+  ];
 
   const northSectors: BandRoom[] = [];
   const southSectors: BandRoom[] = [];
-  let wN = north.reduce((s, r) => s + (r.assignW ?? r.w), 0);
-  let wS = RECEPTION_W + MEETING_W + BATHROOM_W;
+  const assignSum = (list: BandRoom[]): number => list.reduce((s, r) => s + (r.assignW ?? r.w), 0);
+  let wN = assignSum([...north, ...northEnd]);
+  let wS = assignSum([reception, ...southEnd]);
   for (const r of sectorRooms) {
     if (wN <= wS + EPS) {
       northSectors.push(r);
@@ -1251,7 +1443,7 @@ export function buildFloorPlan(input: OfficeInput): FloorPlan {
   });
   // Igualar as faixas usa as larguras reais (a distribuição acima usou assignW).
   const realW = (list: BandRoom[]): number => list.reduce((acc, r) => acc + r.w, 0);
-  const diff = r4(realW([reception, ...southSectors, meeting, bathroom]) - realW([...north, ...northSectors]));
+  const diff = r4(realW([reception, ...southSectors, ...southEnd]) - realW([...north, ...northSectors, ...northEnd]));
   // Sobra de largura nunca infla sala de setor (cada setor fica do tamanho da equipe).
   if (diff > EPS) {
     const ceoRoom = north.find((r) => r.kind === 'ceo');
@@ -1262,8 +1454,8 @@ export function buildFloorPlan(input: OfficeInput): FloorPlan {
     if (-diff >= SECTOR_MIN_W) southSectors.push(openRoom(-diff));
     else reception.w -= diff;
   }
-  const northRooms = [...north, ...northSectors];
-  const southRooms = [reception, ...southSectors, meeting, bathroom];
+  const northRooms = [...north, ...northSectors, ...northEnd];
+  const southRooms = [reception, ...southSectors, ...southEnd];
   for (const r of [...northRooms, ...southRooms]) r.w = r4(r.w);
   const bandW = r4(Math.max(...[northRooms, southRooms].map((rs) => rs.reduce((s, r) => s + r.w, 0))));
 
@@ -1331,12 +1523,24 @@ export function buildFloorPlan(input: OfficeInput): FloorPlan {
         case 'bathroom':
           res = furnishBathroom(b, f);
           break;
+        case 'noc':
+          res = furnishNoc(b, f);
+          break;
+        case 'studio':
+          res = furnishStudio(b, f, input.companyName);
+          break;
+        case 'auditorium':
+          res = furnishAuditorium(b, f, input.companyName);
+          break;
+        case 'gameRoom':
+          res = furnishGameRoom(b, f);
+          break;
         default:
           res = furnishSector(b, f, r, desks);
       }
       if (res.entry) entry = res.entry;
       if (res.walls) innerWalls.push(...res.walls);
-      const glass = r.kind === 'ceo' || r.kind === 'coo' || r.kind === 'meeting';
+      const glass = r.kind === 'ceo' || r.kind === 'coo' || r.kind === 'meeting' || r.kind === 'noc';
       (isNorth ? northCorr : southCorr).push({ x0: rect.x, x1: r4(rect.x + rect.w), glass, door: res.door });
       x += r.w;
     });

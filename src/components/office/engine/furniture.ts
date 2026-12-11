@@ -10,8 +10,9 @@
  */
 import * as THREE from 'three';
 import type { FurnitureContext, MonitorScreenKind } from './contracts';
-import type { GeoBuilder, Xf } from './geo';
-import { DESK_H, FURNITURE_SIZES, SEAT_Y } from './furniture-sizes';
+import { GeoBuilder } from './geo';
+import type { Xf } from './geo';
+import { COUNTER_H, DESK_H, FURNITURE_SIZES, SEAT_Y } from './furniture-sizes';
 import { C, hashString, mix, safeHex, shade } from './palette';
 import type { Materials } from './palette';
 import type { FurnitureSpec, FurnitureType } from './types';
@@ -175,7 +176,7 @@ function glowDisk(ctx: FurnitureContext, radius: number, xf: Xf): void {
 // ─── materiais especiais (cacheados: nada de material novo por móvel) ────────
 
 const screenMats = new WeakMap<THREE.Texture, THREE.MeshBasicMaterial>();
-const printMats = new WeakMap<THREE.Texture, THREE.MeshStandardMaterial>();
+const printMats = new WeakMap<THREE.Texture, Map<string, THREE.MeshStandardMaterial>>();
 
 /** Tela emissiva sem dono (TV, monitor da recepção): compartilhada por textura. */
 function screenMaterial(tex: THREE.Texture): THREE.MeshBasicMaterial {
@@ -194,11 +195,14 @@ interface PrintOpts {
   transparent?: boolean;
 }
 
-/** Impresso iluminado pela cena (placas, quadro, logo do tapete): compartilhado por textura. */
+/** Impresso iluminado pela cena (placas, quadro, logo do tapete): compartilhado por textura + opções. */
 function printMaterial(tex: THREE.Texture, o: PrintOpts = {}): THREE.MeshStandardMaterial {
-  let m = printMats.get(tex);
+  const transparent = o.transparent ?? false;
+  const key = `${o.roughness ?? 0.7}|${o.glow ?? 0}|${transparent ? 1 : 0}`;
+  let byOpts = printMats.get(tex);
+  if (!byOpts) printMats.set(tex, (byOpts = new Map()));
+  let m = byOpts.get(key);
   if (!m) {
-    const transparent = o.transparent ?? false;
     m = new THREE.MeshStandardMaterial({ map: tex, roughness: o.roughness ?? 0.7, metalness: 0, transparent, depthWrite: !transparent });
     if (o.glow) {
       m.emissive.set('#ffffff');
@@ -210,7 +214,7 @@ function printMaterial(tex: THREE.Texture, o: PrintOpts = {}): THREE.MeshStandar
       m.polygonOffsetFactor = -1;
       m.polygonOffsetUnits = -1;
     }
-    printMats.set(tex, m);
+    byOpts.set(key, m);
   }
   return m;
 }
@@ -219,6 +223,15 @@ interface ExtraMats {
   water: THREE.MeshStandardMaterial;
   mirror: THREE.MeshStandardMaterial;
   ringLight: THREE.MeshBasicMaterial;
+  /** Emissivo com cor por vértice (arte do fliperama, botões acesos). */
+  glow: THREE.MeshBasicMaterial;
+  /** LEDs dos racks em duas fases: o world pisca variando a cor (multiplica a do vértice). */
+  ledA: THREE.MeshBasicMaterial;
+  ledB: THREE.MeshBasicMaterial;
+  /** Luz de gravação da câmera. */
+  tally: THREE.MeshBasicMaterial;
+  /** Anel do ring light: sempre aceso (o lampGlow fica apagado de dia). */
+  studioLight: THREE.MeshBasicMaterial;
 }
 
 const extraMats = new WeakMap<Materials, ExtraMats>();
@@ -238,10 +251,46 @@ function extras(mats: Materials): ExtraMats {
       }),
       mirror: new THREE.MeshStandardMaterial({ color: '#E4ECEA', roughness: 0.06, metalness: 0.85 }),
       ringLight: new THREE.MeshBasicMaterial({ color: '#4FB8FF', toneMapped: false, side: THREE.DoubleSide }),
+      glow: new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false }),
+      ledA: new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false }),
+      ledB: new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false }),
+      tally: new THREE.MeshBasicMaterial({ color: '#FF3B30', toneMapped: false }),
+      studioLight: new THREE.MeshBasicMaterial({ color: '#FFF3DC', toneMapped: false }),
     };
     extraMats.set(mats, e);
   }
   return e;
+}
+
+/** Malha emissiva (cor por vértice) montada num GeoBuilder próprio, no referencial local do móvel. */
+function glowMesh(ctx: FurnitureContext, mat: THREE.Material, name: string, draw: (g: GeoBuilder) => void): void {
+  const g = new GeoBuilder();
+  draw(g);
+  const geo = g.build();
+  if (!geo) return;
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.name = name;
+  place(ctx, mesh, {});
+}
+
+// ─── ganchos para o world (telão de status, LEDs dos racks) ──────────────────
+
+/**
+ * Nome da tela do telão de status. Cada nocWall cria a sua com MeshBasicMaterial
+ * próprio (map inicial = tex.nocWall(null)); o world acha a malha por este nome e troca
+ * o map por tex.nocWall(status). A textura é do TextureKit (o world não descarta).
+ */
+export const NOC_WALL_MESH = 'noc-wall';
+/** LEDs dos racks (materiais compartilhados ledA/ledB; ver updateRackLeds). */
+export const RACK_LED_MESH = 'rack-leds';
+
+/** Pisca os LEDs dos racks (opcional, em WorldHandles.update; `time` em segundos). Custa só 2 cores. */
+export function updateRackLeds(mats: Materials, time: number): void {
+  const e = extras(mats);
+  const a = Math.sin(time * 5.3) + 0.6 * Math.sin(time * 13.1 + 1.7);
+  const b = Math.sin(time * 4.1 + 2.2) + 0.6 * Math.sin(time * 11.3);
+  e.ledA.color.setScalar(a > -0.35 ? 1 : 0.35);
+  e.ledB.color.setScalar(b > -0.2 ? 1 : 0.3);
 }
 
 // ─── shapes extrudadas ───────────────────────────────────────────────────────
@@ -280,7 +329,16 @@ function arcBandShape(ro: number, ri: number, theta: number, cz: number): THREE.
 // ─── peças reutilizáveis ─────────────────────────────────────────────────────
 
 /** Monitor apoiado em (x, baseY, z) com yaw ry; a tela olha para +Z local. */
-function addMonitor(k: Kit, x: number, baseY: number, z: number, ry: number, agentId: string | undefined, accent: string): void {
+function addMonitor(
+  k: Kit,
+  x: number,
+  baseY: number,
+  z: number,
+  ry: number,
+  agentId: string | undefined,
+  accent: string,
+  kind?: MonitorScreenKind,
+): void {
   const { b, ctx } = k;
   const sw = 0.54;
   const sh = (sw * 9) / 16;
@@ -292,7 +350,7 @@ function addMonitor(k: Kit, x: number, baseY: number, z: number, ry: number, age
     rb(b, sw + bez * 2, sh + bez * 2, 0.022, 0.008, INK, { y: cy });
     b.box(sw * 0.6, sh * 0.62, 0.03, '#2A2E2A', { y: cy, z: -0.024 });
   });
-  const base = ctx.tex.monitorScreen(monitorKindFor(agentId ?? k.spec.id), accent);
+  const base = ctx.tex.monitorScreen(kind ?? monitorKindFor(agentId ?? k.spec.id), accent);
   const geo: THREE.BufferGeometry = new THREE.PlaneGeometry(sw, sh);
   const p = at(x, baseY, z, ry, 0, cy, 0.0135);
   const xf: Xf = { x: p.x, y: p.y, z: p.z, ry };
@@ -1708,6 +1766,706 @@ function groundLight(k: Kit): void {
   ctx.registerLamp(new THREE.Vector3(0, h - 0.06, 0), 0.8);
 }
 
+// ─── sala de servidores ──────────────────────────────────────────────────────
+
+const LED_GREEN = '#3DFF8E';
+const LED_AMBER = '#FFB020';
+const LED_BLUE = '#4FB8FF';
+
+function serverRack(k: Kit): void {
+  const { b, w, d, h, ctx, r } = k;
+  const shell = '#25292B';
+  const trim = '#3A3F41';
+  const fz = d / 2 - 0.04;
+  b.boxOn(w - 0.05, 0.05, d - 0.1, INK, { z: -0.02 });
+  rbOn(b, w, h - 0.05, d - 0.04, 0.012, shell, { y: 0.05, z: -0.02 });
+  // Ranhuras de ventilação no topo e frisos nas laterais.
+  for (let i = 0; i < 6; i++) b.box(w - 0.18, 0.004, 0.035, '#15181A', { y: h + 0.002, z: -d / 2 + 0.16 + i * 0.12 }, { grad: 0 });
+  for (const sx of [-1, 1]) {
+    for (let i = 0; i < 3; i++) b.box(0.004, h - 0.3, 0.012, '#1E2224', { x: sx * (w / 2 + 0.001), y: h / 2 + 0.02, z: -d / 2 + 0.25 + i * 0.25 }, { grad: 0 });
+  }
+
+  // Servidores atrás da porta de malha: placas de alturas variadas (1U/2U/3U) e tampas cegas.
+  const x0 = -w / 2 + 0.05;
+  const uw = w - 0.1;
+  const leds: { x: number; y: number; c: string; a: boolean }[] = [];
+  let y = 0.14;
+  const yMax = h - 0.14;
+  while (y < yMax - 0.06) {
+    const roll = r();
+    const uh = Math.min(yMax - y, roll < 0.45 ? 0.075 : roll < 0.8 ? 0.15 : 0.225);
+    const blank = r() < 0.14;
+    const storage = !blank && uh > 0.1 && r() < 0.45;
+    const tone = blank ? '#16191B' : pick(['#30363A', '#3A4044', '#2B3033'], Math.floor(r() * 3));
+    b.box(uw, uh - 0.008, 0.03, tone, { y: y + uh / 2, z: fz - 0.012 }, { grad: 0.04 });
+    if (!blank) {
+      // Alças laterais e, nos de storage, baias de disco.
+      for (const sx of [-1, 1]) b.box(0.012, uh - 0.03, 0.01, '#4A5054', { x: sx * (uw / 2 - 0.012), y: y + uh / 2, z: fz + 0.004 }, { grad: 0 });
+      if (storage) {
+        const bays = 6;
+        const bw = (uw - 0.08) / bays;
+        for (let i = 0; i < bays; i++) {
+          const bx = -uw / 2 + 0.04 + (i + 0.5) * bw;
+          b.box(bw - 0.008, uh - 0.03, 0.006, '#1F2326', { x: bx, y: y + uh / 2, z: fz + 0.004 }, { grad: 0 });
+          leds.push({ x: bx, y: y + uh - 0.022, c: r() < 0.12 ? LED_AMBER : LED_GREEN, a: r() < 0.5 });
+        }
+      } else {
+        const n = 2 + Math.floor(r() * 3);
+        for (let i = 0; i < n; i++) {
+          const roll2 = r();
+          leds.push({ x: x0 + 0.045 + i * 0.024, y: y + uh / 2, c: roll2 < 0.68 ? LED_GREEN : roll2 < 0.86 ? LED_BLUE : LED_AMBER, a: r() < 0.5 });
+        }
+        b.box(uw * 0.42, Math.min(0.03, uh * 0.4), 0.004, '#22272A', { x: uw * 0.18, y: y + uh / 2, z: fz + 0.004 }, { grad: 0 });
+      }
+    }
+    y += uh;
+  }
+
+  // Porta: moldura saliente, puxador e filete ouro no topo.
+  const doorH = h - 0.12;
+  const doorY = 0.08;
+  for (const sx of [-1, 1]) b.boxOn(0.032, doorH, 0.02, trim, { x: sx * (w / 2 - 0.022), y: doorY, z: fz + 0.006 });
+  for (const yy of [doorY + 0.016, doorY + doorH - 0.016]) b.box(w - 0.02, 0.032, 0.02, trim, { y: yy, z: fz + 0.006 });
+  rb(b, 0.018, 0.22, 0.03, 0.008, C.steel, { x: w / 2 - 0.045, y: h * 0.52, z: fz + 0.022 });
+  b.box(w - 0.04, 0.008, 0.006, C.gold, { y: h - 0.01, z: fz + 0.004 }, { grad: 0 });
+
+  const lw = 0.014;
+  const lh = 0.009;
+  for (const [mat, phase] of [
+    [extras(ctx.mats).ledA, true],
+    [extras(ctx.mats).ledB, false],
+  ] as const) {
+    glowMesh(ctx, mat, RACK_LED_MESH, (g) => {
+      for (const l of leds) if (l.a === phase) g.box(lw, lh, 0.006, l.c, { x: l.x, y: l.y, z: fz + 0.009 }, { grad: 0 });
+    });
+  }
+}
+
+function nocWall(k: Kit): void {
+  const { b, w, d, h, ctx } = k;
+  const mount = FURNITURE_SIZES.nocWall.mount ?? 0.85;
+  const back = -d / 2;
+  const cy = mount + h / 2;
+  const sh = Math.min(h - 0.08, (w - 0.08) / 2);
+  const sw = sh * 2;
+  const fw = sw + 0.08;
+  b.box(fw * 0.5, h * 0.6, 0.03, C.charcoal, { y: cy, z: back + 0.015 });
+  rb(b, fw, sh + 0.08, 0.045, 0.012, '#101311', { y: cy, z: back + 0.0525 });
+  b.box(fw - 0.08, 0.012, 0.008, C.gold, { y: cy - sh / 2 - 0.022, z: back + 0.076 }, { grad: 0 });
+  // Material próprio: o world troca o map quando o status real chega (NOC_WALL_MESH).
+  const mat = new THREE.MeshBasicMaterial({ map: ctx.tex.nocWall(null), toneMapped: false });
+  const screen = new THREE.Mesh(new THREE.PlaneGeometry(sw, sh), mat);
+  screen.name = NOC_WALL_MESH;
+  screen.userData.nocWall = true;
+  place(ctx, screen, { y: cy, z: back + 0.077 });
+}
+
+function consoleDesk(k: Kit): void {
+  const { b, w, d, h, r } = k;
+  const top = 0.045;
+  const legH = h - top;
+  b.extrude(roundedRectShape(w, d, 0.14), top, '#2F3431', { y: legH }, { grad: 0 });
+  b.extrude(roundedRectShape(w - 0.04, d - 0.04, 0.12), 0.02, C.walnut, { y: legH - 0.02 }, { grad: 0 });
+  b.box(w - 0.3, 0.01, 0.006, C.gold, { y: h - top / 2, z: d / 2 + 0.001 }, { grad: 0 });
+  for (const sx of [-1, 1]) rbOn(b, 0.05, legH - 0.02, d - 0.14, 0.01, C.charcoal, { x: sx * (w / 2 - 0.1) });
+  b.boxOn(w - 0.26, legH * 0.55, 0.025, C.charcoal, { y: legH * 0.3, z: -d / 2 + 0.1 });
+  // Gaveteiro numa ponta, frentes para quem senta (+Z).
+  const px = w / 2 - 0.36;
+  rbOn(b, 0.42, legH - 0.1, d - 0.3, 0.01, '#3A3F3C', { x: px, y: 0.04, z: 0.05 });
+  for (let i = 0; i < 3; i++) b.box(0.12, 0.012, 0.016, C.gold, { x: px, y: 0.14 + i * 0.16, z: 0.05 + (d - 0.3) / 2 + 0.008 });
+
+  // Três monitores em leque voltados para quem senta.
+  const mz = -d / 2 + 0.24;
+  addMonitor(k, 0, h, mz, 0, undefined, '#58DCA0', 'chart');
+  addMonitor(k, -0.62, h, mz + 0.1, 0.34, undefined, k.accent, 'code');
+  addMonitor(k, 0.62, h, mz + 0.1, -0.34, undefined, C.gold, 'chart');
+
+  b.box(0.9, 0.004, 0.3, '#1F2A22', { y: h + 0.002, z: d / 2 - 0.2 }, { grad: 0 });
+  keyboardSet(b, -0.06, h + 0.004, d / 2 - 0.2, true);
+  b.sphere(1, INK, { x: 0.26, y: h + 0.012, z: d / 2 - 0.18, sx: 0.03, sy: 0.014, sz: 0.05 }, 12, 6);
+  // Headset no suporte, caneca e anotações.
+  const hx = -w / 2 + 0.28;
+  b.cyl(0.05, 0.05, 0.012, C.charcoal, { x: hx, y: h + 0.006, z: 0.12 }, 10);
+  b.cyl(0.008, 0.008, 0.22, C.charcoal, { x: hx, y: h + 0.12, z: 0.12 }, 6);
+  b.torus(0.075, 0.01, INK, { x: hx, y: h + 0.2, z: 0.12 }, Math.PI, 4, 10);
+  for (const sx of [-1, 1]) b.cyl(0.035, 0.035, 0.03, INK, { x: hx + sx * 0.075, y: h + 0.2, z: 0.12, rz: Math.PI / 2 }, 10);
+  mug(b, w / 2 - 0.2, h, d / 2 - 0.24, pick(MUG_COLORS, k.v));
+  if (r() < 0.6) notebook(b, -w / 2 + 0.55, h, d / 2 - 0.26, 0.2, C.sageDeep);
+}
+
+// ─── estúdio ─────────────────────────────────────────────────────────────────
+
+/** Tripé de 3 pernas abrindo do cubo em `hubY` até `spread` no piso. */
+function tripod(b: GeoBuilder, hubY: number, spread: number, color: string, yaw = 0): void {
+  for (let i = 0; i < 3; i++) {
+    const a = yaw + (i / 3) * Math.PI * 2 + Math.PI / 2;
+    const fx = Math.cos(a) * spread;
+    const fz = Math.sin(a) * spread;
+    stick(b, [0, hubY, 0], [fx, 0.012, fz], 0.013, 0.011, color);
+    stick(b, [0, hubY * 0.35, 0], [fx * 0.62, hubY * 0.38, fz * 0.62], 0.006, 0.006, color, 5);
+    b.sphere(0.018, INK, { x: fx, y: 0.012, z: fz }, 6, 4);
+  }
+  b.cyl(0.032, 0.038, 0.06, color, { y: hubY }, 10);
+}
+
+function studioCamera(k: Kit): void {
+  const { b, ctx } = k;
+  const hubY = 0.6;
+  const headY = 1.1;
+  tripod(b, hubY, 0.3, C.charcoal);
+  b.cyl(0.018, 0.018, headY - hubY, C.steel, { y: (hubY + headY) / 2 }, 8);
+  rbOn(b, 0.11, 0.06, 0.11, 0.015, '#2A2E2C', { y: headY });
+  // Barra de pan para trás, com manopla.
+  stick(b, [0.05, headY + 0.04, -0.03], [0.1, headY - 0.04, -0.27], 0.009, 0.009, C.charcoal);
+  stick(b, [0.1, headY - 0.04, -0.27], [0.1, headY - 0.06, -0.33], 0.016, 0.016, INK);
+  // Corpo, lente para +Z, alça e filete ouro.
+  const camY = headY + 0.06;
+  rbOn(b, 0.15, 0.16, 0.32, 0.025, '#1E2120', { y: camY, z: -0.01 });
+  b.box(0.004, 0.02, 0.22, C.gold, { x: 0.077, y: camY + 0.1, z: -0.01 }, { grad: 0 });
+  const ly = camY + 0.08;
+  b.cyl(0.058, 0.052, 0.16, '#151716', { y: ly, z: 0.22, rx: Math.PI / 2 }, 14);
+  b.cyl(0.066, 0.066, 0.025, '#2A2E2C', { y: ly, z: 0.305, rx: Math.PI / 2 }, 14);
+  b.cyl(0.048, 0.048, 0.004, '#1E3A4A', { y: ly, z: 0.319, rx: Math.PI / 2 }, 14, { grad: 0 });
+  b.box(0.03, 0.035, 0.18, INK, { y: camY + 0.18 });
+  for (const zz of [-0.07, 0.08]) b.box(0.03, 0.03, 0.02, INK, { y: camY + 0.17, z: zz });
+  // Monitor de retorno virado para o operador (-Z), num braço curto.
+  stick(b, [-0.05, camY + 0.15, -0.06], [-0.1, camY + 0.17, -0.1], 0.006, 0.006, C.charcoal);
+  b.push({ x: -0.1, y: camY + 0.17, z: -0.1, ry: Math.PI + 0.35 }, () => rb(b, 0.17, 0.11, 0.02, 0.008, INK, {}));
+  const ret = new THREE.Mesh(new THREE.PlaneGeometry(0.15, 0.085), screenMaterial(ctx.tex.logoMark(false)));
+  place(ctx, ret, { x: -0.1 - Math.sin(0.35) * 0.011, y: camY + 0.17, z: -0.1 - Math.cos(0.35) * 0.011, ry: Math.PI + 0.35 });
+  place(ctx, new THREE.Mesh(new THREE.SphereGeometry(0.014, 8, 6), extras(ctx.mats).tally), { y: camY + 0.17, z: 0.11 });
+}
+
+function ringLight(k: Kit): void {
+  const { b, ctx, h } = k;
+  const R = 0.2;
+  const ringY = h - R - 0.16;
+  const hubY = 0.45;
+  tripod(b, hubY, 0.24, C.charcoal, Math.PI);
+  b.cyl(0.014, 0.014, ringY - R - 0.06 - hubY, C.steel, { y: (hubY + ringY - R - 0.06) / 2 }, 8);
+  // Garfo segurando o anel por baixo.
+  stick(b, [0, ringY - R - 0.06, 0], [0, ringY - R + 0.01, 0], 0.012, 0.012, C.charcoal);
+  b.torus(R, 0.032, '#2A2E2C', { y: ringY }, Math.PI * 2, 6, 28);
+  b.cyl(0.02, 0.02, 0.05, C.gold, { y: ringY - R - 0.03 }, 8);
+  place(ctx, new THREE.Mesh(new THREE.RingGeometry(R - 0.022, R + 0.022, 40), extras(ctx.mats).studioLight), { y: ringY, z: 0.034 });
+  // Suporte de celular no centro.
+  stick(b, [0, ringY - R + 0.02, 0], [0, ringY - 0.07, 0.02], 0.006, 0.006, C.charcoal);
+  rb(b, 0.075, 0.14, 0.012, 0.012, INK, { y: ringY, z: 0.026 });
+  ctx.registerLamp(new THREE.Vector3(0, ringY, 0.12), 0.9);
+}
+
+function podcastTable(k: Kit): void {
+  const { b, w, d, h, ctx } = k;
+  const top = '#2C2723';
+  b.cyl(0.5, 0.5, 0.04, top, { y: h - 0.02, sx: w, sz: d }, 32);
+  b.cyl(0.5, 0.5, 0.012, C.gold, { y: h - 0.046, sx: w + 0.008, sz: d + 0.008 }, 32);
+  b.cyl(0.5, 0.5, 0.02, C.walnutDark, { y: h - 0.062, sx: w - 0.06, sz: d - 0.06 }, 24);
+  for (const sx of [-1, 1]) {
+    const x = sx * w * 0.22;
+    b.cyl(0.04, 0.05, h - 0.07, C.charcoal, { x, y: (h - 0.07) / 2 }, 10);
+    b.cyl(0.2, 0.22, 0.03, C.charcoal, { x, y: 0.015, sz: 0.8 }, 16);
+  }
+  const s = Math.min(w, d) * 0.32;
+  place(ctx, new THREE.Mesh(new THREE.PlaneGeometry(s, s), printMaterial(ctx.tex.logoMark(true), { roughness: 0.6, transparent: true })), { y: h + 0.002, rx: -Math.PI / 2 }, true);
+
+  // Um microfone e um fone para cada lugar (frente a frente em ±Z, virados para o centro).
+  for (const sz of [-1, 1]) {
+    const bx = -sz * 0.16;
+    const bz = sz * (d / 2 - 0.2);
+    b.cyl(0.05, 0.055, 0.015, C.charcoal, { x: bx, y: h + 0.0075, z: bz }, 12);
+    stick(b, [bx, h + 0.015, bz], [bx, h + 0.17, bz], 0.008, 0.008, C.charcoal);
+    stick(b, [bx, h + 0.17, bz], [bx * 0.4, h + 0.21, bz + sz * 0.08], 0.007, 0.007, C.charcoal);
+    const m0: V3 = [bx * 0.4, h + 0.2, bz + sz * 0.07];
+    const m1: V3 = [bx * 0.3, h + 0.25, bz + sz * 0.17];
+    stick(b, m0, m1, 0.024, 0.026, '#1C1F1D', 12);
+    b.torus(0.034, 0.005, C.gold, { x: (m0[0] + m1[0]) / 2, y: (m0[1] + m1[1]) / 2, z: (m0[2] + m1[2]) / 2, rx: Math.atan2(m1[2] - m0[2], m1[1] - m0[1]) - Math.PI / 2 }, Math.PI * 2, 4, 14);
+    b.sphere(0.034, sz > 0 ? C.sageDeep : C.charcoal, { x: m1[0], y: m1[1] + 0.012, z: m1[2] + sz * 0.012 }, 10, 8);
+    // Fone deitado na mesa.
+    const fx = sz * 0.36;
+    const fz = sz * (d / 2 - 0.16);
+    b.torus(0.07, 0.009, INK, { x: fx, y: h + 0.012, z: fz, rx: -Math.PI / 2 }, Math.PI, 4, 10);
+    for (const e of [-1, 1]) b.cyl(0.036, 0.036, 0.03, '#2A2E2C', { x: fx + e * 0.07, y: h + 0.015, z: fz }, 12);
+  }
+  // Mesa de som pequena na cabeceira.
+  b.push({ x: w / 2 - 0.25, y: h, z: 0, ry: -Math.PI / 2 }, () => {
+    b.box(0.24, 0.035, 0.13, C.charcoal, { y: 0.0175, rx: -0.12 });
+    for (let i = 0; i < 4; i++) {
+      b.cyl(0.008, 0.008, 0.014, i === 0 ? C.gold : C.creme, { x: -0.08 + i * 0.05, y: 0.04, z: -0.03 }, 6);
+      b.box(0.008, 0.004, 0.04, C.steel, { x: -0.08 + i * 0.05, y: 0.038, z: 0.03 }, { grad: 0 });
+    }
+  });
+  mug(b, -w / 2 + 0.24, h, 0.05, PORCELAIN, 0.9);
+}
+
+function backdrop(k: Kit): void {
+  const { b, w, d, h, ctx } = k;
+  const pz = -d / 2 + 0.06;
+  for (const sx of [-1, 1]) {
+    const x = sx * (w / 2 - 0.04);
+    b.boxOn(0.07, 0.03, d, C.charcoal, { x });
+    b.boxOn(0.04, h - 0.03, 0.04, C.charcoal, { x, y: 0.03, z: pz });
+  }
+  b.box(w, 0.04, 0.05, C.charcoal, { y: h - 0.02, z: pz });
+  // Lona floresta com dobras verticais sutis e filete ouro na base.
+  const pw = w - 0.12;
+  const ph = h - 0.14;
+  b.boxOn(pw, ph, 0.02, C.forest, { y: 0.08, z: pz }, { grad: 0.05 });
+  const folds = Math.max(4, Math.round(pw / 0.32));
+  for (let i = 0; i < folds; i++) {
+    b.boxOn(pw / folds - 0.02, ph - 0.04, 0.006, shade(C.forest, i % 2 ? 0.04 : 0.07), { x: -pw / 2 + (i + 0.5) * (pw / folds), y: 0.1, z: pz + 0.012 }, { grad: 0.05 });
+  }
+  b.box(pw, 0.014, 0.006, C.gold, { y: 0.22, z: pz + 0.016 }, { grad: 0 });
+  const signW = Math.min(1.5, pw * 0.6);
+  const signH = signW / 2;
+  const sy = h - 0.2 - signH / 2;
+  const tex = ctx.tex.logoSign(ctx.companyName, true);
+  place(ctx, new THREE.Mesh(new THREE.PlaneGeometry(signW, signH), printMaterial(tex, { roughness: 0.55, glow: 0.22 })), { y: sy, z: pz + 0.017 }, true);
+}
+
+function acousticPanel(k: Kit): void {
+  const { b, w, d, h } = k;
+  const mount = FURNITURE_SIZES.acousticPanel.mount ?? 1.0;
+  const back = -d / 2;
+  const cy = mount + h / 2;
+  rb(b, w, h, 0.022, 0.006, C.forest, { y: cy, z: back + 0.011 });
+  const base = k.tinted ? k.accent : C.sage;
+  const tones = [base, mix(base, C.forest, 0.45), mix(base, C.forest, 0.7)];
+  // Losangos em pirâmide (cone de 4 lados com a ponta para +Z), malha intercalada.
+  const rr = 0.09;
+  const z = back + 0.022 + 0.02;
+  const fits = (x: number, y: number) => Math.abs(x) + rr <= w / 2 - 0.02 && Math.abs(y) + rr <= h / 2 - 0.02;
+  for (let j = -6; j <= 6; j++) {
+    for (let i = -8; i <= 8; i++) {
+      const odd = (j & 1) !== 0;
+      const x = i * rr * 2 + (odd ? rr : 0);
+      const y = j * rr;
+      if (!fits(x, y)) continue;
+      const tone = tones[odd ? 2 : (i + (j >> 1)) & 1];
+      b.cone(rr, 0.04, tone, { x, y: cy + y, z, rx: Math.PI / 2 }, 4, { grad: 0 });
+    }
+  }
+  b.box(w - 0.04, 0.008, 0.006, C.gold, { y: cy - h / 2 + 0.01, z: back + 0.025 }, { grad: 0 });
+}
+
+// ─── auditório ───────────────────────────────────────────────────────────────
+
+function stage(k: Kit): void {
+  const { b, w, d, h } = k;
+  rbOn(b, w, h - 0.012, d, 0.008, C.walnutDark);
+  b.boxOn(w - 0.016, 0.012, d - 0.016, C.walnut, { y: h - 0.012 }, { grad: 0 });
+  const planks = Math.max(3, Math.round(d / 0.2));
+  for (let i = 1; i < planks; i++) b.box(w - 0.04, 0.002, 0.008, shade(C.walnut, -0.18), { y: h + 0.001, z: -d / 2 + (i * d) / planks }, { grad: 0 });
+  // Filete ouro na quina da frente e das laterais.
+  b.box(w, 0.012, 0.014, C.gold, { y: h - 0.006, z: d / 2 - 0.005 }, { grad: 0 });
+  for (const sx of [-1, 1]) b.box(0.014, 0.012, d - 0.02, C.gold, { x: sx * (w / 2 - 0.005), y: h - 0.006, z: 0.0 }, { grad: 0 });
+  b.box(w - 0.04, 0.006, 0.004, shade(C.gold, -0.1), { y: h * 0.35, z: d / 2 + 0.001 }, { grad: 0 });
+  // Passadeira floresta no centro.
+  b.box(w * 0.42, 0.004, d * 0.7, C.forest, { y: h + 0.002, z: 0.0 }, { grad: 0 });
+  for (const sx of [-1, 1]) b.box(0.01, 0.0045, d * 0.7, C.gold, { x: sx * (w * 0.21 - 0.03), y: h + 0.0025 }, { grad: 0 });
+}
+
+function podium(k: Kit): void {
+  const { b, w, d, h, ctx } = k;
+  b.boxOn(w, 0.05, d, C.walnutDark);
+  const bw = w - 0.06;
+  const bd = d - 0.1;
+  // Tampo inclinado para quem fala (-Z); o corpo acompanha a inclinação.
+  const slope = Math.tan(0.2) * (bd / 2);
+  const bodyGeo = profileSlab(
+    [
+      [-bd / 2, 0.05],
+      [bd / 2, 0.05],
+      [bd / 2, h - 0.1 + slope],
+      [-bd / 2, h - 0.1 - slope],
+    ],
+    bw,
+  );
+  b.add(bodyGeo, C.walnut);
+  bodyGeo.dispose();
+  rb(b, w, 0.04, d, 0.012, C.walnutDark, { y: h - 0.08, rx: -0.2 });
+  b.box(w - 0.02, 0.008, 0.008, C.gold, { y: h - 0.08 + Math.sin(0.2) * (d / 2), z: d / 2 * Math.cos(0.2) + 0.004 }, { grad: 0 });
+  // Frente com painel floresta, moldura ouro e o Δ.
+  const fz = bd / 2;
+  const ph = (h - 0.17) * 0.6;
+  const pcy = 0.05 + (h - 0.17) * 0.55;
+  b.box(bw - 0.1, ph, 0.01, C.forest, { y: pcy, z: fz + 0.005 });
+  for (const s of [-1, 1]) {
+    b.box(bw - 0.08, 0.01, 0.006, C.gold, { y: pcy + s * (ph / 2 + 0.005), z: fz + 0.008 }, { grad: 0 });
+    b.box(0.01, ph + 0.02, 0.006, C.gold, { x: s * ((bw - 0.08) / 2), y: pcy, z: fz + 0.008 }, { grad: 0 });
+  }
+  const ls = Math.min(bw - 0.16, ph - 0.06);
+  place(ctx, new THREE.Mesh(new THREE.PlaneGeometry(ls, ls), printMaterial(ctx.tex.logoMark(true), { roughness: 0.5, glow: 0.25, transparent: true })), { y: pcy, z: fz + 0.0115 }, true);
+  // Microfone de haste flexível voltado para quem fala e papéis no tampo.
+  stick(b, [0.17, h - 0.07, -0.06], [0.17, h + 0.1, -0.11], 0.006, 0.006, C.charcoal);
+  stick(b, [0.17, h + 0.1, -0.11], [0.15, h + 0.13, -0.2], 0.006, 0.005, C.charcoal);
+  b.sphere(0.018, INK, { x: 0.15, y: h + 0.135, z: -0.21 }, 8, 6);
+  b.box(0.21, 0.004, 0.28, PORCELAIN, { x: -0.06, y: h - 0.055, z: -0.02, rx: -0.2 }, { grad: 0 });
+}
+
+function auditoriumSeat(k: Kit): void {
+  const { b } = k;
+  const seatY = FURNITURE_SIZES.auditoriumSeat.seat ?? SEAT_Y;
+  const fabric = k.tinted ? mix(k.accent, C.sageDeep, 0.35) : mix(C.sageDeep, C.sage, 0.25);
+  const shell = shade(fabric, -0.3);
+  for (const sx of [-1, 1]) {
+    b.boxOn(0.04, 0.5, 0.44, C.charcoal, { x: sx * 0.255, z: -0.02 });
+    rb(b, 0.06, 0.03, 0.42, 0.012, C.walnut, { x: sx * 0.255, y: 0.515, z: 0.0 });
+  }
+  rb(b, 0.46, 0.09, 0.42, 0.035, fabric, { y: seatY - 0.045, z: 0.05 });
+  b.box(0.44, 0.03, 0.38, shell, { y: seatY - 0.105, z: 0.05 });
+  rb(b, 0.46, 0.6, 0.1, 0.045, fabric, { y: seatY + 0.28, z: -0.17, rx: -0.1 });
+  b.box(0.44, 0.56, 0.03, shell, { y: seatY + 0.27, z: -0.228, rx: -0.1 });
+  b.box(0.08, 0.026, 0.006, C.gold, { y: seatY + 0.5, z: -0.27, rx: -0.1 }, { grad: 0 });
+}
+
+function projectionScreen(k: Kit): void {
+  const { b, w, d, h, ctx, spec } = k;
+  const mount = FURNITURE_SIZES.projectionScreen.mount ?? 0.55;
+  const back = -d / 2;
+  const top = mount + h;
+  const caseH = 0.085;
+  rb(b, w, caseH, d, 0.025, '#ECEAE4', { y: top - caseH / 2, z: back + d / 2 });
+  for (const sx of [-1, 1]) b.box(0.03, caseH + 0.004, d + 0.004, C.charcoal, { x: sx * (w / 2 - 0.015), y: top - caseH / 2, z: back + d / 2 });
+  // Lona com borda preta; a imagem ocupa a área útil em 16:9.
+  const fTop = top - caseH - 0.01;
+  const fBot = mount + 0.04;
+  const fh = fTop - fBot;
+  const ih = Math.min(fh - 0.08, ((w - 0.2) * 9) / 16);
+  const iw = (ih * 16) / 9;
+  const fw = iw + 0.08;
+  const fcy = fBot + fh / 2;
+  b.box(fw, fh, 0.004, '#151715', { y: fcy, z: back + 0.03 }, { grad: 0 });
+  b.box(fw + 0.03, 0.026, 0.022, C.charcoal, { y: fBot - 0.008, z: back + 0.03 });
+  b.box(0.06, 0.012, 0.012, C.gold, { y: fBot - 0.028, z: back + 0.035 }, { grad: 0 });
+  const tex = ctx.tex.slides(spec.label ?? 'Treinamento Thribus');
+  place(ctx, new THREE.Mesh(new THREE.PlaneGeometry(iw, ih), screenMaterial(tex)), { y: fcy, z: back + 0.034 });
+}
+
+// ─── sala de jogos ───────────────────────────────────────────────────────────
+
+const BALL_COLORS = [C.goldBright, '#2F4A7A', '#C8452F', '#5E3D7A', '#E08A2E', C.sageDeep, '#8E3B2F', INK, MUSTARD] as const;
+
+function poolTable(k: Kit): void {
+  const { b, w, d, h, r } = k;
+  const felt = k.tinted ? mix(k.accent, C.sageDeep, 0.25) : mix(C.sage, C.sageDeep, 0.4);
+  const rail = 0.11;
+  const railH = 0.05;
+  const bedTop = h - railH + 0.014;
+  const apronH = 0.15;
+  const legH = h - railH - apronH;
+  for (const sx of [-1, 1]) {
+    for (const sz of [-1, 1]) {
+      const x = sx * (w / 2 - 0.22);
+      const z = sz * (d / 2 - 0.2);
+      rbOn(b, 0.15, legH, 0.15, 0.025, C.walnutDark, { x, z });
+      b.box(0.17, 0.035, 0.17, C.walnut, { x, y: legH * 0.5, z });
+      b.cyl(0.07, 0.08, 0.03, INK, { x, y: 0.015, z }, 10);
+    }
+  }
+  rbOn(b, w - 0.1, apronH, d - 0.1, 0.015, C.walnut, { y: legH });
+  for (const sz of [-1, 1]) b.box(w - 0.3, 0.012, 0.006, C.gold, { y: legH + apronH * 0.45, z: sz * ((d - 0.1) / 2 + 0.002) }, { grad: 0 });
+  for (const sx of [-1, 1]) b.box(0.006, 0.012, d - 0.3, C.gold, { x: sx * ((w - 0.1) / 2 + 0.002), y: legH + apronH * 0.45 }, { grad: 0 });
+  // Leito de feltro + bandas (tabelas) de madeira com cantoneira de feltro.
+  b.boxOn(w - rail * 2 + 0.04, 0.03, d - rail * 2 + 0.04, felt, { y: bedTop - 0.03 }, { grad: 0 });
+  for (const sz of [-1, 1]) {
+    rbOn(b, w, railH, rail, 0.012, C.walnut, { y: h - railH, z: sz * (d / 2 - rail / 2) });
+    b.box(w - rail * 2, 0.026, 0.026, shade(felt, -0.08), { y: bedTop + 0.013, z: sz * (d / 2 - rail - 0.01) });
+  }
+  for (const sx of [-1, 1]) {
+    rbOn(b, rail, railH, d - rail * 2 + 0.002, 0.012, C.walnut, { x: sx * (w / 2 - rail / 2), y: h - railH });
+    b.box(0.026, 0.026, d - rail * 2, shade(felt, -0.08), { x: sx * (w / 2 - rail - 0.01), y: bedTop + 0.013 });
+  }
+  // Marcadores ouro no topo das bandas.
+  for (let i = 1; i < 8; i++) {
+    if (i === 4) continue;
+    for (const sz of [-1, 1]) b.box(0.016, 0.004, 0.016, C.goldBright, { x: -w / 2 + (i * w) / 8, y: h + 0.002, z: sz * (d / 2 - rail / 2), ry: Math.PI / 4 }, { grad: 0 });
+  }
+  for (let i = 1; i < 4; i++) {
+    for (const sx of [-1, 1]) b.box(0.016, 0.004, 0.016, C.goldBright, { x: sx * (w / 2 - rail / 2), y: h + 0.002, z: -d / 2 + (i * d) / 4, ry: Math.PI / 4 }, { grad: 0 });
+  }
+  // Caçapas: 4 cantos + 2 no meio das bandas longas.
+  const pockets: [number, number][] = [];
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) pockets.push([sx * (w / 2 - rail * 0.7), sz * (d / 2 - rail * 0.7)]);
+  for (const sz of [-1, 1]) pockets.push([0, sz * (d / 2 - rail * 0.7)]);
+  for (const [x, z] of pockets) {
+    b.cyl(0.072, 0.072, 0.004, C.gold, { x, y: h + 0.002, z }, 14, { grad: 0 });
+    b.cyl(0.06, 0.06, 0.004, INK, { x, y: h + 0.0045, z }, 14, { grad: 0 });
+    b.cyl(0.06, 0.04, 0.08, '#3A2A1E', { x, y: h - railH - 0.03, z }, 10);
+  }
+  // Bolas: branca na cabeceira e as demais meio espalhadas depois da tacada.
+  const br = 0.028;
+  const by = bedTop + br;
+  b.sphere(br, PORCELAIN, { x: -w * 0.27, y: by, z: (r() - 0.5) * 0.2 }, 10, 8);
+  const ax = w * 0.18;
+  let n = 0;
+  for (let row = 0; row < 4; row++) {
+    for (let i = 0; i <= row; i++) {
+      if (n >= BALL_COLORS.length) break;
+      const scatter = r() < 0.45 ? 0.35 : 0.02;
+      const x = ax + row * br * 1.75 + (r() - 0.5) * scatter;
+      const z = (i - row / 2) * br * 2.02 + (r() - 0.5) * scatter;
+      b.sphere(br, BALL_COLORS[(n + k.v) % BALL_COLORS.length], { x: Math.max(-w / 2 + rail + br, Math.min(w / 2 - rail - br, x)), y: by, z: Math.max(-d / 2 + rail + br, Math.min(d / 2 - rail - br, z)) }, 10, 8);
+      n++;
+    }
+  }
+  // Taco apoiado na banda do fundo e giz.
+  const cz = -(d / 2 - rail / 2);
+  const cy = h + 0.013;
+  stick(b, [-w * 0.32, cy, cz], [-w * 0.32 + 0.55, cy, cz], 0.014, 0.011, C.walnutDark, 8);
+  b.cyl(0.0115, 0.0115, 0.02, C.gold, { x: -w * 0.32 + 0.56, y: cy, z: cz, rz: Math.PI / 2 }, 8);
+  stick(b, [-w * 0.32 + 0.57, cy, cz], [-w * 0.32 + 1.42, cy, cz], 0.011, 0.0065, C.oakLight, 8);
+  b.cyl(0.0068, 0.0068, 0.012, C.creme, { x: -w * 0.32 + 1.428, y: cy, z: cz, rz: Math.PI / 2 }, 6);
+  b.box(0.022, 0.02, 0.022, '#3E6E9E', { x: w / 2 - rail / 2, y: h + 0.01, z: d * 0.2 });
+}
+
+/** Barra fina entre dois pontos (x, y) num plano vertical de frente para +Z. */
+function bar2d(g: GeoBuilder, x0: number, y0: number, x1: number, y1: number, t: number, color: string, z: number): void {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  g.box(Math.hypot(dx, dy) + t * 0.5, t, 0.001, color, { x: (x0 + x1) / 2, y: (y0 + y1) / 2, z, rz: Math.atan2(dy, dx) }, { grad: 0 });
+}
+
+/** Δ em contorno: base e laterais creme, ápice ouro (como a marca). */
+function deltaGlyph(g: GeoBuilder, cx: number, cy: number, s: number, t: number, z: number, base: string = C.creme): void {
+  const hgt = s * 0.87;
+  const l: [number, number] = [cx - s / 2, cy - hgt / 2];
+  const rgt: [number, number] = [cx + s / 2, cy - hgt / 2];
+  const top: [number, number] = [cx, cy + hgt / 2];
+  const k = 0.62;
+  const ml: [number, number] = [l[0] + (top[0] - l[0]) * k, l[1] + (top[1] - l[1]) * k];
+  const mr: [number, number] = [rgt[0] + (top[0] - rgt[0]) * k, rgt[1] + (top[1] - rgt[1]) * k];
+  bar2d(g, l[0], l[1], rgt[0], rgt[1], t, base, z);
+  bar2d(g, l[0], l[1], ml[0], ml[1], t, base, z);
+  bar2d(g, rgt[0], rgt[1], mr[0], mr[1], t, base, z);
+  bar2d(g, ml[0] + t * 0.3, ml[1] + t * 0.5, top[0], top[1], t, C.goldBright, z + 0.0015);
+  bar2d(g, mr[0] - t * 0.3, mr[1] + t * 0.5, top[0], top[1], t, C.goldBright, z + 0.0015);
+}
+
+/** Lateral em perfil (pontos z, y) extrudada em X e centrada em x = 0. */
+function profileSlab(pts: readonly (readonly [number, number])[], thickness: number): THREE.BufferGeometry {
+  const shape = new THREE.Shape(pts.map(([z, y]) => new THREE.Vector2(z, y)));
+  const g = new THREE.ExtrudeGeometry(shape, { depth: thickness, bevelEnabled: false });
+  g.rotateY(-Math.PI / 2);
+  g.translate(thickness / 2, 0, 0);
+  return g;
+}
+
+function arcadeCabinet(k: Kit): void {
+  const { b, w, d, h, ctx, r } = k;
+  const zs = d / 0.8;
+  const ys = h / 1.8;
+  const P = (z: number, y: number): [number, number] => [z * zs, y * ys];
+  const profile = [P(-0.4, 0), P(0.3, 0), P(0.3, 0.62), P(0.4, 0.7), P(0.4, 0.77), P(0.16, 0.85), P(0.08, 1.42), P(0.26, 1.5), P(0.26, 1.8), P(-0.22, 1.8), P(-0.4, 1.52)];
+  const sideT = 0.035;
+  const bodyGeo = profileSlab(profile, w - sideT * 2);
+  b.add(bodyGeo, '#22262A');
+  bodyGeo.dispose();
+  const sideGeo = profileSlab(profile, sideT);
+  const sideColor = k.tinted ? mix(k.accent, C.forest, 0.55) : C.forest;
+  for (const sx of [-1, 1]) b.add(sideGeo, sideColor, { x: sx * (w / 2 - sideT / 2) });
+  sideGeo.dispose();
+
+  // Arte lateral: faixas diagonais sage/ouro e um Δ em contorno.
+  const sideBar = (x: number, z0: number, y0: number, z1: number, y1: number, t: number, color: string) => {
+    const dz = z1 - z0;
+    const dy = y1 - y0;
+    b.box(0.004, Math.hypot(dz, dy), t, color, { x, y: (y0 + y1) / 2, z: (z0 + z1) / 2, rx: Math.atan2(dz, dy) }, { grad: 0 });
+  };
+  for (const sx of [-1, 1]) {
+    const x = sx * (w / 2 + 0.002);
+    const stripes = [C.sage, C.goldBright, C.sageBright];
+    stripes.forEach((c, i) => sideBar(x, -0.34 * zs, (0.12 + i * 0.075) * ys, 0.22 * zs, (0.48 + i * 0.075) * ys, 0.035, c));
+    const tz = -0.16 * zs;
+    const ty = 1.12 * ys;
+    const s = 0.24;
+    const hh = s * 0.87;
+    sideBar(x, tz - s / 2, ty - hh / 2, tz + s / 2, ty - hh / 2, 0.022, C.creme);
+    sideBar(x, tz - s / 2, ty - hh / 2, tz - s * 0.19, ty + hh * 0.12, 0.022, C.creme);
+    sideBar(x, tz + s / 2, ty - hh / 2, tz + s * 0.19, ty + hh * 0.12, 0.022, C.creme);
+    sideBar(x, tz - s * 0.15, ty + hh * 0.17, tz, ty + hh / 2, 0.022, C.goldBright);
+    sideBar(x, tz + s * 0.15, ty + hh * 0.17, tz, ty + hh / 2, 0.022, C.goldBright);
+  }
+
+  // Painel de controle inclinado: alavanca e botões.
+  const [ez, ey] = P(0.4, 0.77);
+  const [fz, fy] = P(0.16, 0.85);
+  const tilt = Math.atan2(fy - ey, ez - fz);
+  b.box(w, 0.014, 0.014, C.gold, { y: (P(0.4, 0.7)[1] + ey) / 2, z: ez + 0.005 }, { grad: 0 });
+  b.push({ y: (ey + fy) / 2 + 0.002, z: (ez + fz) / 2, rx: tilt }, () => {
+    b.box(w - sideT * 2 - 0.02, 0.006, Math.hypot(ez - fz, ey - fy) - 0.02, '#2C312E', {}, { grad: 0 });
+    const jx = -w * 0.22;
+    b.cyl(0.03, 0.032, 0.01, INK, { x: jx, y: 0.006 }, 12);
+    b.cyl(0.006, 0.006, 0.07, C.steel, { x: jx, y: 0.04 }, 6);
+    b.sphere(0.022, C.goldBright, { x: jx, y: 0.08 }, 10, 8);
+    const btn = [C.sageBright, C.goldBright, C.creme, C.sage, TERRACOTTA, C.gold];
+    for (let i = 0; i < 6; i++) {
+      const bx = w * 0.02 + (i % 3) * 0.062;
+      const bz = (i < 3 ? -0.035 : 0.03) + (i % 3) * -0.008;
+      b.cyl(0.019, 0.019, 0.008, INK, { x: bx, y: 0.006, z: bz }, 12);
+      b.cyl(0.015, 0.015, 0.014, btn[i], { x: bx, y: 0.012, z: bz }, 12);
+    }
+  });
+
+  // Moldura da tela, porta de fichas, rodapé.
+  const [gz, gy] = P(0.08, 1.42);
+  const scz = (fz + gz) / 2;
+  const scy = (fy + gy) / 2;
+  const slant = -Math.atan2(fz - gz, gy - fy);
+  const sh = Math.hypot(gz - fz, gy - fy) - 0.06;
+  const sw = w - sideT * 2 - 0.08;
+  b.push({ y: scy, z: scz, rx: slant }, () => b.box(w - sideT * 2, sh + 0.05, 0.012, INK, {}, { grad: 0 }));
+  const [cz] = P(0.3, 0);
+  rb(b, 0.2, 0.24, 0.012, 0.006, '#3A3F3C', { y: 0.38 * ys, z: cz + 0.006 });
+  b.box(w - sideT * 2, 0.08, 0.01, INK, { y: 0.04, z: cz + 0.005 });
+  const [hz, hy] = P(0.26, 1.5);
+  const [, iy] = P(0.26, 1.8);
+  const mH = iy - hy - 0.04;
+  const mW = w - sideT * 2 - 0.02;
+  const my = (hy + iy) / 2;
+  b.box(w - sideT * 2, 0.012, 0.016, C.gold, { y: hy + 0.006, z: hz + 0.004 }, { grad: 0 });
+
+  // Arte emissiva própria: Δ subindo por faixas, partículas e placar abstrato.
+  glowMesh(ctx, extras(ctx.mats).glow, 'arcade-screen', (g) => {
+    const L = 0.0015;
+    g.push({ y: scy, z: scz, rx: slant }, () => {
+      const z0 = 0.0075;
+      g.box(sw, sh, 0.001, '#0A1A11', { z: z0 }, { grad: 0 });
+      for (let i = 0; i < 5; i++) g.box(sw, sh * 0.06, 0.001, '#0F2618', { y: -sh / 2 + sh * (0.12 + i * 0.18), z: z0 + L }, { grad: 0 });
+      g.box(sw * 0.9, 0.012, 0.001, C.sage, { y: -sh * 0.36, z: z0 + 2 * L }, { grad: 0 });
+      for (let i = 0; i < 4; i++) g.box(sw * 0.16, 0.01, 0.001, i % 2 ? C.sageBright : C.gold, { x: -sw * 0.32 + i * sw * 0.21, y: -sh * 0.36 + 0.07 + (i % 2) * 0.05, z: z0 + 2 * L }, { grad: 0 });
+      deltaGlyph(g, 0, -sh * 0.08, sh * 0.42, 0.018, z0 + 2 * L);
+      g.box(0.026, 0.026, 0.001, C.goldBright, { y: sh * 0.24, z: z0 + 2 * L, rz: Math.PI / 4 }, { grad: 0 });
+      for (let i = 0; i < 9; i++) {
+        const px = (r() - 0.5) * sw * 0.86;
+        const py = sh * (0.02 + r() * 0.36);
+        if (Math.abs(px) < sh * 0.24 && py < sh * 0.14) continue;
+        const ps = 0.012 + r() * 0.012;
+        g.box(ps, ps, 0.001, pick([C.sageBright, C.goldBright, C.creme], i), { x: px, y: py, z: z0 + 2 * L }, { grad: 0 });
+      }
+      g.box(sw * 0.3, 0.016, 0.001, C.creme, { x: -sw * 0.3, y: sh * 0.43, z: z0 + 2 * L }, { grad: 0 });
+      g.box(sw * 0.16, 0.016, 0.001, C.goldBright, { x: sw * 0.36, y: sh * 0.43, z: z0 + 2 * L }, { grad: 0 });
+    });
+    // Letreiro: faixas sage/ouro e o Δ.
+    const zf = hz + 0.003;
+    g.box(mW, mH, 0.001, '#173A22', { y: my, z: zf }, { grad: 0 });
+    g.box(mW, mH * 0.14, 0.001, C.sage, { y: my - mH * 0.3, z: zf + L }, { grad: 0 });
+    g.box(mW, mH * 0.06, 0.001, C.goldBright, { y: my - mH * 0.16, z: zf + L }, { grad: 0 });
+    deltaGlyph(g, -mW * 0.28, my + mH * 0.1, mH * 0.5, 0.014, zf + L);
+    g.box(mW * 0.36, mH * 0.12, 0.001, C.creme, { x: mW * 0.12, y: my + mH * 0.16, z: zf + L }, { grad: 0 });
+    g.box(mW * 0.22, mH * 0.07, 0.001, C.sageBright, { x: mW * 0.05, y: my, z: zf + L }, { grad: 0 });
+    // Fendas de ficha acesas.
+    for (const sx of [-1, 1]) g.box(0.012, 0.045, 0.001, '#FFB340', { x: sx * 0.045, y: 0.42 * ys, z: cz + 0.0135 }, { grad: 0 });
+  });
+}
+
+/** Controle de videogame deitado (alças para +Z). */
+function gamepad(b: GeoBuilder, x: number, y: number, z: number, ry: number, color: string): void {
+  b.push({ x, y, z, ry }, () => {
+    rb(b, 0.13, 0.028, 0.07, 0.014, color, { y: 0.014 });
+    for (const sx of [-1, 1]) b.sphere(0.03, color, { x: sx * 0.055, y: 0.014, z: 0.03, sx: 0.9, sy: 0.55, sz: 1.2 }, 8, 6);
+    for (const sx of [-1, 1]) b.cyl(0.009, 0.009, 0.012, INK, { x: sx * 0.026, y: 0.032, z: 0.012 }, 8);
+    b.cyl(0.005, 0.005, 0.004, C.gold, { x: 0.05, y: 0.03, z: -0.008 }, 6);
+    b.cyl(0.005, 0.005, 0.004, C.sageBright, { x: 0.035, y: 0.03, z: -0.016 }, 6);
+  });
+}
+
+function consoleStand(k: Kit): void {
+  const { b, w, d, h, r } = k;
+  const wood = k.v % 2 === 0 ? C.walnut : C.oak;
+  const legH = 0.08;
+  stubLegs(b, w, d, 0.07, legH, k.v % 2 === 0 ? C.gold : C.charcoal);
+  rbOn(b, w, h - legH, d - 0.03, 0.012, wood, { y: legH, z: -0.015 });
+  const fz = d / 2 - 0.029;
+  const bodyH = h - legH;
+  const cw = w / 3;
+  // Nicho central aberto com caixas de jogo; portas ripadas nas laterais.
+  b.box(cw - 0.04, bodyH - 0.06, 0.004, '#1E1914', { y: legH + bodyH / 2, z: fz });
+  for (let i = 0; i < 7; i++) b.box(0.018, 0.14, 0.006, pick(BOOK_COLORS, k.v + i * 3), { x: -cw / 2 + 0.06 + i * 0.024, y: legH + 0.03 + 0.07, z: fz + 0.002 });
+  for (const sx of [-1, 1]) {
+    const cx = sx * cw;
+    for (let i = 0; i < 6; i++) b.box(0.006, bodyH - 0.05, 0.004, shade(wood, -0.2), { x: cx - cw / 2 + 0.04 + i * ((cw - 0.08) / 5), y: legH + bodyH / 2, z: fz });
+    b.box(0.1, 0.012, 0.016, C.gold, { x: cx - sx * (cw / 2 - 0.08), y: legH + bodyH * 0.7, z: fz + 0.008 });
+  }
+  // Em cima: console (forma própria), barra de som, controles e plantinha.
+  rbOn(b, 0.34, 0.075, 0.24, 0.025, '#ECEAE4', { x: -0.32, y: h });
+  b.box(0.3, 0.008, 0.2, INK, { x: -0.32, y: h + 0.079 }, { grad: 0 });
+  b.box(0.26, 0.006, 0.004, C.sageBright, { x: -0.32, y: h + 0.03, z: 0.121 }, { grad: 0 });
+  b.cyl(0.012, 0.012, 0.004, C.gold, { x: -0.18, y: h + 0.045, z: 0.121, rx: Math.PI / 2 }, 8);
+  rbOn(b, 0.62, 0.06, 0.08, 0.025, C.charcoal, { x: 0.18, y: h, z: -d / 2 + 0.07 });
+  gamepad(b, 0.12, h, 0.08, 0.3, '#2A2E2C');
+  gamepad(b, 0.38, h, 0.06, -0.25, C.creme);
+  sprig(b, r, w / 2 - 0.13, h, -0.02, 1.15, pick(POTS, k.v));
+}
+
+function dartboard(k: Kit): void {
+  const { b, w, d, h } = k;
+  const mount = FURNITURE_SIZES.dartboard.mount ?? 1.15;
+  const back = -d / 2;
+  const cy = mount + h / 2;
+  rb(b, w, h, 0.02, 0.04, C.walnut, { y: cy, z: back + 0.01 });
+  const R = Math.min(w, h) * 0.45;
+  const face = back + 0.05;
+  b.cyl(R, R, 0.03, '#1B1E1B', { y: cy, z: back + 0.035, rx: Math.PI / 2 }, 32);
+  // Anéis em gomos alternados (20 setores), do maior para o menor.
+  const layers: [number, string, string][] = [
+    [R * 0.78, C.sage, C.gold],
+    [R * 0.72, C.creme, INK],
+    [R * 0.5, C.sage, C.gold],
+    [R * 0.44, C.creme, INK],
+  ];
+  const seg = (Math.PI * 2) / 20;
+  b.push({ y: cy, rx: Math.PI / 2 }, () => {
+    layers.forEach(([rad, c0, c1], li) => {
+      const wedge = new THREE.CylinderGeometry(rad, rad, 0.004, 2, 1, false, -seg / 2, seg);
+      for (let i = 0; i < 20; i++) b.add(wedge, i % 2 ? c1 : c0, { y: face + 0.002 + li * 0.0015, ry: i * seg }, { grad: 0 });
+      wedge.dispose();
+    });
+    b.cyl(R * 0.09, R * 0.09, 0.004, C.sage, { y: face + 0.0085 }, 16, { grad: 0 });
+    b.cyl(R * 0.04, R * 0.04, 0.004, C.goldBright, { y: face + 0.01 }, 12, { grad: 0 });
+    for (let i = 0; i < 20; i++) {
+      const a = i * seg;
+      b.box(0.006, 0.004, 0.018, C.creme, { x: Math.sin(a) * R * 0.89, y: face + 0.001, z: Math.cos(a) * R * 0.89, ry: a }, { grad: 0 });
+    }
+  });
+  // Três dardos cravados.
+  const darts: [number, number][] = [
+    [0.03, 0.02],
+    [-0.06, -0.05],
+    [0.08, -0.09],
+  ];
+  darts.forEach(([dx, dy], i) => {
+    const p0: V3 = [dx, cy + dy, face + 0.012];
+    const p1: V3 = [dx + 0.008, cy + dy + 0.01, face + 0.075];
+    stick(b, p0, p1, 0.002, 0.005, i === 1 ? C.gold : C.steel, 6);
+    const fc = i === 0 ? C.sage : i === 1 ? C.goldBright : TERRACOTTA;
+    b.box(0.03, 0.002, 0.035, fc, { x: p1[0], y: p1[1], z: p1[2] }, { grad: 0 });
+    b.box(0.002, 0.03, 0.035, fc, { x: p1[0], y: p1[1], z: p1[2] }, { grad: 0 });
+  });
+}
+
+// ─── copa ────────────────────────────────────────────────────────────────────
+
+function microwave(k: Kit): void {
+  const { b, w, d, h } = k;
+  const y0 = FURNITURE_SIZES.microwave.mount ?? COUNTER_H;
+  const body = k.v % 2 === 0 ? '#E9E5DA' : INOX;
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) b.cyl(0.012, 0.012, 0.01, C.charcoal, { x: sx * (w / 2 - 0.05), y: y0 + 0.005, z: sz * (d / 2 - 0.05) }, 6);
+  rbOn(b, w, h - 0.01, d - 0.03, 0.02, body, { y: y0 + 0.01, z: -0.015 });
+  const fz = d / 2 - 0.029;
+  const doorW = w * 0.68;
+  const dx = -w / 2 + 0.02 + doorW / 2;
+  const cy = y0 + 0.01 + (h - 0.01) / 2;
+  rb(b, doorW, h - 0.05, 0.012, 0.01, '#1A1D1B', { x: dx, y: cy, z: fz });
+  b.box(doorW - 0.08, h - 0.11, 0.004, '#2C3230', { x: dx, y: cy, z: fz + 0.006 }, { grad: 0 });
+  b.box(0.014, h - 0.09, 0.02, C.gold, { x: dx + doorW / 2 - 0.03, y: cy, z: fz + 0.012 });
+  // Painel: visor e teclas.
+  const px = w / 2 - (w - doorW - 0.04) / 2 - 0.01;
+  b.box(0.1, 0.032, 0.004, '#101311', { x: px, y: cy + 0.08, z: fz }, { grad: 0 });
+  b.box(0.06, 0.012, 0.002, C.sageBright, { x: px, y: cy + 0.08, z: fz + 0.003 }, { grad: 0 });
+  for (let i = 0; i < 6; i++) b.box(0.026, 0.016, 0.004, '#B9B6AE', { x: px - 0.028 + (i % 2) * 0.056 * 0.98, y: cy + 0.03 - Math.floor(i / 2) * 0.03, z: fz }, { grad: 0 });
+  b.cyl(0.022, 0.022, 0.01, C.charcoal, { x: px, y: cy - 0.075, z: fz + 0.004, rx: Math.PI / 2 }, 12);
+}
+
 // ─── despacho ────────────────────────────────────────────────────────────────
 
 const BUILDERS: Record<FurnitureType, (k: Kit) => void> = {
@@ -1754,6 +2512,23 @@ const BUILDERS: Record<FurnitureType, (k: Kit) => void> = {
   bench,
   printer,
   phoneBooth,
+  serverRack,
+  nocWall,
+  consoleDesk,
+  studioCamera,
+  ringLight,
+  podcastTable,
+  backdrop,
+  acousticPanel,
+  stage,
+  podium,
+  auditoriumSeat,
+  projectionScreen,
+  poolTable,
+  arcadeCabinet,
+  consoleStand,
+  dartboard,
+  microwave,
 };
 
 /** Constrói um móvel no referencial local do contexto (ver FurnitureContext). */

@@ -187,7 +187,8 @@ limitado por qualidade, loop pausado quando fora da tela.
 - `OfficeView.tsx`: monta o engine, HUD (empresa + contadores, barra de ferramentas,
   legenda de setores, feed de atividade real, dica de controles), tela cheia via portal.
   Botões: controlar meu avatar (Esc solta), reunião geral (liga/encerra), ver com telhado
-  e modo decoração (ver abaixo).
+  e modo decoração (ver abaixo). Também consulta o status real dos sistemas para o telão
+  da sala de servidores (ver "Salas novas").
 - Avatar do CEO: visual fixo (`CEO_LOOK` em `character.ts`); mesa própria com ultrawide curvo, Mac mini, teclado e mouse (`ceoDesk` com `agentId === CEO_ID`).
 - `OfficeInspector.tsx`: painel do colaborador selecionado (status, atividade ao vivo,
   números, demandas em andamento/aguardando/erro, ações: Conversar, Abrir no chat, Configurar, Seguir).
@@ -209,7 +210,7 @@ paredes altas viram corte só durante a decoração (a preferência salva não m
 - *Selecionado:* nome do móvel e da sala, Girar, Duplicar, Remover. Itens travados
   mostram o motivo ("Preso na parede", "Mesa de X: dá para mover, não remover",
   "Banheiro precisa dele"); cadeira presa à mesa seleciona a mesa.
-- *Catálogo:* Escritório, Estar, Copa, Plantas e luz, Jardim. Clicar num card começa a
+- *Catálogo:* Escritório, Estar, Copa, Lazer e estúdio, Plantas e luz, Jardim. Clicar num card começa a
   posicionar (fantasma segue o cursor), clique no piso fixa, Esc cancela.
 - *Sala:* clicar no piso de uma sala seleciona a sala; cor das paredes (paleta Thribus +
   neutros + "Padrão") e tipo de piso (Madeira, Madeira escura, Piso cerâmico, Carpete,
@@ -232,10 +233,15 @@ cena é reconstruída normal (os personagens voltam às mesas).
 **Modelo** (`engine/decor.ts`, puro): `DecorOverrides = { v: 1, moved, removed, added,
 rooms }` sobre a planta procedural. Posições relativas ao retângulo da sala (sobrevivem ao
 recentramento quando o time muda); ids gerados só valem se o id existe e o tipo bate
-(senão a entrada é ignorada); itens adicionados têm id `user:...`. `applyDecor` aplica sem
+(senão a entrada é ignorada); itens adicionados têm id `user:...`. Árvores, arbustos e pedras
+do jardim têm id pela posição (`site:tree-n-3`, `site:bush-n-55`, `site:rock-tree-n-3`: fileira +
+distância da parede oeste/norte), não pela ordem de geração: quando o prédio alarga, o mesmo id
+continua sendo o mesmo item. `applyDecor` aplica sem
 mutar a planta; peças presas (`attachedTo`) e spots (`furnitureId`) acompanham o móvel.
 `checkPlacement` dá o motivo PT-BR de posição inválida (inclui cadeiras e pontos de uso
-que o móvel leva junto, e não deixa cobrir assento/acesso de outro móvel); `decorLock`
+que o móvel leva junto, e não deixa cobrir assento/acesso de outro móvel; item novo do
+catálogo/duplicado com ponto de uso em pé — sinuca, rack, fliperama, cafeteira — só entra com
+esses pontos dentro da sala, fora da parede e de outros móveis); `decorLock`
 as travas. Jardim: `'site'` (metade oeste, medida de `plan.site.x`) e `'site-e'` (metade
 leste, medida da parede leste), para manter a distância da parede quando o prédio alarga.
 
@@ -271,9 +277,118 @@ do workspace via `user_workspaces` ou `is_super_admin()`; trigger `touch_updated
 tabela no `supabase_realtime`). Aplicar à mão no SQL editor (produção e também o schema
 `staging`). Enquanto não for aplicada, o front funciona salvando só no navegador.
 
+## Salas novas
+
+Sala de servidores (monitoramento), Estúdio, Auditório, Sala de jogos e copa maior, no
+mesmo visual (procedural, low-poly, paleta Thribus, sem GLB, arte própria). Terraço na laje
+e segundo andar ficam para a fase multi-nível.
+
+### Planta
+
+- Faixa norte: Diretoria (CEO, COO), setores, **Sala de servidores**, **Estúdio** (fixas no
+  fim, perto do lounge). Faixa sul: Recepção, setores, Reunião, **Auditório**, **Sala de
+  jogos**, Banheiros.
+- As fixas novas entram na distribuição gulosa com `assignW = 0` (cada setor continua do
+  mesmo lado do corredor que antes); a igualação final das faixas usa as larguras reais.
+  Sobra de largura continua indo para a Diretoria (norte) ou para a recepção / "Espaço
+  colaborativo" (sul), nunca para um setor.
+- Larguras: `NOC_W` 7.5, `STUDIO_W` 8.0, `AUDITORIUM_W` 8.5, `GAME_W` 7.0; Lounge
+  `LOUNGE_W` 9.0 → 10.5. NOC + Estúdio = Auditório + Jogos (15,5 m): as duas faixas ganham a
+  mesma largura, então Diretoria, recepção e "Espaço colaborativo" ficam com os mesmos ids e
+  larguras de antes (teste em `layout.test.ts` compara com a planta de produção) e a decoração
+  salva nelas continua no lugar.
+
+| Sala | `kind` | Piso | Conteúdo | Spots |
+|---|---|---|---|---|
+| Sala de servidores | `noc` | cimento | 2 fileiras de racks com corredor frio, mesa de console com 3 monitores, telão de status na parede oposta ao corredor, parede de vidro para o corredor | `rack` (em pé), `nocSeat` (sentado) |
+| Estúdio | `studio` | carpete | backdrop com o Δ, câmera em tripé, 2 ring lights, mesa de podcast com 2 microfones, painéis acústicos | `studioStage` (em pé, de frente para a câmera), `studioSeat` x2 (sentados, frente a frente) |
+| Auditório | `auditorium` | carpete | palco baixo (0,12 m), púlpito, tela de projeção com o slide "Treinamento Thribus", 3–4 fileiras de poltronas com corredor central | `stage` (em pé, perto do púlpito), `audience` (grupo `auditorium`) |
+| Sala de jogos | `gameRoom` | madeira | mesa de sinuca, videogame + TV + sofá/pufes, fliperama, alvo de dardos, plantas | `pool` x2 por mesa (lados opostos), `gaming`, `arcade` |
+| Copa (maior) | `lounge` | — | + 2ª máquina de café, micro-ondas na bancada, mesa de jantar com 4 cadeiras (adicionados no fim de `furnishLounge`: ids antigos não mudam) | `coffee`, `counter` |
+
+### Móveis
+
+Novos `FurnitureType`: `serverRack`, `nocWall`, `consoleDesk`, `studioCamera`, `ringLight`,
+`podcastTable`, `backdrop`, `acousticPanel`, `stage`, `podium`, `auditoriumSeat`,
+`projectionScreen`, `poolTable`, `arcadeCabinet`, `consoleStand`, `dartboard`, `microwave`.
+Vertex colors via `GeoBuilder`; LEDs dos racks, telas e anéis de luz como especiais
+emissivos baratos com material compartilhado. Arte própria (Δ, faixas sage/ouro): nada de
+personagens ou arte de jogos existentes. Itens de parede (`wall: true`): `nocWall`,
+`projectionScreen`, `acousticPanel`, `dartboard`. Texturas novas no `TextureKit`:
+`nocWall(status)` (2:1) e `slides(title)` (16:9).
+
+Modo decoração: categoria "Lazer e estúdio" no catálogo (Mesa de sinuca, Fliperama,
+Videogame, Ring light, Câmera, Mesa de podcast, Poltrona de auditório); Rack de servidores fica
+em Escritório. Micro-ondas não está no catálogo (nem duplica): só existe o gerado, preso à
+bancada ("Fica em cima da bancada"). Mesa de podcast do catálogo não traz assentos (como a mesa
+de refeição): os lugares de podcast são só os do estúdio, com as cadeiras presas à mesa. Itens
+de parede travados na parede; o palco não sai ("Palco do auditório"); spots novos acompanham
+o móvel (`furnitureId`).
+
+**Layouts salvos:** na entrada das salas novas não havia nenhum layout salvo em produção
+(`office_layouts` vazia). Por isso duas mudanças foram feitas sem migração: os ids do jardim
+trocaram de formato (entradas antigas `site:tree-N` seriam ignoradas) e as peças novas da copa
+(2ª cafeteira, mesa de jantar extra) ocupam parte do piso que o lounge já tinha (uma decoração
+salva ali ficaria embaixo delas). Layouts salvos daqui em diante já são validados contra a
+planta nova.
+
+### Personagens e simulação
+
+- Itens na mão: `cue` (taco) e `controller`. Animações: `aim` (inclinado sobre a mesa de
+  sinuca, taco indo e vindo) e `game` (mãos juntas no controle).
+- Sinuca: dois ociosos nos 2 `pool` da mesma mesa, alternando a tacada (60–120 s), falas
+  `poolLine`. Videogame: 1–3 ociosos nos `gaming` (40–90 s), `gameLine`. Fliperama: 1 em pé
+  no `arcade` (30–60 s).
+- Treinamento: a cada ~10–16 min de simulação, com ≥ 3 ociosos e o supervisor livre (e sem
+  reunião em andamento), o supervisor apresenta no `stage` e 3–8 sentam em `audience`
+  (~45 s, `trainingOpen`/`trainingMember`, feed "Treinamento no auditório").
+- Estúdio: marketing/conteúdo grava no `studioStage` ou faz podcast nos dois `studioSeat`
+  (40–80 s, `studioLine`).
+- Servidores: infra/SRE/segurança visita um `rack` ou senta no `nocSeat` (`serverLine`). Com
+  componente fora do normal no status real, o mais "infra" fica no `nocSeat` monitorando
+  ("Monitorando: {componente}") até normalizar.
+- O avatar controlado também senta em `audience`, `gaming`, `studioSeat` e `nocSeat`.
+
+### Status real no telão (sala de servidores)
+
+- **Fonte:** `OfficeView`, quando `platformConfigured`, consulta `listStatusComponents()` +
+  `listStatusIncidents(50)` (`@/services/platform`) ao montar e a cada 60 s, só com a aba
+  visível (ao voltar para a aba, consulta de novo se já passou 1 min). Para quando o
+  Escritório desmonta.
+- **Mapeamento → `SystemStatus`:** `operational` → operational; `degraded_performance`/
+  `degraded` → degraded; `partial_outage`; `major_outage`; `maintenance`; valor fora da lista
+  → degraded (mesma regra da página de Status). `uptime30d` = `uptime_30d_pct`;
+  `openIncidents` = incidentes com status ≠ `resolved` (entre os 50 mais recentes). Sem
+  componentes nem incidentes abertos → `null`.
+- **`updatedAt`** = hora da consulta em que o estado atual apareceu. Consulta com o mesmo
+  estado mantém o objeto anterior: o telão não é redesenhado nem gera textura nova a cada
+  minuto.
+- **Nunca inventa dados:** Supabase ausente ou 3 consultas seguidas com erro → `null` (o
+  telão mostra "Sem dados de status"); uma ou duas falhas mantêm o último status bom.
+- **Motor:** `engine.setSystemStatus(s)` ignora repetição (mesmo JSON), guarda o status e
+  repassa a `world.setSystemStatus(s)` e a `sim.setIncidents(incidentes, manutencoes)`:
+  incidentes = componentes degradados ou fora do ar (alerta no feed e o agente de infra fica
+  no posto até normalizar); manutenção programada = uma visita calma à sala de servidores,
+  sem alerta vermelho. Os dois são
+  reaplicados em todo build (troca de empresa, entrada/saída do modo decoração, layout
+  salvo).
+- **Mundo:** toda malha chamada `'noc-wall'` (material próprio por telão, criado em
+  `furniture.ts`) recebe `tex.nocWall(s)` como `map`, no modo mesclado e no editável
+  (telão adicionado/duplicado e fantasma de arraste inclusive). A textura é do `TextureKit`
+  (cache por conteúdo, guarda só as 3 últimas) e o world não a descarta; remover um telão no
+  modo decoração descarta o material dele. Nomes das malhas em `furniture.ts`
+  (`NOC_WALL_MESH`, `RACK_LED_MESH`).
+- **LEDs dos racks:** se o mundo tem malhas `'rack-leds'`, `world.update` chama
+  `updateRackLeds(mats, time)` (furniture.ts), que só troca a cor de 2 materiais
+  compartilhados: piscar custa zero draw call extra.
+- **Pré-visualização:** a prop `systemStatus` do `OfficeView` (inclusive `null`) substitui a
+  consulta; `preview.tsx` passa um status **fictício** (API, Banco de dados, Bots, Painel,
+  Integrações degradado).
+
 ## Pré-visualização local
 
 `office-preview.html` (raiz) + `src/components/office/preview.tsx`: monta o
 `OfficeView` com dados sintéticos sem login/Supabase. `npm run dev` →
 `http://localhost:3100/office-preview.html`. Não entra no build de produção. Sem
-`userId`, o modo decoração salva no localStorage do navegador.
+`userId`, o modo decoração salva no localStorage do navegador. O telão da sala de
+servidores mostra um status fictício (prop `systemStatus`).

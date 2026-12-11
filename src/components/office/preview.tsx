@@ -12,6 +12,7 @@ import type { Demand, DemandStatus } from '@/services/demands';
 import { aggregateByAgent } from '@/lib/agent-live-stats';
 import { OfficeView } from './OfficeView';
 import { INTERNAL_COMPANY } from './OfficeChat';
+import type { SystemStatus } from './engine/types';
 import '@/styles/globals.css';
 import './office.css';
 
@@ -293,6 +294,21 @@ function evolve(prev: Demand[], now: number, tick: number): Demand[] {
   return list;
 }
 
+// ─── Status fictício (telão da sala de servidores) ───────────────────────────
+
+/** FICTÍCIO, só da pré-visualização: no app o telão mostra status_components/status_incidents reais. */
+const SAMPLE_STATUS: SystemStatus = {
+  updatedAt: new Date().toISOString(),
+  components: [
+    { id: 'preview-api', name: 'API', status: 'operational', uptime30d: 99.98 },
+    { id: 'preview-db', name: 'Banco de dados', status: 'operational', uptime30d: 99.95 },
+    { id: 'preview-bots', name: 'Bots', status: 'operational', uptime30d: 99.9 },
+    { id: 'preview-painel', name: 'Painel', status: 'operational', uptime30d: 100 },
+    { id: 'preview-integracoes', name: 'Integrações', status: 'degraded', uptime30d: 98.7 },
+  ],
+  openIncidents: 1,
+};
+
 // ─── App ─────────────────────────────────────────────────────────────────────
 
 function PreviewApp() {
@@ -321,6 +337,7 @@ function PreviewApp() {
         ceoName="Charles Andrade"
         // Sem login: o layout do modo decoração fica no localStorage deste navegador.
         userId={null}
+        systemStatus={SAMPLE_STATUS}
         onOpenChat={(a) => console.info('[preview] abrir chat com', a.name)}
         onConfig={(a) => console.info('[preview] configurar', a.name)}
         chatDisabledReason="Pré-visualização sem login: a conversa rápida funciona dentro da plataforma."

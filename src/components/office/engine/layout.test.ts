@@ -1,9 +1,24 @@
 import { describe, expect, it } from 'vitest';
 import { FURNITURE_SIZES, blockingFootprint } from './furniture-sizes';
-import { BAND_D, CORRIDOR_D, ENTRY_W, T_EXT, T_INT, WALL_EXT_H, WALL_INT_H, WINDOW_W, buildFloorPlan } from './layout';
+import {
+  AUDITORIUM_W,
+  BAND_D,
+  CORRIDOR_D,
+  ENTRY_W,
+  GAME_W,
+  LOUNGE_W,
+  NOC_W,
+  STUDIO_W,
+  T_EXT,
+  T_INT,
+  WALL_EXT_H,
+  WALL_INT_H,
+  WINDOW_W,
+  buildFloorPlan,
+} from './layout';
 import { NavGrid } from './nav';
 import { CEO_ID } from './types';
-import type { FloorPlan, FurnitureSpec, OfficeAgent, OfficeInput, OfficeSector, Rect, Vec2, WallSpec } from './types';
+import type { FloorPlan, FurnitureSpec, OfficeAgent, OfficeInput, OfficeSector, Rect, RoomKind, Spot, SpotKind, Vec2, WallSpec } from './types';
 
 // ─── Entradas sintéticas ─────────────────────────────────────────────────────
 
@@ -171,7 +186,8 @@ function isRightAngle(rot: number): boolean {
 // ─── Validação completa ──────────────────────────────────────────────────────
 
 const DESK_KINDS = new Set(['desk', 'cooDesk', 'ceoDesk']);
-const ROOMS_WITH_DOOR = new Set(['sector', 'ceo', 'coo', 'meeting', 'bathroom', 'reception']);
+const ROOMS_WITH_DOOR = new Set(['sector', 'ceo', 'coo', 'meeting', 'bathroom', 'reception', 'noc', 'studio', 'auditorium', 'gameRoom']);
+const GLASS_ROOMS = new Set(['ceo', 'coo', 'meeting', 'noc']);
 
 function validatePlan(plan: FloorPlan, input: OfficeInput): void {
   const { bounds, site } = plan;
@@ -265,7 +281,7 @@ function validatePlan(plan: FloorPlan, input: OfficeInput): void {
     expect(found, `porta de ${r.id}`).toBeDefined();
     const door = found!.openings.find((o) => o.kind === 'door' && w0(found!) + o.t0 >= r.rect.x - EPS && w0(found!) + o.t1 <= r.rect.x + r.rect.w + EPS)!;
     expect(door.t1 - door.t0).toBeCloseTo(1.0, 6);
-    expect(Boolean(found!.glass), `vidro em ${r.id}`).toBe(r.kind === 'ceo' || r.kind === 'coo' || r.kind === 'meeting');
+    expect(Boolean(found!.glass), `vidro em ${r.id}`).toBe(GLASS_ROOMS.has(r.kind));
   }
   const reception = plan.rooms.find((r) => r.kind === 'reception')!;
   const extS = extWalls.find((w) => w.normal[1] > 0)!;
@@ -434,8 +450,8 @@ describe('buildFloorPlan', () => {
     const count = (t: string) => plan.furniture.filter((f) => f.type === t).length;
     expect(count('logoWall')).toBe(1);
     expect(count('receptionDesk')).toBe(1);
-    // Sala de reunião geral + reunião privativa da Diretoria.
-    expect(count('tvScreen')).toBe(2);
+    // Sala de reunião geral + reunião privativa da Diretoria + videogame da sala de jogos.
+    expect(count('tvScreen')).toBe(3);
     expect(count('whiteboard')).toBe(1);
     expect(count('toiletStall')).toBe(2);
     expect(count('pergola')).toBe(1);
@@ -449,7 +465,7 @@ describe('buildFloorPlan', () => {
     expect(spotCount('ceoDesk')).toBe(1);
     expect(spotCount('meeting')).toBe(10);
     expect(spotCount('meetingHost')).toBe(1);
-    expect(spotCount('coffee')).toBe(2);
+    expect(spotCount('coffee')).toBe(4);
     expect(spotCount('toilet')).toBe(2);
     expect(spotCount('sink')).toBe(2);
     expect(spotCount('sofa')).toBe(6);
@@ -476,6 +492,43 @@ describe('buildFloorPlan', () => {
     const b = JSON.stringify(buildFloorPlan(JSON.parse(JSON.stringify(realisticInput())) as OfficeInput));
     expect(a).toBe(b);
     expect(JSON.stringify(buildFloorPlan(bigInput()))).toBe(JSON.stringify(buildFloorPlan(bigInput())));
+  });
+
+  it('jardim: quando o prédio alarga, o mesmo id continua sendo a mesma árvore, arbusto ou pedra', () => {
+    // A decoração salva remove/move itens do jardim pelo id: um id que passa a apontar para
+    // outro item removeria a árvore errada.
+    const GARDEN = new Set(['tree', 'bush', 'rock']);
+    // Tamanhos do setor novo que alargam cada prédio (na grande, setor pequeno cabe no espaço colaborativo).
+    const cases: Array<[OfficeInput, number[]]> = [
+      [realisticInput(), [1, 4, 8]],
+      [bigInput(), [8, 12]],
+    ];
+    for (const [base, sizes] of cases) {
+      const small = buildFloorPlan(base);
+      for (const n of sizes) {
+        const grown = buildFloorPlan({
+          ...base,
+          sectors: [...base.sectors, { id: 's-novo', name: 'Novo setor', color: '#336699', sortOrder: 9 }],
+          agents: [...base.agents, ...team('novo', 's-novo', n)],
+        });
+        expect(grown.bounds.w).toBeGreaterThan(small.bounds.w);
+        const byId = new Map(grown.furniture.map((f) => [f.id, f]));
+        let shared = 0;
+        for (const f of small.furniture) {
+          if (f.roomId !== 'site' || !GARDEN.has(f.type)) continue;
+          const g = byId.get(f.id);
+          if (!g) continue;
+          shared++;
+          expect(g.type, f.id).toBe(f.type);
+          expect(g.z, f.id).toBeCloseTo(f.z, 4);
+          // Mesma distância da parede oeste (fileiras norte/sul/oeste) ou da leste (fileira leste).
+          const fromWest = g.x - grown.bounds.x - (f.x - small.bounds.x);
+          const fromEast = g.x - (grown.bounds.x + grown.bounds.w) - (f.x - (small.bounds.x + small.bounds.w));
+          expect(Math.min(Math.abs(fromWest), Math.abs(fromEast)), `${f.id} (+${n})`).toBeLessThan(1e-3);
+        }
+        expect(shared).toBeGreaterThan(20);
+      }
+    }
   });
 
   it('entrada vazia gera planta válida', () => {
@@ -523,5 +576,263 @@ describe('buildFloorPlan', () => {
     expect(plan.roomBySector.g).toBe('coo');
     expect(plan.roomBySector.x).toBe(plan.spots.find((s) => s.id === plan.deskByAgent['op-1'])?.roomId);
     expect(plan.deskByAgent['nao-existe']).toBeUndefined();
+  });
+});
+
+// ─── Salas novas ─────────────────────────────────────────────────────────────
+
+const NEW_ROOMS: Array<{ kind: RoomKind; label: string; w: number; floor: string; north: boolean }> = [
+  { kind: 'noc', label: 'Sala de servidores', w: NOC_W, floor: 'concrete', north: true },
+  { kind: 'studio', label: 'Estúdio', w: STUDIO_W, floor: 'carpet', north: true },
+  { kind: 'auditorium', label: 'Auditório', w: AUDITORIUM_W, floor: 'carpet', north: false },
+  { kind: 'gameRoom', label: 'Sala de jogos', w: GAME_W, floor: 'wood', north: false },
+];
+
+/** Spots esperados por sala: [tipo, pose, mínimo, máximo]. */
+const NEW_SPOTS: Record<string, Array<[SpotKind, 'sit' | 'stand', number, number]>> = {
+  noc: [
+    ['rack', 'stand', 2, 6],
+    ['nocSeat', 'sit', 1, 1],
+  ],
+  studio: [
+    ['studioStage', 'stand', 1, 1],
+    ['studioSeat', 'sit', 2, 2],
+  ],
+  auditorium: [
+    ['stage', 'stand', 1, 1],
+    ['audience', 'sit', 12, 36],
+  ],
+  gameRoom: [
+    ['pool', 'stand', 2, 2],
+    ['gaming', 'sit', 2, 3],
+    ['arcade', 'stand', 1, 1],
+  ],
+};
+
+function bandKinds(plan: FloorPlan, north: boolean): RoomKind[] {
+  return plan.rooms
+    .filter((r) => !r.outdoor && r.kind !== 'lounge' && r.kind !== 'corridor' && r.rect.z < 0 === north)
+    .sort((a, b) => a.rect.x - b.rect.x)
+    .map((r) => r.kind);
+}
+
+function facing(s: Spot, x: number, z: number): number {
+  const d = Math.hypot(x - s.x, z - s.z);
+  return (Math.sin(s.rot) * (x - s.x) + Math.cos(s.rot) * (z - s.z)) / d;
+}
+
+describe('salas novas', () => {
+  const inputs: Array<[string, OfficeInput]> = [
+    ['realista', realisticInput()],
+    ['borda', edgeInput()],
+    ['grande', bigInput()],
+    ['vazia', { companyName: 'Vazia', agents: [], sectors: [] }],
+  ];
+
+  it('existem uma vez cada, no fim das faixas, com largura fixa', () => {
+    for (const [name, input] of inputs) {
+      const plan = buildFloorPlan(input);
+      for (const nr of NEW_ROOMS) {
+        const rooms = plan.rooms.filter((r) => r.kind === nr.kind);
+        expect(rooms, `${name}: ${nr.kind}`).toHaveLength(1);
+        expect(rooms[0].label).toBe(nr.label);
+        expect(rooms[0].floor).toBe(nr.floor);
+        expect(rooms[0].rect.w).toBeCloseTo(nr.w, 6);
+        expect(rooms[0].rect.z < 0, `${name}: faixa de ${nr.kind}`).toBe(nr.north);
+      }
+      expect(bandKinds(plan, true).slice(-2), name).toEqual(['noc', 'studio']);
+      expect(bandKinds(plan, false).slice(-4), name).toEqual(['meeting', 'auditorium', 'gameRoom', 'bathroom']);
+      expect(plan.rooms.find((r) => r.kind === 'lounge')!.rect.w).toBeCloseTo(LOUNGE_W, 6);
+    }
+  });
+
+  it('não mudam o lado do corredor de nenhum setor', () => {
+    // Distribuição de antes das salas novas (assignW delas = 0).
+    const plan = buildFloorPlan(realisticInput());
+    const side = (north: boolean) =>
+      plan.rooms
+        .filter((r) => r.kind === 'sector' && r.sectorId && r.rect.z < 0 === north)
+        .map((r) => r.sectorId)
+        .sort();
+    expect(side(true)).toEqual(['s-cliente', 's-suporte', 's-tec']);
+    expect(side(false)).toEqual(['s-gov', 's-mkt', 's-receita']);
+  });
+
+  it('salas de antes ficam com os mesmos ids e larguras da produção (decoração salva continua no lugar)', () => {
+    const one = (prefix: string, sectorId: string, names: string[]): OfficeAgent[] => names.map((n, i) => agent(`${prefix}-${i}`, n, sectorId));
+    const prodLike: OfficeInput = {
+      companyName: 'Empresa Exemplo',
+      ceoName: 'Diretora Teste',
+      sectors: [
+        { id: 'g', name: 'Gestão', color: '#6B8F5E', sortOrder: 0 },
+        { id: 't', name: 'Tecnologia · Operações', color: '#6366f1', sortOrder: 1 },
+        { id: 'r', name: 'Receita · Crescimento', color: '#10b981', sortOrder: 2 },
+        { id: 's', name: 'Suporte', color: '#8b5cf6', sortOrder: 2 },
+        { id: 'c', name: 'Cliente · Atendimento', color: '#14b8a6', sortOrder: 3 },
+        { id: 'j', name: 'Governança', color: '#64748b', sortOrder: 4 },
+        { id: 'm', name: 'Marketing · Conteúdo', color: '#e56b6f', sortOrder: 5 },
+      ],
+      agents: [
+        agent('sup', 'Orion', 'g', { isSupervisor: true }),
+        ...one('t', 't', ['Ara', 'Crux', 'Lepus', 'Mensa', 'Norma', 'Pavo']),
+        ...one('r', 'r', ['Tucana', 'Volans', 'Lyra', 'Vega']),
+        ...one('c', 'c', ['Atlas', 'Hydra', 'Pyxis', 'Draco']),
+        ...one('s', 's', ['Lynx']),
+        ...one('j', 'j', ['Carina']),
+        ...one('m', 'm', ['Indus', 'Musca']),
+      ],
+    };
+    const q = Array.from({ length: 3 }, (_, i): OfficeSector => ({ id: `q${i}`, name: `Setor ${i}`, color: '#336699', sortOrder: i }));
+    // Gerado pela planta de produção (sem as salas novas): faixa norte | faixa sul, de oeste para leste.
+    // Cobre todos os ramos do ajuste de largura: espaço colaborativo no norte e no sul, Diretoria e recepção alargadas.
+    const cases: Array<[string, OfficeInput, string]> = [
+      ['realista', realisticInput(), 'ceo 10.5, coo 5, sector-s-tec 8.3, sector-s-cliente 6.2, sector-s-suporte 5 | reception 9.4, sector-s-receita 6.2, sector-s-gov 3.8, sector-s-mkt 5, meeting 7, bathroom 3.6'],
+      ['produção', prodLike, 'ceo 10.5, coo 5, sector-t 8.3, sector-s 5, sector-j 3.8, sector-m 5 | reception 6, sector-r 6.2, sector-c 6.2, team-open 8.6, meeting 7, bathroom 3.6'],
+      ['grande', bigInput(), 'ceo 10.5, coo 7.1, sector-sec-11 6.2, sector-sec-9 6.2, sector-sec-7 6.2, sector-sec-5 6.2, sector-sec-3 6.2, sector-sec-1 6.2 | reception 6, sector-sec-10 6.2, sector-sec-8 6.2, sector-sec-6 6.2, sector-sec-4 6.2, sector-sec-2 6.2, team-open 7.2, meeting 7, bathroom 3.6'],
+      ['borda', edgeInput(), 'ceo 10.5, coo 11.9, team-general 5 | reception 6, sector-x 5, team-open 5.8, meeting 7, bathroom 3.6'],
+      ['vazia', { companyName: 'Vazia', agents: [], sectors: [] }, 'team-open 16.6 | reception 6, meeting 7, bathroom 3.6'],
+      ['só CEO', { companyName: 'Solo', ceoName: 'Ana', agents: [], sectors: [] }, 'ceo 10.5, team-open 6.1 | reception 6, meeting 7, bathroom 3.6'],
+      ['uma pessoa', { companyName: 'Um', ceoName: 'Ana', sectors: [{ id: 's1', name: 'Vendas', color: '#123456', sortOrder: 0 }], agents: [agent('p1', 'Paulo', 's1')] }, 'ceo 11.6, sector-s1 5 | reception 6, meeting 7, bathroom 3.6'],
+      ['sem CEO', { companyName: 'Q', sectors: q, agents: q.map((s, i) => agent(`m${i}`, `M ${i}`, s.id)) }, 'sector-q0 5, sector-q1 5, sector-q2 5, team-open 1.6 | reception 6, meeting 7, bathroom 3.6'],
+    ];
+    const skip = new Set<RoomKind>(['noc', 'studio', 'auditorium', 'gameRoom', 'corridor', 'lounge', 'terrace']);
+    const band = (plan: FloorPlan, north: boolean): string =>
+      plan.rooms
+        .filter((r) => !skip.has(r.kind) && r.rect.z < 0 === north)
+        .sort((a, b) => a.rect.x - b.rect.x)
+        .map((r) => `${r.id} ${r.rect.w}`)
+        .join(', ');
+    for (const [name, input, expected] of cases) {
+      const plan = buildFloorPlan(input);
+      expect(`${band(plan, true)} | ${band(plan, false)}`, name).toBe(expected);
+    }
+  });
+
+  it('têm os lugares esperados, ligados a móveis da própria sala e alcançáveis', () => {
+    for (const [name, input] of inputs) {
+      const plan = buildFloorPlan(input);
+      const nav = NavGrid.fromPlan(plan);
+      const byId = new Map(plan.furniture.map((f) => [f.id, f]));
+      for (const nr of NEW_ROOMS) {
+        const room = plan.rooms.find((r) => r.kind === nr.kind)!;
+        const inRoom = plan.spots.filter((s) => s.roomId === room.id);
+        for (const [kind, pose, min, max] of NEW_SPOTS[nr.kind]) {
+          const list = inRoom.filter((s) => s.kind === kind);
+          expect(list.length, `${name}: ${kind}`).toBeGreaterThanOrEqual(min);
+          expect(list.length, `${name}: ${kind}`).toBeLessThanOrEqual(max);
+          for (const s of list) expect(s.pose, s.id).toBe(pose);
+        }
+        for (const s of inRoom) {
+          const owner = byId.get(s.furnitureId ?? '');
+          expect(owner, `${name}: dono de ${s.id}`).toBeDefined();
+          expect(owner!.roomId, s.id).toBe(room.id);
+          const path = nav.findPath(plan.entrance, s.approach!);
+          expect(path, `${name}: ${s.id} inalcançável`).not.toBeNull();
+        }
+        // Itens novos de parede: fundo na face interna da parede.
+        for (const f of plan.furniture.filter((x) => x.roomId === room.id && FURNITURE_SIZES[x.type].wall && x.type !== 'nameplate')) {
+          const back: Vec2 = [f.x - (Math.sin(f.rot) * FURNITURE_SIZES[f.type].d) / 2, f.z - (Math.cos(f.rot) * FURNITURE_SIZES[f.type].d) / 2];
+          const onWall = plan.walls.some((w) => {
+            const alongX = w.a[1] === w.b[1];
+            const [along, across, axis] = alongX ? [back[0], back[1], w.a[1]] : [back[1], back[0], w.a[0]];
+            const lo = Math.min(alongX ? w.a[0] : w.a[1], alongX ? w.b[0] : w.b[1]);
+            const hi = Math.max(alongX ? w.a[0] : w.a[1], alongX ? w.b[0] : w.b[1]);
+            return along >= lo && along <= hi && Math.abs(Math.abs(across - axis) - w.thickness / 2) < 1e-3;
+          });
+          expect(onWall, `${name}: ${f.id} fora da parede`).toBe(true);
+        }
+      }
+    }
+  });
+
+  it('pares e grupos: sinuca em lados opostos, podcast frente a frente, plateia olhando para o palco', () => {
+    const plan = buildFloorPlan(realisticInput());
+    const of = (kind: SpotKind) => plan.spots.filter((s) => s.kind === kind);
+    const furn = (id: string) => plan.furniture.find((f) => f.id === id)!;
+
+    const pool = of('pool');
+    expect(new Set(pool.map((s) => s.group)).size).toBe(1);
+    const table = furn(pool[0].furnitureId!);
+    expect(table.type).toBe('poolTable');
+    for (const s of pool) expect(facing(s, table.x, table.z)).toBeGreaterThan(0.5);
+    expect(Math.sign(pool[0].z - table.z)).toBe(-Math.sign(pool[1].z - table.z));
+
+    const podcast = of('studioSeat');
+    expect(podcast[0].group).toBe(podcast[1].group);
+    expect(furn(podcast[0].furnitureId!).type).toBe('podcastTable');
+    expect(facing(podcast[0], podcast[1].x, podcast[1].z)).toBeCloseTo(1, 6);
+    expect(facing(podcast[1], podcast[0].x, podcast[0].z)).toBeCloseTo(1, 6);
+    for (const c of plan.furniture.filter((f) => f.attachedTo === podcast[0].furnitureId)) expect(c.type).toBe('meetingChair');
+
+    const stage = of('stage')[0];
+    expect(furn(stage.furnitureId!).type).toBe('stage');
+    const screen = plan.furniture.find((f) => f.type === 'projectionScreen')!;
+    expect(screen.roomId).toBe('auditorium');
+    for (const s of of('audience')) {
+      expect(s.group).toBe('auditorium');
+      expect(furn(s.furnitureId!).type).toBe('auditoriumSeat');
+      expect(facing(s, screen.x, s.z)).toBeCloseTo(1, 6);
+    }
+    expect(plan.furniture.some((f) => f.type === 'podium' && f.roomId === 'auditorium')).toBe(true);
+
+    const gaming = of('gaming');
+    expect(new Set(gaming.map((s) => s.group)).size).toBe(1);
+    const tv = plan.furniture.find((f) => f.type === 'tvScreen' && f.roomId === 'gameRoom')!;
+    for (const s of gaming) expect(facing(s, tv.x, s.z)).toBeCloseTo(1, 6);
+    expect(plan.furniture.some((f) => f.type === 'consoleStand' && f.roomId === 'gameRoom')).toBe(true);
+    expect(plan.furniture.some((f) => f.type === 'dartboard' && f.roomId === 'gameRoom')).toBe(true);
+    expect(furn(of('arcade')[0].furnitureId!).type).toBe('arcadeCabinet');
+
+    const nocSeat = of('nocSeat')[0];
+    expect(furn(nocSeat.furnitureId!).type).toBe('consoleDesk');
+    for (const s of of('rack')) {
+      const rack = furn(s.furnitureId!);
+      expect(rack.type).toBe('serverRack');
+      expect(facing(s, rack.x, rack.z)).toBeCloseTo(1, 6);
+    }
+    expect(plan.furniture.filter((f) => f.type === 'serverRack').length).toBeGreaterThanOrEqual(4);
+    expect(furn(of('studioStage')[0].furnitureId!).type).toBe('backdrop');
+  });
+
+  it('telão do NOC no fundo da sala de servidores, de frente para o console e sem janela atrás', () => {
+    for (const [name, input] of inputs) {
+      const plan = buildFloorPlan(input);
+      const noc = plan.rooms.find((r) => r.kind === 'noc')!;
+      const walls = plan.furniture.filter((f) => f.type === 'nocWall');
+      expect(walls, name).toHaveLength(1);
+      const tv = walls[0];
+      expect(tv.roomId).toBe(noc.id);
+      // Faixa norte: fundo encostado na parede externa norte, olhando para o sul (+Z).
+      expect(tv.rot).toBe(0);
+      expect(tv.z - FURNITURE_SIZES.nocWall.d / 2).toBeCloseTo(noc.rect.z + T_EXT / 2, 6);
+      const seat = plan.spots.find((s) => s.kind === 'nocSeat')!;
+      expect(facing(seat, tv.x, tv.z)).toBeGreaterThan(0.99);
+      const extN = plan.walls.find((w) => w.exterior && w.normal[1] < 0)!;
+      const half = FURNITURE_SIZES.nocWall.w / 2;
+      for (const o of extN.openings) {
+        const x0 = extN.a[0] + o.t0;
+        const x1 = extN.a[0] + o.t1;
+        expect(x1 <= tv.x - half || x0 >= tv.x + half, `${name}: janela atrás do telão`).toBe(true);
+      }
+    }
+  });
+
+  it('copa maior: segunda cafeteira, micro-ondas na bancada e mesa extra com grupo próprio', () => {
+    const plan = buildFloorPlan(realisticInput());
+    const lounge = plan.furniture.filter((f) => f.roomId === 'lounge');
+    expect(lounge.filter((f) => f.type === 'coffeeMachine')).toHaveLength(2);
+    expect(lounge.filter((f) => f.type === 'diningTable')).toHaveLength(2);
+    const mw = lounge.find((f) => f.type === 'microwave')!;
+    const counter = plan.furniture.find((f) => f.id === mw.attachedTo)!;
+    expect(counter.type).toBe('kitchenCounter');
+    expect(insideFootprint(counter, mw.x, mw.z)).toBe(true);
+    // Itens que já existiam continuam com os mesmos ids.
+    for (const id of ['lounge:kitchenCounter-0', 'lounge:kitchenCounter-1', 'lounge:coffeeMachine-0', 'lounge:diningTable-0', 'lounge:sofa-1', 'lounge:beanbag-1']) {
+      expect(plan.furniture.some((f) => f.id === id), id).toBe(true);
+    }
+    expect(plan.spots.filter((s) => s.group === 'dining-2')).toHaveLength(4);
+    expect(plan.spots.filter((s) => s.group === 'dining')).toHaveLength(4);
+    const coffee = plan.spots.filter((s) => s.kind === 'coffee');
+    expect(new Set(coffee.map((s) => s.furnitureId)).size).toBe(2);
   });
 });

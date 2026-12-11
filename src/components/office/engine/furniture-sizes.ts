@@ -14,7 +14,7 @@ export interface FurnitureSize {
   seat?: number;
   /** Fixado na parede (TV, quadro, placa). */
   wall?: boolean;
-  /** Altura da base quando montado na parede. */
+  /** Altura da base quando montado na parede (ou apoiado numa bancada, ex.: micro-ondas). */
   mount?: number;
   /** Bloqueia navegação por padrão. */
   blocks: boolean;
@@ -22,6 +22,7 @@ export interface FurnitureSize {
 
 export const SEAT_Y = 0.32;
 export const DESK_H = 0.64;
+export const COUNTER_H = 0.92;
 
 export const FURNITURE_SIZES: Record<FurnitureType, FurnitureSize> = {
   desk: { w: 1.2, d: 0.65, h: DESK_H, blocks: true },
@@ -40,7 +41,7 @@ export const FURNITURE_SIZES: Record<FurnitureType, FurnitureSize> = {
   coffeeTable: { w: 1.0, d: 0.6, h: 0.36, blocks: true },
   rug: { w: 2.4, d: 1.6, h: 0.01, blocks: false },
   coffeeMachine: { w: 0.6, d: 0.5, h: 1.25, blocks: true },
-  kitchenCounter: { w: 3.0, d: 0.65, h: 0.92, blocks: true },
+  kitchenCounter: { w: 3.0, d: 0.65, h: COUNTER_H, blocks: true },
   fridge: { w: 0.75, d: 0.7, h: 1.85, blocks: true },
   waterCooler: { w: 0.35, d: 0.35, h: 1.15, blocks: true },
   barStool: { w: 0.4, d: 0.4, h: 0.66, seat: 0.62, blocks: false },
@@ -67,6 +68,30 @@ export const FURNITURE_SIZES: Record<FurnitureType, FurnitureSize> = {
   bench: { w: 1.4, d: 0.45, h: 0.45, seat: 0.4, blocks: true },
   printer: { w: 0.7, d: 0.55, h: 1.0, blocks: true },
   phoneBooth: { w: 1.1, d: 1.1, h: 2.2, blocks: true },
+  // Sala de servidores
+  serverRack: { w: 0.6, d: 1.0, h: 2.0, blocks: true },
+  nocWall: { w: 3.0, d: 0.08, h: 1.5, wall: true, mount: 0.85, blocks: false },
+  consoleDesk: { w: 2.4, d: 0.9, h: DESK_H, blocks: true },
+  // Estúdio
+  studioCamera: { w: 0.7, d: 0.7, h: 1.55, blocks: false },
+  ringLight: { w: 0.5, d: 0.5, h: 1.8, blocks: false },
+  podcastTable: { w: 1.4, d: 0.9, h: DESK_H, blocks: true },
+  backdrop: { w: 2.6, d: 0.2, h: 2.3, blocks: true },
+  acousticPanel: { w: 1.2, d: 0.05, h: 0.8, wall: true, mount: 1.0, blocks: false },
+  // Auditório. Palco baixo: quem está em pé nele (e o púlpito) fica no y do piso, então
+  // a altura é só o que esconde a sola. Tela: base >= 0.5 para ir junto com a parede no
+  // corte; topo 2.35 < parede 2.5.
+  stage: { w: 5.0, d: 2.0, h: 0.06, blocks: false },
+  podium: { w: 0.6, d: 0.5, h: 1.1, blocks: true },
+  auditoriumSeat: { w: 0.55, d: 0.55, h: 0.9, seat: SEAT_Y, blocks: true },
+  projectionScreen: { w: 3.2, d: 0.06, h: 1.8, wall: true, mount: 0.55, blocks: false },
+  // Sala de jogos (alturas na escala de 1.45 m: mesa de sinuca na altura do quadril)
+  poolTable: { w: 2.4, d: 1.35, h: 0.62, blocks: true },
+  arcadeCabinet: { w: 0.75, d: 0.8, h: 1.8, blocks: true },
+  consoleStand: { w: 1.6, d: 0.45, h: 0.5, blocks: true },
+  dartboard: { w: 0.5, d: 0.06, h: 0.5, wall: true, mount: 1.15, blocks: false },
+  // Copa: vai em cima da bancada (base em COUNTER_H).
+  microwave: { w: 0.5, d: 0.38, h: 0.3, mount: COUNTER_H, blocks: false },
 };
 
 /** Pegada que bloqueia a navegação. Árvore bloqueia só o tronco. */

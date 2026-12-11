@@ -37,10 +37,11 @@ import type {
   SpotKind,
   Vec2,
 } from './types';
+import type { MaintenanceDialogue } from './dialogue';
 
 export interface SimOptions {
   seed: number;
-  dialogue: DialogueApi;
+  dialogue: DialogueApi & MaintenanceDialogue;
   /** Id do CEO humano. Default: primeiro agente com `human: true`; senão CEO_ID. */
   ceoId?: string | null;
   /** Supervisor que recebe escalonamentos e leva o resumo ao CEO. Default: primeiro `isSupervisor` não humano. */
@@ -82,7 +83,32 @@ const VISIT_WAIT = 150;
 const MAX_VISIT_TRIES = 4;
 /** Clique a até esta distância de um assento livre = sentar nele. */
 const SEAT_PICK_DIST = 0.75;
-const PLAYER_SEAT_KINDS: readonly SpotKind[] = ['sofa', 'armchair', 'beanbag', 'outdoorSeat', 'counter', 'meeting', 'visitor', 'desk', 'ceoDesk', 'cooDesk'];
+const PLAYER_SEAT_KINDS: readonly SpotKind[] = [
+  'sofa',
+  'armchair',
+  'beanbag',
+  'outdoorSeat',
+  'counter',
+  'meeting',
+  'visitor',
+  'desk',
+  'ceoDesk',
+  'cooDesk',
+  'audience',
+  'gaming',
+  'studioSeat',
+  'nocSeat',
+];
+const MATCH_GATHER_TIMEOUT = 45;
+/** Videogame em andamento só aceita quem chega se ainda faltar isto (s). */
+const GAME_JOIN_MIN_LEFT = 25;
+const TRAINING_TIME = 45;
+const TRAINING_GATHER_TIMEOUT = 40;
+const TRAINING_MIN_AUDIENCE = 3;
+const TRAINING_MAX_AUDIENCE = 8;
+const INCIDENT_CHECK = 2;
+const INFRA_RE = /infra|sre|devops|argos|plataforma|opera[cç]|seguran|heimdall/i;
+const STUDIO_RE = /market|conte[uú]do|social|m[ií]dia|copy|design|criativ/i;
 
 const SOFA_KINDS: readonly SpotKind[] = ['sofa', 'armchair', 'beanbag'];
 const MUG_SEAT_KINDS: readonly SpotKind[] = ['sofa', 'armchair', 'beanbag', 'counter'];
@@ -106,8 +132,16 @@ type PlanKind =
   | 'leave'
   | 'away'
   | 'player'
-  | 'idle';
+  | 'idle'
+  | 'pool'
+  | 'game'
+  | 'arcade'
+  | 'studio'
+  | 'server'
+  | 'monitor';
 type NeedKey = 'energy' | 'social' | 'comfort';
+/** record = gravação solo no estúdio; podcast = dois sentados alternando falas. */
+type MatchKind = 'pool' | 'game' | 'record' | 'podcast';
 type ErrandKind = 'delegate' | 'summon' | 'handoff' | 'escalate' | 'report';
 /** wait = alvo ocupado (em reunião): fica na fila sem gastar tentativa. */
 type ErrandResult = 'ok' | 'retry' | 'drop' | 'wait';
@@ -165,10 +199,31 @@ interface Convo {
   labelB: string;
 }
 
+/** Atividade em grupo fora da mesa: sinuca, videogame, gravação/podcast no estúdio. */
+interface Match {
+  kind: MatchKind;
+  people: Actor[];
+  seats: Map<string, Spot>;
+  /** Videogame: assentos do conjunto (quem chega depois senta num livre). */
+  group: readonly Spot[];
+  createdAt: number;
+  started: boolean;
+  ended: boolean;
+  dur: number;
+  endAt: number;
+  /** Sinuca: índice (em people) de quem está na tacada. */
+  turn: number;
+  turnAt: number;
+  idx: number;
+  nextAt: number;
+}
+
 interface Meeting {
   title: string;
   /** Reunião geral chamada pela UI: entra todo mundo, termina quando a UI encerra. */
   allHands: boolean;
+  /** Treinamento no auditório (sintético): cede lugar a reunião geral e kickoff reais. */
+  training: boolean;
   host: Actor | null;
   people: Actor[];
   seats: Map<string, Spot>;
@@ -206,6 +261,14 @@ interface Actor {
   readonly desk: Spot | null;
   readonly rate: { energy: number; social: number; comfort: number; bladder: number };
   readonly pose: AgentPose;
+  /** Conteúdo/marketing: grava no estúdio de tempos em tempos. */
+  readonly studio: boolean;
+  /** Afinidade com infra (nome > cargo > setor); 0.5 = só Tecnologia (reserva para monitorar incidente). */
+  readonly infra: number;
+  /** -1 = ainda não sorteado (sorteio preguiçoso: plantas sem as salas não gastam rng). */
+  nextStudioAt: number;
+  nextServerAt: number;
+  match: Match | null;
   status: OfficeAgentStatus;
   energy: number;
   social: number;
@@ -319,6 +382,14 @@ function smoothstep(k: number): number {
   return k * k * (3 - 2 * k);
 }
 
+/** "A", "A e B", "A, B e C"; acima de `max` itens: "A, B e mais N". */
+function listPhrase(items: readonly string[], max: number): string {
+  const n = items.length;
+  if (n <= 1) return items[0] ?? '';
+  if (n <= max) return `${items.slice(0, -1).join(', ')} e ${items[n - 1]}`;
+  return `${items.slice(0, max - 1).join(', ')} e mais ${n - (max - 1)}`;
+}
+
 function makeStep(k: Step['k'], o: Partial<Step>): Step {
   return {
     k,
@@ -367,7 +438,7 @@ function act(fn: (a: Actor) => void): Step {
 export class OfficeSim {
   private readonly fp: FloorPlan;
   private readonly nav: NavLike;
-  private readonly dialogue: DialogueApi;
+  private readonly dialogue: DialogueApi & MaintenanceDialogue;
   private readonly seed: number;
   private readonly rng: Rng;
   private readonly actors: Actor[] = [];
@@ -377,9 +448,29 @@ export class OfficeSim {
   private readonly roomKind = new Map<string, RoomKind>();
   private readonly occ = new Map<string, Actor>();
   private readonly ownedDesks = new Set<string>();
-  private readonly talkPairs: Array<[Spot, Spot]> = [];
+  private readonly talkPairs: Array<[Spot, Spot]>;
+  private readonly poolPairs: Array<[Spot, Spot]>;
+  private readonly podcastPairs: Array<[Spot, Spot]>;
+  private readonly gameGroups: Spot[][] = [];
   private readonly seatGroups: Spot[][] = [];
   private readonly convos: Convo[] = [];
+  private readonly matches: Match[] = [];
+  private readonly hasLeisure: boolean;
+  private readonly hasStudio: boolean;
+  private readonly hasServers: boolean;
+  /** Nomes dos sistemas com incidente (setIncidents, sem os em manutenção); vazio = nada fora do normal ou sem dados. */
+  private incidents: string[] = [];
+  private incidentLabel = '';
+  /** Sistemas em manutenção programada: não são incidente (sem alarme nem posto fixo). */
+  private maintenance: string[] = [];
+  private maintenanceLabel = '';
+  /** Manutenção nova: o mais "infra" ainda vai passar uma vez na sala de servidores. */
+  private maintenanceCheck = false;
+  private monitor: Actor | null = null;
+  private nextIncidentCheck = 0;
+  private nextServerLineAt = 0;
+  /** -1 = sorteia no primeiro update; Infinity = sem auditório ou treinamento em curso. */
+  private nextTrainingAt: number;
   private readonly timers: Array<{ at: number; fn: () => void }> = [];
   private readonly escalated = new Set<string>();
   private readonly poseList: AgentPose[] = [];
@@ -413,8 +504,17 @@ export class OfficeSim {
     }
     this.meetingRoomId = plan.rooms.find((r) => r.kind === 'meeting')?.id ?? null;
     this.cooRoomIds = new Set(plan.rooms.filter((r) => r.kind === 'coo').map((r) => r.id));
-    this.buildTalkPairs();
+    this.talkPairs = this.buildPairs('standTalk', 3);
+    // Lados opostos da mesa de sinuca podem passar de 3 m.
+    this.poolPairs = this.buildPairs('pool', 4.5);
+    this.podcastPairs = this.buildPairs('studioSeat', 3);
     this.buildSeatGroups();
+    this.buildGameGroups();
+    const has = (k: SpotKind) => (this.spotsByKind.get(k)?.length ?? 0) > 0;
+    this.hasLeisure = this.poolPairs.length > 0 || this.gameGroups.length > 0 || has('arcade');
+    this.hasStudio = this.podcastPairs.length > 0 || has('studioStage');
+    this.hasServers = has('rack') || has('nocSeat');
+    this.nextTrainingAt = has('stage') && has('audience') ? -1 : Infinity;
 
     const sectorName = new Map(sectors.map((s) => [s.id, s.name] as const));
     const human = agents.find((a) => a.human === true) ?? null;
@@ -556,6 +656,40 @@ export class OfficeSim {
     this.speak(a, text, kind, ms);
   }
 
+  /**
+   * Sistemas fora do normal (nomes dos componentes do status real). Não vazio: o
+   * colaborador mais "infra" presente vai para o posto da sala de servidores e fica
+   * monitorando até a lista voltar vazia. `maintenance` = componentes em manutenção
+   * programada: não contam como incidente (mesmo se vierem também em `names`); quando
+   * aparece um novo, o mais "infra" passa uma vez na sala para acompanhar, sem alarme e
+   * sem ficar preso ao posto. Reaplicar as mesmas listas não faz nada.
+   */
+  setIncidents(names: string[], maintenance: string[] = []): void {
+    const clean = (l: string[]) => [...new Set(l.map((n) => n.trim()).filter((n) => n.length > 0))];
+    const planned = clean(maintenance);
+    const fresh = planned.some((n) => !this.maintenance.includes(n));
+    this.maintenance = planned;
+    this.maintenanceLabel = listPhrase(planned, 3);
+    if (planned.length === 0) this.maintenanceCheck = false;
+    else if (fresh) {
+      this.maintenanceCheck = true;
+      this.nextIncidentCheck = 0;
+    }
+    const list = clean(names).filter((n) => !planned.includes(n));
+    if (list.length === this.incidents.length && list.every((n, i) => n === this.incidents[i])) return;
+    this.incidents = list;
+    this.incidentLabel = listPhrase(list, 3);
+    const m = this.monitor;
+    if (list.length === 0) this.monitor = null;
+    else this.nextIncidentCheck = 0;
+    if (m && m.planKind === 'monitor') {
+      // Sai do posto (lista vazia) ou replaneja no mesmo lugar com o rótulo novo.
+      this.interrupt(m);
+      if (list.length === 0) m.returnToDesk = true;
+      this.decide(m);
+    }
+  }
+
   // ─── Avatar controlado ─────────────────────────────────────────────────────
 
   /** Liga/desliga o controle manual de um personagem (o avatar do CEO). */
@@ -618,6 +752,7 @@ export class OfficeSim {
     const m: Meeting = {
       title: 'Reunião geral',
       allHands: true,
+      training: false,
       host: null,
       people: [],
       seats: new Map(),
@@ -659,6 +794,8 @@ export class OfficeSim {
     this.pathBudget = PATHS_PER_UPDATE;
     this.runTimers();
     this.updateReports();
+    this.updateTraining();
+    this.updateIncidents();
 
     const n = this.actors.length;
     // Rodízio de quem começa: sem isso os primeiros da lista monopolizariam o orçamento de findPath.
@@ -686,6 +823,7 @@ export class OfficeSim {
     }
 
     this.updateConvos();
+    this.updateMatches();
     this.updateMeeting();
 
     for (let i = 0; i < n; i++) {
@@ -736,6 +874,7 @@ export class OfficeSim {
       role: ag.role,
       topic: this.dialogue.topicFor(sectorName, ag.role),
     };
+    const infra = (INFRA_RE.test(ag.name) ? 4 : 0) + (INFRA_RE.test(ag.role) ? 2 : 0) + (INFRA_RE.test(sectorName) ? 1 : 0);
     const pose: AgentPose = {
       id: ag.id,
       x: 0,
@@ -763,6 +902,11 @@ export class OfficeSim {
       desk,
       rate,
       pose,
+      studio: !human && (STUDIO_RE.test(sectorName) || STUDIO_RE.test(ag.role)),
+      infra: human ? 0 : infra > 0 ? infra : persona.topic === 'tech' ? 0.5 : 0,
+      nextStudioAt: -1,
+      nextServerAt: -1,
+      match: null,
       status: ag.status,
       energy: 0,
       social: 0,
@@ -894,10 +1038,11 @@ export class OfficeSim {
     return null;
   }
 
-  private buildTalkPairs(): void {
+  private buildPairs(kind: SpotKind, maxLooseDist: number): Array<[Spot, Spot]> {
+    const out: Array<[Spot, Spot]> = [];
     const groups = new Map<string, Spot[]>();
     const loose: Spot[] = [];
-    for (const s of this.spotsByKind.get('standTalk') ?? EMPTY_SPOTS) {
+    for (const s of this.spotsByKind.get(kind) ?? EMPTY_SPOTS) {
       if (s.group) {
         const g = groups.get(s.group);
         if (g) g.push(s);
@@ -905,14 +1050,26 @@ export class OfficeSim {
       } else loose.push(s);
     }
     for (const g of groups.values()) {
-      for (let i = 0; i + 1 < g.length; i += 2) this.talkPairs.push([g[i], g[i + 1]]);
+      for (let i = 0; i + 1 < g.length; i += 2) out.push([g[i], g[i + 1]]);
     }
     // Sem group: pareia vizinhos próximos na ordem em que vieram.
     for (let i = 0; i + 1 < loose.length; i += 2) {
       const p = loose[i];
       const q = loose[i + 1];
-      if (Math.hypot(p.x - q.x, p.z - q.z) < 3) this.talkPairs.push([p, q]);
+      if (Math.hypot(p.x - q.x, p.z - q.z) < maxLooseDist) out.push([p, q]);
     }
+    return out;
+  }
+
+  private buildGameGroups(): void {
+    const groups = new Map<string, Spot[]>();
+    for (const s of this.spotsByKind.get('gaming') ?? EMPTY_SPOTS) {
+      const key = s.group ?? `room:${s.roomId}`;
+      const g = groups.get(key);
+      if (g) g.push(s);
+      else groups.set(key, [s]);
+    }
+    for (const g of groups.values()) this.gameGroups.push(g);
   }
 
   private buildSeatGroups(): void {
@@ -1390,7 +1547,8 @@ export class OfficeSim {
     a.goal = null;
     if (a.convo) this.endConvo(a.convo);
     if (a.meeting) this.leaveMeeting(a);
-    if (a.held === 'phone' || a.held === 'papers') a.held = null;
+    if (a.match) this.leaveMatch(a);
+    if (a.held === 'phone' || a.held === 'papers' || a.held === 'cue' || a.held === 'controller') a.held = null;
     // Parou no trecho que entra/sai do móvel (cabine): o próximo caminho começa pela ponta andável dele.
     const path = a.path;
     if (path && !this.nav.isWalkable(a.x, a.z)) {
@@ -1428,6 +1586,14 @@ export class OfficeSim {
   }
 
   private shortenBreak(a: Actor): void {
+    const k = a.planKind;
+    if (k === 'pool' || k === 'game' || k === 'arcade') {
+      // Lazer para na hora; a sinuca sem o parceiro acaba para o outro também.
+      this.interrupt(a);
+      a.returnToDesk = true;
+      this.decide(a);
+      return;
+    }
     const s = this.currentStep(a);
     if (s && s.k === 'stay' && s.rest) a.st = Math.max(a.st, s.dur - 4);
   }
@@ -1457,6 +1623,10 @@ export class OfficeSim {
       return;
     }
     if (a.errands.length > 0 && this.planErrand(a)) return;
+    if (this.monitor === a && this.incidents.length > 0) {
+      if (a.bladder >= 0.92 && this.planBathroom(a)) return;
+      if (this.planMonitor(a)) return;
+    }
     if (a.returnToDesk) {
       a.returnToDesk = false;
       this.planDesk(a);
@@ -1491,6 +1661,7 @@ export class OfficeSim {
       // Sem recurso livre agora: alivia a necessidade para tentar de novo mais tarde.
       a[need] = Math.max(0, thr - 0.1 - a.rng() * 0.1);
     }
+    if ((m === 'none' || m === 'doing') && this.planDuty(a)) return;
     if (m === 'none' && !standby && a.rng() < 0.025 && this.planPrinter(a)) return;
     this.planDesk(a);
   }
@@ -1505,11 +1676,49 @@ export class OfficeSim {
     }
     if (need === 'social') {
       if (m !== 'none') return this.planWater(a) || this.planCoffee(a);
+      if (this.hasLeisure && this.tryLeisure(a, true)) return true;
       if (this.tryChat(a)) return true;
       if (a.rng() < 0.5 && this.planCoffee(a)) return true;
       return this.planRestAny(a);
     }
+    if (m === 'none' && this.hasLeisure && this.tryLeisure(a, false)) return true;
     return this.planRestAny(a);
+  }
+
+  /** Sala de jogos: sinuca/videogame em grupo (social) ou videogame/fliperama (conforto). */
+  private tryLeisure(a: Actor, social: boolean): boolean {
+    // Odds baixas de propósito: o café/lounge continua sendo o ponto de encontro principal.
+    const r = a.rng();
+    if (social) {
+      if (r < 0.18) return this.tryPool(a) || this.tryGame(a, true);
+      if (r < 0.28) return this.tryGame(a, true) || this.tryPool(a);
+      return false;
+    }
+    if (r < 0.12) return this.tryGame(a, false) || this.planArcade(a);
+    if (r < 0.2) return this.planArcade(a) || this.tryGame(a, false);
+    return false;
+  }
+
+  /** Estúdio (conteúdo/marketing) e sala de servidores (infra), de tempos em tempos. */
+  private planDuty(a: Actor): boolean {
+    const t = this.t;
+    if (a.studio && this.hasStudio) {
+      if (a.nextStudioAt < 0) a.nextStudioAt = t + range(a.rng, 40, 180);
+      else if (t >= a.nextStudioAt) {
+        const ok = a.rng() < 0.6 && this.planStudio(a);
+        a.nextStudioAt = t + (ok ? range(a.rng, 480, 900) : range(a.rng, 45, 90));
+        if (ok) return true;
+      }
+    }
+    if (a.infra >= 1 && this.hasServers) {
+      if (a.nextServerAt < 0) a.nextServerAt = t + range(a.rng, 40, 180);
+      else if (t >= a.nextServerAt) {
+        const ok = a.rng() < 0.6 && this.planServer(a);
+        a.nextServerAt = t + (ok ? range(a.rng, 240, 480) : range(a.rng, 45, 90));
+        if (ok) return true;
+      }
+    }
+    return false;
   }
 
   private planRestAny(a: Actor): boolean {
@@ -1759,20 +1968,22 @@ export class OfficeSim {
 
   // ─── Conversa paralela ─────────────────────────────────────────────────────
 
-  private canChat(b: Actor, a: Actor): boolean {
+  /** `b` está parado na mesa/descanso e pode ser chamado por `a` (conversa, jogo, treinamento, gravação). */
+  private canChat(b: Actor, a: Actor, allowDoing = false): boolean {
     if (b === a || b.human || !this.present(b) || b.convo || b.meeting || b.trans) return false;
-    if (b.errands.length > 0 || b.mode !== 'none' || b.status === 'offline') return false;
+    if (b.errands.length > 0 || b.status === 'offline') return false;
+    if (b.mode !== 'none' && !(allowDoing && b.mode === 'doing')) return false;
     if (b.planKind !== 'desk' && b.planKind !== 'rest') return false;
     const s = this.currentStep(b);
     return !!s && s.k === 'stay';
   }
 
-  private tryChat(a: Actor): boolean {
-    if (this.convos.length >= MAX_CONVOS || !this.present(a)) return false;
+  /** Parceiro preferido: mesmo setor, perto, com vontade de socializar (+ sorteio). */
+  private bestPartner(a: Actor, ok: (b: Actor) => boolean): Actor | null {
     let partner: Actor | null = null;
     let bestScore = -Infinity;
     for (const b of this.actors) {
-      if (!this.canChat(b, a)) continue;
+      if (!ok(b)) continue;
       const d = Math.hypot(b.x - a.x, b.z - a.z);
       const score = (b.sectorId && b.sectorId === a.sectorId ? 1.5 : 0) - d * 0.08 + b.social + a.rng() * 0.6;
       if (score > bestScore) {
@@ -1780,8 +1991,13 @@ export class OfficeSim {
         partner = b;
       }
     }
-    if (!partner) return false;
-    const b = partner;
+    return partner;
+  }
+
+  private tryChat(a: Actor): boolean {
+    if (this.convos.length >= MAX_CONVOS || !this.present(a)) return false;
+    const b = this.bestPartner(a, (x) => this.canChat(x, a));
+    if (!b) return false;
     const place = this.findChatPlace(a, b);
     if (!place) return false;
     const lines = this.dialogue.smallTalk(a.persona, b.persona, this.rng);
@@ -1944,15 +2160,473 @@ export class OfficeSim {
     if (kind === 'terrace') return 'na varanda';
     if (kind === 'lounge') return seated ? 'no lounge' : 'no café';
     if (kind === 'reception') return 'na recepção';
+    if (kind === 'gameRoom') return 'na sala de jogos';
     if (seated) return 'no sofá';
     return 'no corredor';
+  }
+
+  // ─── Sala de jogos, estúdio (partidas e gravações) ─────────────────────────
+
+  /** Par livre mais perto de `a` (o lado mais perto fica com `a`). */
+  private freePair(pairs: ReadonlyArray<[Spot, Spot]>, a: Actor, b: Actor): [Spot, Spot] | null {
+    let best: [Spot, Spot] | null = null;
+    let bd = Infinity;
+    for (const [p, q] of pairs) {
+      if (!this.canUse(p, a) || !this.canUse(q, b) || !this.canUse(p, b) || !this.canUse(q, a)) continue;
+      const d = Math.hypot((p.x + q.x) / 2 - a.x, (p.z + q.z) / 2 - a.z);
+      if (d < bd) {
+        bd = d;
+        const r = this.assignPair(a, p, q, false);
+        best = [r.sa, r.sb];
+      }
+    }
+    return best;
+  }
+
+  private nearestFree(a: Actor, spots: readonly Spot[], skip?: ReadonlySet<Spot>): Spot | null {
+    let best: Spot | null = null;
+    let bd = Infinity;
+    for (const s of spots) {
+      if (!this.canUse(s, a) || (skip && skip.has(s))) continue;
+      const d = Math.hypot(s.x - a.x, s.z - a.z);
+      if (d < bd) {
+        bd = d;
+        best = s;
+      }
+    }
+    return best;
+  }
+
+  /** Quem entra já deve estar livre (parceiros interrompidos antes). */
+  private openMatch(kind: MatchKind, members: ReadonlyArray<[Actor, Spot]>, dur: number, group: readonly Spot[]): Match {
+    const g: Match = {
+      kind,
+      people: [],
+      seats: new Map(),
+      group,
+      createdAt: this.t,
+      started: false,
+      ended: false,
+      dur,
+      endAt: Infinity,
+      turn: 0,
+      turnAt: 0,
+      idx: 0,
+      nextAt: 0,
+    };
+    for (const [p, s] of members) this.joinMatch(g, p, s);
+    this.matches.push(g);
+    return g;
+  }
+
+  private joinMatch(g: Match, p: Actor, s: Spot): void {
+    this.claim(p, s);
+    p.match = g;
+    g.people.push(p);
+    g.seats.set(p.id, s);
+  }
+
+  private matchSteps(g: Match, spot: Spot, goLabel: string, label: string, activity: ActivityKind, held: HeldItem): Step[] {
+    return [
+      goSpot(spot, goLabel, 'walking'),
+      act((x) => {
+        if (held && x.match === g) x.held = held;
+      }),
+      waitUntil((x) => x.match !== g, MATCH_GATHER_TIMEOUT + g.dur + 30, label, activity),
+      act((x) => {
+        if (x.match === g) this.leaveMatch(x);
+        if (x.held === 'cue' || x.held === 'controller') x.held = null;
+        if (!g.started) return;
+        if (g.kind === 'pool') {
+          x.social = Math.min(x.social, 0.05);
+          x.comfort = Math.min(x.comfort, 0.2);
+        } else if (g.kind === 'game') {
+          x.comfort = Math.min(x.comfort, 0.05);
+          x.social = Math.min(x.social, 0.35);
+        }
+      }),
+    ];
+  }
+
+  private leaveMatch(a: Actor): void {
+    const g = a.match;
+    a.match = null;
+    if (!g) return;
+    const i = g.people.indexOf(a);
+    if (i >= 0) g.people.splice(i, 1);
+    g.seats.delete(a.id);
+    const needsTwo = g.kind === 'pool' || g.kind === 'podcast';
+    if (g.people.length === 0 || (needsTwo && g.people.length < 2)) this.endMatch(g);
+    else if (g.turn >= g.people.length) g.turn = 0;
+  }
+
+  private endMatch(g: Match): void {
+    if (g.ended) return;
+    g.ended = true;
+    for (const p of g.people) if (p.match === g) p.match = null;
+    const i = this.matches.indexOf(g);
+    if (i >= 0) this.matches.splice(i, 1);
+  }
+
+  private tryPool(a: Actor): boolean {
+    if (this.poolPairs.length === 0) return false;
+    const b = this.bestPartner(a, (x) => this.canChat(x, a));
+    if (!b) return false;
+    const pair = this.freePair(this.poolPairs, a, b);
+    if (!pair) return false;
+    this.interrupt(b);
+    const g = this.openMatch(
+      'pool',
+      [
+        [a, pair[0]],
+        [b, pair[1]],
+      ],
+      range(a.rng, 60, 120),
+      EMPTY_SPOTS,
+    );
+    this.setPlan(a, 'pool', this.matchSteps(g, pair[0], 'Indo jogar sinuca', `Jogando sinuca com ${b.name}`, 'resting', 'cue'));
+    this.setPlan(b, 'pool', this.matchSteps(g, pair[1], 'Indo jogar sinuca', `Jogando sinuca com ${a.name}`, 'resting', 'cue'));
+    return true;
+  }
+
+  /** Videogame: entra numa partida em andamento com lugar livre ou abre outra (com 0–2 colegas se `social`). */
+  private tryGame(a: Actor, social: boolean): boolean {
+    if (this.gameGroups.length === 0) return false;
+    for (const g of this.matches) {
+      if (g.kind !== 'game' || (g.started && g.endAt - this.t < GAME_JOIN_MIN_LEFT)) continue;
+      const seat = this.nearestFree(a, g.group);
+      if (!seat) continue;
+      this.joinMatch(g, a, seat);
+      this.setPlan(a, 'game', this.gameSteps(g, seat));
+      return true;
+    }
+    for (const grp of this.gameGroups) {
+      if (this.matches.some((g) => g.group === grp)) continue;
+      const first = this.nearestFree(a, grp);
+      if (!first) continue;
+      const members: Array<[Actor, Spot]> = [[a, first]];
+      const taken = new Set<Spot>([first]);
+      const extra = social ? (a.rng() < 0.5 ? 2 : 1) : 0;
+      for (let k = 0; k < extra; k++) {
+        const b = this.bestPartner(a, (x) => this.canChat(x, a) && !members.some((mm) => mm[0] === x));
+        const seat = b ? this.nearestFree(b, grp, taken) : null;
+        if (!b || !seat) break;
+        members.push([b, seat]);
+        taken.add(seat);
+      }
+      for (let k = 1; k < members.length; k++) this.interrupt(members[k][0]);
+      const g = this.openMatch('game', members, range(a.rng, 40, 90), grp);
+      for (const [p, s] of members) this.setPlan(p, 'game', this.gameSteps(g, s));
+      return true;
+    }
+    return false;
+  }
+
+  private gameSteps(g: Match, seat: Spot): Step[] {
+    return this.matchSteps(g, seat, 'Indo jogar videogame', 'Jogando videogame', 'resting', 'controller');
+  }
+
+  /** Fliperama: em pé, mãos nos controles do gabinete (sem segurar nada). */
+  private planArcade(a: Actor): boolean {
+    const spot = this.findSpot(a, ['arcade'], 2);
+    if (!spot) return false;
+    this.claim(a, spot);
+    this.setPlan(a, 'arcade', [
+      goSpot(spot, 'Indo ao fliperama', 'walking'),
+      act((x) => {
+        if (x.rng() < 0.5 && this.t >= x.bubbleUntil) this.speak(x, this.dialogue.gameLine(x.rng), 'think', THINK_MS);
+      }),
+      stay(range(a.rng, 30, 60), 'game', 'No fliperama', 'resting'),
+      act((x) => {
+        x.comfort = Math.min(x.comfort, 0.1);
+      }),
+    ]);
+    return true;
+  }
+
+  /** Estúdio: podcast a dois (outro colega de conteúdo livre) ou gravação solo na frente do painel. */
+  private planStudio(a: Actor): boolean {
+    if (this.podcastPairs.length > 0 && a.rng() < 0.5) {
+      const b = this.bestPartner(a, (x) => x.studio && this.canChat(x, a, true));
+      const pair = b ? this.freePair(this.podcastPairs, a, b) : null;
+      if (b && pair) {
+        this.interrupt(b);
+        const g = this.openMatch(
+          'podcast',
+          [
+            [a, pair[0]],
+            [b, pair[1]],
+          ],
+          range(a.rng, 40, 80),
+          EMPTY_SPOTS,
+        );
+        this.setPlan(a, 'studio', this.matchSteps(g, pair[0], 'Indo para o estúdio', `Gravando podcast com ${b.name}`, 'working', null));
+        this.setPlan(b, 'studio', this.matchSteps(g, pair[1], 'Indo para o estúdio', `Gravando podcast com ${a.name}`, 'working', null));
+        return true;
+      }
+    }
+    const stage = this.findSpot(a, ['studioStage'], 1);
+    if (!stage) return false;
+    const g = this.openMatch('record', [[a, stage]], range(a.rng, 40, 80), EMPTY_SPOTS);
+    this.setPlan(a, 'studio', this.matchSteps(g, stage, 'Indo para o estúdio', 'Gravando no estúdio', 'working', null));
+    return true;
+  }
+
+  private updateMatches(): void {
+    const t = this.t;
+    for (let i = this.matches.length - 1; i >= 0; i--) {
+      const g = this.matches[i];
+      if (!g.started) {
+        // Videogame começa com o primeiro que sentar; os outros entram jogando.
+        let arrivedN = 0;
+        for (const p of g.people) if (this.arrived(p, g.seats.get(p.id))) arrivedN++;
+        const ready = g.kind === 'game' ? arrivedN > 0 : arrivedN === g.people.length;
+        if (!ready) {
+          if (t - g.createdAt > MATCH_GATHER_TIMEOUT) this.endMatch(g);
+          continue;
+        }
+        g.started = true;
+        g.endAt = t + g.dur;
+        g.turnAt = t + range(this.rng, 3.5, 4.5);
+        g.nextAt = t + range(this.rng, 1, 2.5);
+        this.feedMatch(g);
+      }
+      if (t >= g.endAt) {
+        this.endMatch(g);
+        continue;
+      }
+      if (g.kind === 'pool') {
+        if (t < g.turnAt) continue;
+        const shooter = g.people[g.turn];
+        g.turn = (g.turn + 1) % g.people.length;
+        g.turnAt = t + range(this.rng, 3.5, 4.5);
+        if (shooter && this.rng() < 0.5 && t >= shooter.bubbleUntil) this.speak(shooter, this.dialogue.poolLine(shooter.rng), 'chat', CHAT_MS);
+        continue;
+      }
+      if (t >= g.nextAt) this.matchLine(g);
+    }
+  }
+
+  private matchLine(g: Match): void {
+    const t = this.t;
+    const n = g.people.length;
+    if (g.kind === 'podcast') {
+      const p = g.people[g.idx++ % n];
+      this.speak(p, this.dialogue.studioLine(p.rng), 'chat', CHAT_MS);
+      g.nextAt = t + range(this.rng, 3, 3.8);
+      return;
+    }
+    if (g.kind === 'record') {
+      const p = g.people[0];
+      this.speak(p, this.dialogue.studioLine(p.rng), 'work', WORK_MS);
+      g.nextAt = t + range(this.rng, 5, 7);
+      return;
+    }
+    g.nextAt = t + range(this.rng, 7, 12);
+    const p = g.people[Math.min(n - 1, Math.floor(this.rng() * n))];
+    if (!this.arrived(p, g.seats.get(p.id)) || t < p.bubbleUntil) return;
+    if (n > 1) this.speak(p, this.dialogue.gameLine(p.rng), 'chat', CHAT_MS);
+    else if (this.rng() < 0.5) this.speak(p, this.dialogue.gameLine(p.rng), 'think', THINK_MS);
+  }
+
+  private feedMatch(g: Match): void {
+    const names = g.people.map((p) => p.name);
+    const ids = g.people.map((p) => p.id);
+    if (g.kind === 'pool') this.feed('break', `${listPhrase(names, 2)} jogando sinuca`, ids);
+    else if (g.kind === 'game') this.feed('break', `${listPhrase(names, 3)} no videogame`, ids);
+    else if (g.kind === 'podcast') this.feed('meeting', `${listPhrase(names, 2)} gravando podcast no estúdio`, ids);
+    else this.feed('started', `${names[0]} gravando no estúdio`, ids);
+  }
+
+  // ─── Sala de servidores (rotina e incidentes) ──────────────────────────────
+
+  /**
+   * Rotina da infra: em pé num rack (pensando) ou no posto (digitando). O posto fica livre durante incidente.
+   * `check` = visita única por manutenção programada nova (fala sempre, rótulo da manutenção).
+   */
+  private planServer(a: Actor, check = false): boolean {
+    const free = this.incidents.length === 0;
+    const seatFirst = free && a.rng() < 0.4;
+    const spot = seatFirst
+      ? this.findSpot(a, ['nocSeat'], 1) ?? this.findSpot(a, ['rack'], 2)
+      : this.findSpot(a, ['rack'], 2) ?? (free ? this.findSpot(a, ['nocSeat'], 1) : null);
+    if (!spot) return false;
+    this.claim(a, spot);
+    const seated = spot.pose === 'sit';
+    this.setPlan(a, 'server', [
+      goSpot(spot, 'Indo para a sala de servidores', 'walking'),
+      act((x) => {
+        if ((check || x.rng() < 0.6) && this.t >= x.bubbleUntil) this.speak(x, this.serverRoomLine(x), 'think', THINK_MS);
+      }),
+      seated
+        ? stay(range(a.rng, 30, 60), 'sitType', check ? `Acompanhando manutenção: ${this.maintenanceLabel}` : 'Acompanhando os painéis', 'working')
+        : stay(range(a.rng, 20, 40), 'think', check ? `Acompanhando manutenção: ${this.maintenanceLabel}` : 'Verificando os servidores', 'working'),
+    ]);
+    return true;
+  }
+
+  /** Incidente > manutenção programada > rotina. */
+  private serverRoomLine(a: Actor): string {
+    if (this.incidents.length > 0) return this.dialogue.serverLine(this.incidents[0], a.rng);
+    if (this.maintenance.length > 0) return this.dialogue.maintenanceLine(this.maintenance[0], a.rng);
+    return this.dialogue.serverLine(null, a.rng);
+  }
+
+  /** Posto do monitoramento (rack se o posto estiver tomado); replaneja no mesmo lugar quando o tempo acaba. */
+  private planMonitor(a: Actor): boolean {
+    const spot = this.findSpot(a, ['nocSeat'], 0) ?? this.findSpot(a, ['rack'], 0);
+    if (!spot) return false;
+    this.claim(a, spot);
+    const seated = spot.pose === 'sit';
+    this.setPlan(a, 'monitor', [
+      goSpot(spot, 'Indo para a sala de servidores', 'walking'),
+      stay(range(a.rng, 60, 120), seated ? 'sitType' : 'think', `Monitorando: ${this.incidentLabel}`, 'working'),
+    ]);
+    return true;
+  }
+
+  private updateIncidents(): void {
+    if (this.incidents.length === 0) {
+      if (this.maintenanceCheck && this.t >= this.nextIncidentCheck) this.checkMaintenance();
+      return;
+    }
+    // Com incidente alguém fica no posto: a manutenção programada já está coberta.
+    this.maintenanceCheck = false;
+    const t = this.t;
+    const mon = this.monitor;
+    if (mon && mon.planKind === 'monitor' && t >= this.nextServerLineAt && t >= mon.bubbleUntil) {
+      const s = this.currentStep(mon);
+      if (s && s.k === 'stay') {
+        this.speak(mon, this.dialogue.serverLine(this.incidents[0], mon.rng), 'think', THINK_MS);
+        this.nextServerLineAt = t + range(mon.rng, 25, 45);
+      }
+    }
+    if (t < this.nextIncidentCheck) return;
+    this.nextIncidentCheck = t + INCIDENT_CHECK;
+    if (mon && this.inOffice(mon)) return;
+    this.monitor = null;
+    const best = this.bestInfra();
+    // Em reunião real (kickoff/geral) espera acabar; treinamento cede.
+    if (!best || (best.meeting && !best.meeting.training)) return;
+    this.monitor = best;
+    this.nextServerLineAt = t + range(best.rng, 6, 12);
+    this.feed('error', `${best.name} monitorando: ${this.incidentLabel}`, [best.id]);
+    if (this.canDrop(best)) {
+      this.interrupt(best);
+      this.decide(best);
+    }
+  }
+
+  /** Manutenção programada nova: o mais "infra" passa uma vez na sala de servidores, sem alarme nem posto fixo. */
+  private checkMaintenance(): void {
+    this.nextIncidentCheck = this.t + INCIDENT_CHECK;
+    const best = this.hasServers ? this.bestInfra() : null;
+    if (!best) {
+      this.maintenanceCheck = false;
+      return;
+    }
+    // Planejada, nada urgente: não tira ninguém de reunião, treinamento ou partida; tenta de novo depois.
+    if (best.meeting || best.match || !this.canDrop(best)) return;
+    this.maintenanceCheck = false;
+    this.interrupt(best);
+    if (this.planServer(best, true)) this.feed('started', `${best.name} acompanhando manutenção programada: ${this.maintenanceLabel}`, [best.id]);
+    else this.decide(best);
+  }
+
+  private bestInfra(): Actor | null {
+    let best: Actor | null = null;
+    let score = 0;
+    for (const a of this.actors) {
+      if (a.human || a.controlled || !this.inOffice(a) || a.infra <= score) continue;
+      best = a;
+      score = a.infra;
+    }
+    return best;
+  }
+
+  /** Dá para largar o que está fazendo e ir monitorar agora? Recado, banheiro e saída terminam antes. */
+  private canDrop(a: Actor): boolean {
+    if (a.meeting) return a.meeting.training;
+    const k = a.planKind;
+    return k !== 'errand' && k !== 'bathroom' && k !== 'leave' && k !== 'away' && k !== 'player' && k !== 'meeting';
+  }
+
+  // ─── Treinamento no auditório ──────────────────────────────────────────────
+
+  private updateTraining(): void {
+    const t = this.t;
+    if (this.nextTrainingAt < 0) {
+      this.nextTrainingAt = t + range(this.rng, 300, 600);
+      return;
+    }
+    if (t < this.nextTrainingAt) return;
+    this.nextTrainingAt = this.startTraining() ? Infinity : t + 30;
+  }
+
+  /** Supervisor livre apresenta no palco; 3–8 ociosos sentam na plateia. */
+  private startTraining(): boolean {
+    const sup = this.supervisor;
+    if (!sup || this.meeting || sup === this.monitor || sup.controlled) return false;
+    if (!this.present(sup) || sup.errands.length > 0 || sup.holdDeskUntil > this.t || !this.isFree(sup)) return false;
+    const cands = this.actors.filter((b) => this.canChat(b, sup));
+    if (cands.length < TRAINING_MIN_AUDIENCE) return false;
+    const stage = this.findSpot(sup, ['stage'], 0);
+    if (!stage) return false;
+    let seats = (this.spotsByKind.get('audience') ?? EMPTY_SPOTS).filter((s) => !s.agentId && !this.occ.has(s.id));
+    if (seats.some((s) => s.roomId === stage.roomId)) seats = seats.filter((s) => s.roomId === stage.roomId);
+    seats.sort((p, q) => Math.hypot(p.x - stage.x, p.z - stage.z) - Math.hypot(q.x - stage.x, q.z - stage.z));
+    const want = TRAINING_MIN_AUDIENCE + Math.floor(this.rng() * (TRAINING_MAX_AUDIENCE - TRAINING_MIN_AUDIENCE + 1));
+    const n = Math.min(want, cands.length, seats.length);
+    if (n < TRAINING_MIN_AUDIENCE) return false;
+    for (let i = cands.length - 1; i > 0; i--) {
+      const j = Math.floor(this.rng() * (i + 1));
+      const tmp = cands[i];
+      cands[i] = cands[j];
+      cands[j] = tmp;
+    }
+    const m: Meeting = {
+      title: 'Treinamento',
+      allHands: false,
+      training: true,
+      host: sup,
+      people: [],
+      seats: new Map(),
+      createdAt: this.t,
+      started: false,
+      ended: false,
+      endAt: Infinity,
+      nextAt: 0,
+      idx: 0,
+    };
+    this.meeting = m;
+    this.joinTraining(sup, m, stage, true);
+    for (let i = 0; i < n; i++) this.joinTraining(cands[i], m, seats[i], false);
+    this.feed('meeting', 'Treinamento no auditório', m.people.map((p) => p.id));
+    return true;
+  }
+
+  private joinTraining(p: Actor, m: Meeting, seat: Spot, host: boolean): void {
+    this.interrupt(p);
+    this.claim(p, seat);
+    p.meeting = m;
+    m.people.push(p);
+    m.seats.set(p.id, seat);
+    this.setPlan(p, 'meeting', [
+      goSpot(seat, host ? 'Indo para o auditório' : 'Indo para o treinamento', 'meeting'),
+      waitUntil(() => m.ended, TRAINING_TIME + TRAINING_GATHER_TIMEOUT + 60, host ? 'Conduzindo o treinamento' : 'No treinamento', 'meeting'),
+      act((x) => {
+        x.returnToDesk = true;
+      }),
+    ]);
   }
 
   // ─── Reunião (kickoff) ─────────────────────────────────────────────────────
 
   private onKickoff(leadId: string, memberIds: string[], title: string): void {
     this.feed('meeting', `Reunião: ${title}`, [leadId, ...memberIds.filter((m) => m !== leadId)]);
-    if (this.meeting || !this.meetingRoomId) return;
+    const prev = this.meeting;
+    // Kickoff vem de demanda real: o treinamento sintético cede a vez, mas só se o kickoff de fato acontecer.
+    if ((prev && !prev.training) || !this.meetingRoomId) return;
     const roomId = this.meetingRoomId;
     const people: Actor[] = [];
     const seen = new Set<string>();
@@ -1960,7 +2634,7 @@ export class OfficeSim {
       if (seen.has(id)) continue;
       seen.add(id);
       const p = this.byId.get(id);
-      if (p && !p.human && this.present(p) && !p.meeting) people.push(p);
+      if (p && !p.human && this.present(p) && (!p.meeting || p.meeting.training)) people.push(p);
     }
     if (people.length < 2) return;
     const lead = people[0].id === leadId ? people[0] : null;
@@ -1984,10 +2658,12 @@ export class OfficeSim {
       assigned.push([p, seat]);
     }
     if (assigned.length < 2) return;
+    if (prev) this.endMeeting(prev);
 
     const m: Meeting = {
       title,
       allHands: false,
+      training: false,
       host: lead && assigned.some(([p]) => p === lead) ? lead : null,
       people: [],
       seats: new Map(),
@@ -2109,9 +2785,10 @@ export class OfficeSim {
           break;
         }
       }
-      if (!ready && t - m.createdAt < (m.allHands ? ALL_HANDS_GATHER_TIMEOUT : MEETING_GATHER_TIMEOUT)) return;
+      const gather = m.allHands ? ALL_HANDS_GATHER_TIMEOUT : m.training ? TRAINING_GATHER_TIMEOUT : MEETING_GATHER_TIMEOUT;
+      if (!ready && t - m.createdAt < gather) return;
       m.started = true;
-      m.endAt = t + (m.allHands ? ALL_HANDS_MAX : MEETING_TIME);
+      m.endAt = t + (m.allHands ? ALL_HANDS_MAX : m.training ? TRAINING_TIME : MEETING_TIME);
       m.nextAt = t + 0.8;
     }
     if (t >= m.endAt) {
@@ -2119,6 +2796,11 @@ export class OfficeSim {
       return;
     }
     if (t < m.nextAt) return;
+    if (m.training) {
+      this.trainingLine(m);
+      m.nextAt = t + range(this.rng, 3.6, 4.6);
+      return;
+    }
     const n = m.people.length;
     for (let tries = 0; tries < n; tries++) {
       const p = m.people[m.idx % n];
@@ -2136,6 +2818,19 @@ export class OfficeSim {
     m.nextAt = t + range(this.rng, 3.6, 4.6);
   }
 
+  /** Quem apresenta fala 2 de cada 3 vezes; a plateia comenta de vez em quando. */
+  private trainingLine(m: Meeting): void {
+    const host = m.host;
+    if (host && m.idx++ % 3 !== 2 && this.arrived(host, m.seats.get(host.id))) {
+      this.speak(host, this.dialogue.trainingOpen(host.rng), 'work', MEETING_LINE_MS);
+      return;
+    }
+    const seated = m.people.filter((p) => p !== host && this.arrived(p, m.seats.get(p.id)));
+    if (seated.length === 0) return;
+    const p = seated[Math.min(seated.length - 1, Math.floor(this.rng() * seated.length))];
+    this.speak(p, this.dialogue.trainingMember(p.rng), 'work', MEETING_LINE_MS);
+  }
+
   private endMeeting(m: Meeting): void {
     if (m.ended) return;
     m.ended = true;
@@ -2145,6 +2840,7 @@ export class OfficeSim {
       p.returnToDesk = true;
     }
     if (this.meeting === m) this.meeting = null;
+    if (m.training) this.nextTrainingAt = this.t + range(this.rng, 600, 960);
   }
 
   private leaveMeeting(a: Actor): void {
@@ -2155,7 +2851,7 @@ export class OfficeSim {
     if (i >= 0) m.people.splice(i, 1);
     m.seats.delete(a.id);
     if (m.host === a) m.host = null;
-    if (!m.allHands && m.people.length < 2) this.endMeeting(m);
+    if (m.training ? !m.host || m.people.length < 2 : !m.allHands && m.people.length < 2) this.endMeeting(m);
   }
 
   // ─── Recados (delegação, entrega, escalonamento, relatório) ────────────────
@@ -2225,7 +2921,18 @@ export class OfficeSim {
   private isFree(a: Actor): boolean {
     if (!this.present(a) || a.convo || a.meeting) return false;
     const k = a.planKind;
-    return k === 'desk' || k === 'rest' || k === 'idle' || k === 'water' || k === 'printer';
+    return (
+      k === 'desk' ||
+      k === 'rest' ||
+      k === 'idle' ||
+      k === 'water' ||
+      k === 'printer' ||
+      k === 'pool' ||
+      k === 'game' ||
+      k === 'arcade' ||
+      k === 'server' ||
+      k === 'monitor'
+    );
   }
 
   private planErrand(a: Actor): boolean {
@@ -2508,6 +3215,7 @@ export class OfficeSim {
       a.energy = Math.max(0, a.energy - 0.004 * dt);
     }
     if (a.convo && a.convo.started) a.social = Math.max(0, a.social - 0.03 * dt);
+    else if (a.match && a.match.started && a.match.people.length > 1) a.social = Math.max(0, a.social - 0.03 * dt);
   }
 
   private resolveAnim(a: Actor): AnimState {
@@ -2524,6 +3232,13 @@ export class OfficeSim {
     if (m && m.started && s && s.k === 'stay') {
       if (m.host === a && !a.seated) return 'present';
       return t < a.speakUntil ? 'sitTalk' : a.seated ? 'sit' : 'idle';
+    }
+    const g = a.match;
+    if (g && g.started && s && s.k === 'stay') {
+      if (g.kind === 'pool') return g.people[g.turn] === a ? 'aim' : t < a.speakUntil ? 'standTalk' : 'idle';
+      if (g.kind === 'game') return 'game';
+      if (g.kind === 'record') return 'present';
+      return t < a.speakUntil ? 'sitTalk' : 'sit';
     }
     if (t < a.speakUntil) return a.seated ? 'sitTalk' : 'standTalk';
     if (s && s.k === 'stay' && s.desk) {
@@ -2572,7 +3287,8 @@ export class OfficeSim {
       p.activityLabel = a.overrideLabel !== null && t < a.overrideLabelUntil ? a.overrideLabel : a.label;
     }
     const w = a.work;
-    if ((c && c.started) || (a.meeting && a.meeting.started) || t < a.speakUntil) p.indicator = 'talking';
+    const g = a.match;
+    if ((c && c.started) || (a.meeting && a.meeting.started) || (g && g.started && g.people.length > 1) || t < a.speakUntil) p.indicator = 'talking';
     else if (w && w.error.length > 0) p.indicator = 'error';
     else if (w && w.waiting.length > 0) p.indicator = 'waiting';
     else if (w && w.doing.length > 0) p.indicator = 'working';
