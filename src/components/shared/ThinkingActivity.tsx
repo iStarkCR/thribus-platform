@@ -3,8 +3,9 @@
  * trás: a lista ao vivo dos passos (tool calls) que o colaborador executa.
  */
 import { useEffect, useState } from 'react';
-import { Loader2, ChevronDown, ChevronRight, ChevronLeft, Wrench, X, Copy, Check, Download, MessageCircleQuestion, ListChecks, UploadCloud } from 'lucide-react';
+import { Loader2, ChevronDown, ChevronRight, ChevronLeft, Wrench, X, Copy, Check, Download, MessageCircleQuestion, ListChecks, UploadCloud, Timer } from 'lucide-react';
 import { listRunEvents, subscribeRunEvents, type RunEvent } from '@/services/runEvents';
+import { formatElapsed, spanMs, useNow } from '@/lib/elapsed';
 import { CodeViewer } from '@/components/shared/CodeViewer';
 import { Markdown } from '@/components/shared/Markdown';
 
@@ -53,15 +54,34 @@ export function useReasoningView(): ReasoningView {
   return v;
 }
 
+/**
+ * Duração de cada passo: fim registrado (tool_result) − início. Sem fim: até o
+ * próximo passo começar; último passo ainda rodando (live): até agora.
+ */
+function stepDurations(events: RunEvent[], live: boolean, now: number): { ms: number | null; running: boolean }[] {
+  return events.map((e, i) => {
+    if (e.finishedAt) return { ms: spanMs(e.createdAt, e.finishedAt), running: false };
+    const next = events[i + 1];
+    if (next) return { ms: spanMs(e.createdAt, next.createdAt), running: false };
+    return live ? { ms: spanMs(e.createdAt, null, now), running: true } : { ms: null, running: false };
+  });
+}
+
 /** Linha de um passo — clicável quando tem input/resultado pra abrir o processo. */
-function StepRow({ e, onOpen }: { e: RunEvent; onOpen: () => void }) {
+function StepRow({ e, onOpen, dur }: { e: RunEvent; onOpen: () => void; dur?: { ms: number | null; running: boolean } }) {
   const openable = Boolean(e.input || e.result);
+  const took = dur?.ms != null ? formatElapsed(dur.ms) : '';
   const inner = (
     <>
       <Wrench size={11} className="mt-0.5 shrink-0 text-brand-bright/70" />
       <span className="font-semibold text-creme-mute shrink-0">{verbFor(e.label)}</span>
       {e.detail && <span className="text-creme-faint font-mono break-all">{e.detail}</span>}
-      {openable && <ChevronRight size={11} className="shrink-0 text-creme-faint/60 ml-auto self-center" />}
+      {took && (
+        <span className={`ml-auto shrink-0 self-center font-mono tabular-nums text-[10.5px] ${dur?.running ? 'text-brand-bright/80' : 'text-creme-faint/70'}`} title={dur?.running ? 'rodando' : 'tempo deste passo'}>
+          {took}
+        </span>
+      )}
+      {openable && <ChevronRight size={11} className={`shrink-0 text-creme-faint/60 self-center ${took ? '' : 'ml-auto'}`} />}
     </>
   );
   return openable ? (
@@ -94,7 +114,13 @@ export function StepDetailModal({ events, index, onIndex, onClose, onAct }: {
     <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-[85] p-4" onClick={onClose}>
       <div className="bg-surface-1 border border-default rounded-2xl w-full max-w-2xl max-h-[85vh] flex flex-col shadow-2xl overflow-hidden" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-default shrink-0">
-          <div className="text-[13.5px] font-semibold text-creme flex items-center gap-2 min-w-0"><Wrench size={14} className="text-brand-bright shrink-0" /> <span className="truncate">{verbFor(event.label)}</span> <span className="font-mono text-[11px] text-creme-faint shrink-0">{event.label}</span></div>
+          <div className="text-[13.5px] font-semibold text-creme flex items-center gap-2 min-w-0">
+            <Wrench size={14} className="text-brand-bright shrink-0" /> <span className="truncate">{verbFor(event.label)}</span> <span className="font-mono text-[11px] text-creme-faint shrink-0">{event.label}</span>
+            {(() => {
+              const ms = event.finishedAt ? spanMs(event.createdAt, event.finishedAt) : events[index + 1] ? spanMs(event.createdAt, events[index + 1].createdAt) : null;
+              return ms != null ? <span className="flex items-center gap-1 font-mono text-[11px] text-creme-faint shrink-0" title="tempo deste passo"><Timer size={11} /> {formatElapsed(ms)}</span> : null;
+            })()}
+          </div>
           <div className="flex items-center gap-1 shrink-0">
             {events.length > 1 && (
               <div className="flex items-center gap-0.5 mr-1 text-[11px] text-creme-faint">
@@ -165,8 +191,14 @@ const verbFor = (label: string | null) => (label && VERB[label]) || `usando ${la
 // `live`: enquanto a resposta ainda está sendo gerada, assina os run_events em
 // tempo real (mostra "Executando… rodando X" atualizando) — pra ver o que o
 // colaborador consulta NO MEIO da resposta. Concluída, vira estática.
-export function MessageSteps({ refId, className, onAct, live }: { refId?: string | null; className?: string; onAct?: OnStepAct; live?: boolean }) {
+// `durationMs`: quanto o pedido levou no total (concluído). `startedAt`: início da
+// execução, pro cronômetro ao vivo enquanto roda.
+export function MessageSteps({ refId, className, onAct, live, durationMs, startedAt }: {
+  refId?: string | null; className?: string; onAct?: OnStepAct; live?: boolean;
+  durationMs?: number | null; startedAt?: string | null;
+}) {
   const view = useReasoningView();
+  const now = useNow(Boolean(live));
   const [events, setEvents] = useState<RunEvent[]>([]);
   const [open, setOpen] = useState(view === 'detalhado');
   const [detailIdx, setDetailIdx] = useState<number | null>(null);
@@ -184,10 +216,21 @@ export function MessageSteps({ refId, className, onAct, live }: { refId?: string
     return () => { on = false; };
   }, [refId, live]);
 
-  if (view === 'normal' || !events.length) return null;
+  if (view === 'normal') return null;
+  const total = live ? spanMs(startedAt, null, now) : durationMs ?? null;
+  const totalLabel = total != null ? formatElapsed(total) : '';
+  if (!events.length) {
+    // Sem passos (resposta direta): ainda mostra quanto levou.
+    return !live && totalLabel ? (
+      <div className={`${className ?? 'mt-1.5'} flex items-center gap-1 text-[11px] text-creme-faint`} title="tempo de processamento do pedido">
+        <Timer size={11} /> levou {totalLabel}
+      </div>
+    ) : null;
+  }
 
   const latest = events[events.length - 1];
   const latestLabel = `${verbFor(latest.label)}${latest.detail ? ` ${latest.detail}` : ''}`;
+  const durs = stepDurations(events, Boolean(live), now);
 
   return (
     <div className={className ?? 'mt-1.5'}>
@@ -197,11 +240,12 @@ export function MessageSteps({ refId, className, onAct, live }: { refId?: string
       >
         {live ? <Loader2 size={12} className="animate-spin shrink-0" /> : open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
         <span>{live ? 'Executando' : 'Executado'} {events.length} {events.length === 1 ? 'passo' : 'passos'}</span>
+        {totalLabel && <span className="font-mono tabular-nums" title={live ? 'rodando há' : 'tempo total do pedido'}>· {live ? '' : 'levou '}{totalLabel}</span>}
         {live && <span className="text-creme-faint font-normal truncate max-w-[280px]">· {latestLabel}</span>}
       </button>
       {open && (
         <div className="mt-1 ml-1 border-l border-default pl-3 space-y-0.5">
-          {events.map((e, i) => <StepRow key={e.id} e={e} onOpen={() => setDetailIdx(i)} />)}
+          {events.map((e, i) => <StepRow key={e.id} e={e} dur={durs[i]} onOpen={() => setDetailIdx(i)} />)}
         </div>
       )}
       {detailIdx != null && <StepDetailModal events={events} index={detailIdx} onIndex={setDetailIdx} onAct={onAct} onClose={() => setDetailIdx(null)} />}
@@ -209,8 +253,13 @@ export function MessageSteps({ refId, className, onAct, live }: { refId?: string
   );
 }
 
-export function ThinkingActivity({ agentName, refId, onAct }: { agentName: string; refId?: string | null; onAct?: OnStepAct }) {
+// `queuedAt`: quando a msg entrou (created_at) · `startedAt`: quando a ponte pegou.
+// Sem startedAt = ainda na fila → mostra "na fila · Xs"; depois, "· 1min 12s" rodando.
+export function ThinkingActivity({ agentName, refId, onAct, queuedAt, startedAt }: {
+  agentName: string; refId?: string | null; onAct?: OnStepAct; queuedAt?: string | null; startedAt?: string | null;
+}) {
   const view = useReasoningView();
+  const now = useNow(true);
   const [events, setEvents] = useState<RunEvent[]>([]);
   const [open, setOpen] = useState(view === 'detalhado');
   const [detailIdx, setDetailIdx] = useState<number | null>(null);
@@ -232,6 +281,9 @@ export function ThinkingActivity({ agentName, refId, onAct }: { agentName: strin
   const hasSteps = view !== 'normal' && events.length > 0;
   const latest = hasSteps ? events[events.length - 1] : null;
   const status = latest ? `${verbFor(latest.label)}${latest.detail ? ` ${latest.detail}` : ''}` : 'pensando';
+  const inQueue = !startedAt && Boolean(queuedAt);
+  const clock = formatElapsed(startedAt ? spanMs(startedAt, null, now) : spanMs(queuedAt, null, now));
+  const durs = stepDurations(events, true, now);
 
   return (
     <div className="flex gap-2.5">
@@ -243,7 +295,12 @@ export function ThinkingActivity({ agentName, refId, onAct }: { agentName: strin
           {hasSteps
             ? <Loader2 size={15} className="animate-spin shrink-0" />
             : <span className="flex items-center gap-1 shrink-0"><span className="typing-dot" /><span className="typing-dot" style={{ animationDelay: '.16s' }} /><span className="typing-dot" style={{ animationDelay: '.32s' }} /></span>}
-          <span className="truncate">{agentName} está <span className="text-creme-dim">{status}</span>…</span>
+          <span className="truncate">{inQueue ? <>Na fila do {agentName}…</> : <>{agentName} está <span className="text-creme-dim">{status}</span>…</>}</span>
+          {clock && (
+            <span className="shrink-0 inline-flex items-center gap-1 font-mono tabular-nums text-[12px] text-creme-faint" title={inQueue ? 'esperando na fila' : 'tempo de execução'}>
+              <Timer size={12} /> {clock}
+            </span>
+          )}
           {hasSteps && (
             <button
               onClick={() => setOpen((o) => !o)}
@@ -257,7 +314,7 @@ export function ThinkingActivity({ agentName, refId, onAct }: { agentName: strin
         </div>
         {open && events.length > 0 && (
           <div className="mt-1.5 rounded-lg border border-default bg-surface-1 p-2 space-y-0.5 max-h-52 overflow-y-auto">
-            {events.map((e, i) => <StepRow key={e.id} e={e} onOpen={() => setDetailIdx(i)} />)}
+            {events.map((e, i) => <StepRow key={e.id} e={e} dur={durs[i]} onOpen={() => setDetailIdx(i)} />)}
           </div>
         )}
       </div>

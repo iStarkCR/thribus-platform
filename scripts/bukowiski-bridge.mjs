@@ -18,7 +18,11 @@
  *     # opcionais:
  *     export BRIDGE_MODEL="claude-opus-4-7"
  *     export BRIDGE_POLL_MS="3000"
- *     export BRIDGE_TIMEOUT_MS="180000"
+ *     export BRIDGE_IDLE_TIMEOUT_MS="900000"   # mata só se ficar 15min SEM atividade
+ *     export BRIDGE_CHAT_MAX_MS="3600000"      # teto absoluto do chat (60min)
+ *     export BRIDGE_DEMAND_MAX_MS="7200000"    # teto das demandas (2h; por demanda: max_minutes)
+ *     export BRIDGE_CHAT_CONCURRENCY="4"       # conversas em paralelo
+ *     export BRIDGE_DEMAND_CONCURRENCY="2"     # demandas em paralelo (pool separado do chat)
  *     # A ponte atende SÓ o time interno (acesso total). Clientes vão pela API.
  *     # Marcador do time (default já correto):
  *     #   export BRIDGE_TEAM_CLIENT="Thribus Tech (Interno)"
@@ -35,7 +39,7 @@
 
 import { createClient } from '@supabase/supabase-js';
 import { initMemory, recall, saveFacts, memoryReady, listAllFacts, applyOp } from './memory.mjs';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { readFileSync, mkdirSync, writeFileSync, readdirSync, existsSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -68,9 +72,20 @@ const cliEffort = (e) => (e === 'ultra' ? 'max' : e);
 // os ignora pra que um cliente nunca execute nada na sua máquina.
 const TEAM_CLIENT = process.env.BRIDGE_TEAM_CLIENT || 'Thribus Tech (Interno)';
 const POLL_MS = Number(process.env.BRIDGE_POLL_MS || 3000);
-const TIMEOUT_MS = Number(process.env.BRIDGE_TIMEOUT_MS || 900_000); // chat: 15min (processos longos — o paralelismo por raia evita travar a fila)
-const DEMAND_TIMEOUT_MS = Number(process.env.BRIDGE_DEMAND_TIMEOUT_MS || 1_500_000); // demandas: 25min (tarefas longas: relatórios, etc.)
+// Chat tem poller próprio e rápido (independe do loop pesado: memória, rotinas,
+// skills) — a mensagem é pega em ~1s em vez de esperar o ciclo inteiro.
+const CHAT_POLL_MS = Number(process.env.BRIDGE_CHAT_POLL_MS || 1000);
+// Timeout por INATIVIDADE, não por relógio de parede: antes o claude era morto
+// aos 15min mesmo trabalhando (gerando passos). Agora só morre se ficar
+// IDLE_TIMEOUT_MS sem emitir nenhum evento (travou de verdade) — o teto absoluto
+// é só rede de segurança. Idle > 10min porque um Bash pode rodar até 10min calado.
+const IDLE_TIMEOUT_MS = Number(process.env.BRIDGE_IDLE_TIMEOUT_MS || 900_000); // 15min sem atividade
+const TIMEOUT_MS = Number(process.env.BRIDGE_CHAT_MAX_MS || 3_600_000); // chat: teto absoluto 60min
+const DEMAND_TIMEOUT_MS = Number(process.env.BRIDGE_DEMAND_MAX_MS || 7_200_000); // demandas: teto 2h (override por demanda: max_minutes)
 const DEMAND_AUTO_RETRY = Number(process.env.BRIDGE_DEMAND_AUTO_RETRY ?? 1); // re-tenta N vezes antes de marcar 'error'
+// Mensagem interrompida por restart da ponte volta pra fila se for recente; mais
+// velha que isso vira erro com "Reenviar" (não executa ação velha sozinha).
+const RECOVER_WINDOW_MS = Number(process.env.BRIDGE_RECOVER_WINDOW_MS || 1_800_000); // 30min
 // Unificação de cérebro (Caminho A): SÓ as conversas do Bukowiski rodam no cwd do
 // daemon, pra compartilharem a sessão Claude (--resume) entre WhatsApp/Telegram/
 // painel. Os outros 14 colaboradores seguem no cwd neutro do bridge (senão o
@@ -85,10 +100,29 @@ const HISTORY = 20; // últimas N msgs do thread como contexto
 const CONTEXT_WINDOW = Number(process.env.BRIDGE_CONTEXT_WINDOW || 1_000_000);
 const CONTEXT_RESET_TOKENS = Math.round(CONTEXT_WINDOW * Number(process.env.BRIDGE_CONTEXT_RESET_PCT || 0.70));
 
+// Log com data/hora (fuso Brasil). Sem isso o log não dizia QUANDO a ponte caiu
+// ou reiniciou — impossível correlacionar queda com reboot/deploy.
+for (const m of ['log', 'error', 'warn']) {
+  const orig = console[m].bind(console);
+  console[m] = (...a) => orig(new Date().toLocaleString('sv-SE', { timeZone: 'America/Sao_Paulo' }), ...a);
+}
+
 if (!URL || !KEY) {
   console.error('Faltam SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY. Veja o cabeçalho do arquivo.');
   process.exit(1);
 }
+if (process.env.BRIDGE_TIMEOUT_MS) {
+  console.warn(`[config] BRIDGE_TIMEOUT_MS=${process.env.BRIDGE_TIMEOUT_MS} ignorado — agora é BRIDGE_IDLE_TIMEOUT_MS (inatividade) + BRIDGE_CHAT_MAX_MS (teto)`);
+}
+
+// Impede o Mac de dormir por ociosidade enquanto a ponte estiver viva: dormir
+// congela o claude no meio da execução e a conexão cai (sessão "morre").
+// caffeinate -i -w <pid> solta sozinho quando a ponte sai.
+try {
+  const caf = spawn('caffeinate', ['-i', '-w', String(process.pid)], { stdio: 'ignore' });
+  caf.on('error', () => { /* fora do macOS: ignora */ });
+  caf.unref();
+} catch { /* noop */ }
 
 const sb = createClient(URL, KEY, { auth: { persistSession: false } });
 
@@ -128,24 +162,38 @@ const stickyByCortexSession = new Map();
 // conversa fica serial na sua raia, pra não corromper a sessão Claude (--resume +
 // claude_session_id). Antes a ponte era 100% serial — 1 msg longa travava o painel
 // inteiro. Agora uma tarefa de 10min numa conversa não bloqueia as outras.
-const MAX_CONCURRENCY = Number(process.env.BRIDGE_MAX_CONCURRENCY || 3);
-let _slots = MAX_CONCURRENCY;
-const _waiters = [];
-function _acquire() {
-  if (_slots > 0) { _slots--; return Promise.resolve(); }
-  return new Promise((res) => _waiters.push(res));
+// Pools SEPARADOS: antes chat e demandas dividiam 3 vagas — 3 demandas longas
+// rodando = chat parado na fila ("demorazinha"). Agora demanda nunca rouba vaga
+// do chat. Raia (lane) = serial por conversa/demanda; pool = paralelismo global.
+function makePool(size) {
+  let slots = size;
+  const waiters = [];
+  return {
+    size,
+    get busy() { return size - slots; },
+    get queued() { return waiters.length; },
+    acquire() {
+      if (slots > 0) { slots--; return Promise.resolve(); }
+      return new Promise((res) => waiters.push(res));
+    },
+    release() {
+      slots++;
+      const next = waiters.shift();
+      if (next) { slots--; next(); }
+    },
+  };
 }
-function _release() {
-  _slots++;
-  const next = _waiters.shift();
-  if (next) { _slots--; next(); }
-}
+const CHAT_POOL = makePool(Number(process.env.BRIDGE_CHAT_CONCURRENCY || process.env.BRIDGE_MAX_CONCURRENCY || 4));
+const DEMAND_POOL = makePool(Number(process.env.BRIDGE_DEMAND_CONCURRENCY || 2));
 const _laneTails = new Map();
-function runOnLane(laneKey, fn) {
+function runOnLane(laneKey, fn, pool = laneKey.startsWith('demand:') ? DEMAND_POOL : CHAT_POOL) {
   const prev = _laneTails.get(laneKey) || Promise.resolve();
-  const tail = prev.then(async () => {
-    await _acquire();
-    try { return await fn(); } finally { _release(); }
+  // .catch antes do .then: se a tarefa ANTERIOR da raia falhou, esta roda mesmo
+  // assim. Sem isso a falha cascateava — a msg seguinte na fila "herdava" o erro
+  // (ex.: timeout) sem nem executar.
+  const tail = prev.catch(() => {}).then(async () => {
+    await pool.acquire();
+    try { return await fn(); } finally { pool.release(); }
   });
   _laneTails.set(laneKey, tail);
   tail.catch(() => {}).finally(() => { if (_laneTails.get(laneKey) === tail) _laneTails.delete(laneKey); });
@@ -153,11 +201,14 @@ function runOnLane(laneKey, fn) {
 }
 // Claim atômico: marca o item como em-processamento; só 1 poll ganha a corrida
 // (evita processar a mesma msg/demanda 2x agora que os ticks não são mais serial).
-async function claimRow(table, id, fromStatus, toStatus) {
-  const { data } = await sb.from(table).update({ status: toStatus })
+async function claimRow(table, id, fromStatus, toStatus, extra = {}) {
+  const { data } = await sb.from(table).update({ status: toStatus, ...extra })
     .eq('id', id).eq('status', fromStatus).select('id');
   return !!(data && data.length);
 }
+// Mensagens/demandas em execução AGORA (pro shutdown limpo re-enfileirar).
+// claimed = reivindicada mas ainda esperando raia/pool (não começou).
+const inflight = { chat: new Set(), demand: new Set(), claimed: new Set() };
 
 // Lê a config do painel (modelo + esforço + teto). Cacheia 15s pra não consultar
 // o banco a cada poll. Em erro, mantém o último valor conhecido.
@@ -328,22 +379,45 @@ async function recordUsage({ userId, agentId, kind, refId, sessionId, usage, rou
 
 // Grava um passo ("o que ele está fazendo") pro painel mostrar ao vivo + o
 // input completo (pra abrir e ver o processo).
+// Insert do passo em voo por tool_use_id: o resultado de um tool rápido pode
+// chegar antes do insert terminar — o update do fim do passo espera o insert.
+const _stepInserts = new Map();
 async function recordRunEvent({ userId, scope, refId, seq, label, detail, input, toolUseId }) {
-  try {
-    await sb.from('run_events').insert({
-      user_id: userId ?? null, scope, ref_id: refId, seq,
-      kind: 'tool', label: label || null, detail: detail || null,
-      input: input || null, tool_use_id: toolUseId || null,
-    });
-  } catch { /* best-effort: nunca atrapalha a execução */ }
+  const p = (async () => {
+    try {
+      await sb.from('run_events').insert({
+        user_id: userId ?? null, scope, ref_id: refId, seq,
+        kind: 'tool', label: label || null, detail: detail || null,
+        input: input || null, tool_use_id: toolUseId || null,
+      });
+    } catch { /* best-effort: nunca atrapalha a execução */ }
+  })();
+  if (toolUseId) {
+    _stepInserts.set(toolUseId, p);
+    p.finally(() => setTimeout(() => _stepInserts.delete(toolUseId), 60_000));
+  }
+  return p;
 }
 
-// Anexa o resultado (saída) de um tool ao passo correspondente (pelo tool_use_id).
-async function recordRunEventResult(refId, toolUseId, result) {
-  if (!toolUseId || !result) return;
+// Próximo seq livre do ref: uma msg retomada, uma demanda re-executada ou uma
+// resposta no thread reusam o mesmo ref_id — começar do 0 embaralhava as execuções.
+async function nextStepSeq(refId) {
   try {
-    await sb.from('run_events').update({ result: String(result).slice(0, 4000) })
-      .eq('ref_id', refId).eq('tool_use_id', toolUseId);
+    const { data } = await sb.from('run_events').select('seq').eq('ref_id', refId)
+      .order('seq', { ascending: false }).limit(1);
+    return data?.length ? Number(data[0].seq) + 1 : 0;
+  } catch { return 0; }
+}
+
+// Anexa o resultado (saída) de um tool ao passo correspondente (pelo tool_use_id)
+// + carimba o fim do passo (duração = finished_at - created_at no painel).
+async function recordRunEventResult(refId, toolUseId, result) {
+  if (!toolUseId) return;
+  const patch = { finished_at: new Date().toISOString() };
+  await _stepInserts.get(toolUseId)?.catch(() => {});
+  if (result) patch.result = String(result).slice(0, 4000);
+  try {
+    await sb.from('run_events').update(patch).eq('ref_id', refId).eq('tool_use_id', toolUseId);
   } catch { /* best-effort */ }
 }
 
@@ -377,6 +451,50 @@ function attachNote(files) {
   return `\n\n[O Charles ANEXOU ${files.length} arquivo(s) nesta mensagem (caminhos locais no Mac). ` +
     `LEIA-OS pra responder — não chute: use a tool Read pra imagens, PDFs e textos; pra vídeo, use a skill ` +
     `de análise de vídeo (ou Higgsfield). Arquivos:\n${lines}\n]`;
+}
+
+// ─── Anti-promessa ───────────────────────────────────────────────────────────
+// Detecta resposta que só PROMETE ação futura sem executar ("já te retorno", "vou
+// verificar", "deixa eu conferir"). Portado do worker da Bianca
+// (thribus-agents/worker/src/agent/loop.ts) — precedente testado em produção.
+// Usado só pro Bukowiski: se ele prometeu SEM usar tool nem despachar demanda, a
+// ponte força execução real (ver guarda em processMessage).
+const PROMISE_PATTERNS = [
+  /\bvou\s+(verificar|consultar|buscar|listar|realizar|fazer|chamar|acessar|pesquisar|conferir|cadastrar|criar|processar|enviar|abrir|gerar|providenciar|preparar|montar|analisar|checar|olhar|rodar|executar|levantar|puxar|apurar|investigar|resolver|tratar|cuidar|organizar|revisar|ajustar|configurar|implementar)\b/i,
+  /\bum\s+momento\b/i,
+  /\baguarde\b/i,
+  /\b(estou|vou\s+estar|ja\s+estou|já\s+estou)\s+(verificando|consultando|buscando|processando|listando|realizando|cadastrando|preparando|gerando|montando|analisando|apurando|investigando)\b/i,
+  /^\s*(verificando|consultando|buscando|processando|listando|realizando|cadastrando|preparando|gerando|montando|analisando|validando|conferindo|apurando|investigando)\s+\w+/im,
+  /\bj[aá]\s+(te\s+)?(retorno|volto|aviso|trago|respondo|dou\s+retorno|dou\s+um\s+retorno)\b/i,
+  /\b(te\s+)?(retorno|volto|aviso|trago\s+isso|dou\s+retorno)\s+(em\s+)?(breve|logo|já|ja|instantes?|minutos?|segundos?)\b/i,
+  /\b(s[oó]\s+um\s+(instante|segundo|minuto|momento|momentinho))\b/i,
+  /\b(deixa|deixe)[-\s]+(eu\s+|me\s+)?(conferir|verificar|consultar|checar|ver|olhar|buscar|pesquisar|analisar|validar|dar\s+uma\s+olhada|apurar|investigar|levantar|puxar)\b/i,
+  /\bum\s+(instante|instantinho|segund(o|inho)|minut(o|inho)|moment(o|inho|[aã]o))\b/i,
+  /\b(fico|vou\s+ficar)\s+(de\s+)?(olho|verificando|acompanhando)\b/i,
+  /\b(deixa|pode\s+deixar)\s+comigo\b/i,
+  /\bassim\s+que\s+(eu\s+)?(terminar|tiver|souber|descobrir|finalizar)\b.*\b(te\s+)?(aviso|retorno|falo|mando)\b/i,
+];
+
+// A mensagem está PEDINDO um dado ao Charles (precisa de input pra agir)? Então não
+// é promessa vazia — não force execução (ele legitimamente não tem como seguir ainda).
+const ASKS_FOR_INFO_PATTERNS = [
+  /\bpreciso\s+(do|da|de|dos|das|saber|que|confirmar)\b/i,
+  /\b(pode|poderia|consegue|voc[eê])\s+me\s+(passar|informar|confirmar|dizer|enviar|mandar|repetir|falar)\b/i,
+  /\b(me\s+(passa|passe|informa|informe|confirma|confirme|diz|diga|envia|envie|manda|mande))\b/i,
+  /\bqual\s+(o|a|seu|sua|[ée]|seria|dos|das)\b/i,
+  /\b(voc[eê]\s+)?(quer|prefere|autoriza|confirma)\s+que\s+eu\b/i,
+  /\?\s*$/,
+];
+
+function asksForInfo(text) {
+  return ASKS_FOR_INFO_PATTERNS.some((p) => p.test(text));
+}
+
+function looksLikePromise(text) {
+  const t = String(text || '').trim();
+  if (!t) return false;
+  if (asksForInfo(t)) return false; // pediu dado ao Charles → não é promessa vazia
+  return PROMISE_PATTERNS.some((p) => p.test(t));
 }
 
 const BUKOWISKI_ID = 'bukowiski-thribus';
@@ -463,8 +581,9 @@ const GUARD =
   'DESPACHO (só você, supervisor): quando o Charles pedir pra CRIAR/DESPACHAR tarefas pro time ' +
   '("manda o Atlas fazer X", "cria uma demanda pra Y", "quebra isso e distribui pro time"), emita um ' +
   'bloco ```demands com array JSON: [{"title":"…","description":"…","agent":"<id ou nome do colaborador>",' +
-  '"project":"opcional"}]. A ponte cria cada uma na fila de demandas e o colaborador certo executa. ' +
-  'Confirme em 1 frase o que despachou. NÃO use isso pra tarefa que você mesmo já resolveu na conversa.\n\n' +
+  '"project":"opcional"}]. A ponte cria cada uma na fila de demandas e o colaborador certo executa; o ' +
+  'resultado de cada uma VOLTA AUTOMATICAMENTE nesta conversa quando terminar (e entra no seu contexto no ' +
+  'turno seguinte). Confirme em 1 frase o que despachou. NÃO use isso pra tarefa que você mesmo já resolveu na conversa.\n\n' +
   'EFICIÊNCIA DE CONTEXTO (importante): a sessão é mantida entre turnos e TUDO que você lê fica na memória e ' +
   'pesa nos próximos turnos. Ao consultar banco/IXC/arquivos: NUNCA traga tabela inteira nem dump gigante pro ' +
   'contexto. Use queries com LIMIT e filtros, SELECT só das colunas necessárias, e prefira AGREGAR/CONTAR a ' +
@@ -565,6 +684,26 @@ function extractResult(content) {
   return '';
 }
 
+// Mata o claude E a árvore dele (Bash/scripts que ele disparou). Só matar o pai
+// deixava os filhos órfãos rodando no Mac depois de um timeout/Parar. Coleta a
+// árvore inteira ANTES de matar (morto o pai, os netos mudam de pai e somem do pgrep).
+function descendantsOf(pid) {
+  const out = [];
+  try {
+    const kids = execFileSync('pgrep', ['-P', String(pid)], { encoding: 'utf8' }).split('\n').filter(Boolean).map(Number);
+    for (const k of kids) out.push(k, ...descendantsOf(k));
+  } catch { /* sem filhos */ }
+  return out;
+}
+// claudes vivos agora — o shutdown limpo mata todos (e a árvore de cada um).
+const activeChildren = new Set();
+function killTree(child) {
+  if (!child?.pid) return;
+  const tree = descendantsOf(child.pid);
+  try { child.kill('SIGKILL'); } catch { /* já morreu */ }
+  for (const p of tree) { try { process.kill(p, 'SIGKILL'); } catch { /* já morreu */ } }
+}
+
 // Converte o evento 'result' (stream-json) em { text, usage, isError }.
 function parseResultEvent(evt) {
   const u = evt.usage || {};
@@ -589,9 +728,13 @@ function parseResultEvent(evt) {
 
 // Roda o claude em stream-json: emite cada tool call via opts.onEvent (pro painel
 // mostrar "o que ele está fazendo") e devolve { text, usage } do evento 'result'.
-// opts: { timeoutMs, model, effort, maxBudgetUsd, onEvent }.
+// opts: { timeoutMs, idleMs, model, effort, maxBudgetUsd, onEvent, onSession }.
+// Timeout: morre se ficar `idleMs` sem NENHUM evento (travado) ou passar do teto
+// absoluto `timeoutMs`. O erro carrega { code:'ETIMEOUT', kind, partial } pra
+// quem chamou não re-executar do zero nem perder o que já foi escrito.
 function runClaude(prompt, opts = {}) {
   const timeoutMs = opts.timeoutMs || TIMEOUT_MS;
+  const idleMs = opts.idleMs || IDLE_TIMEOUT_MS;
   const model = opts.model || BRAIN.model;
   return new Promise((resolve, reject) => {
     // time interno → acesso total; gates ficam por conta da persona do agente
@@ -631,20 +774,40 @@ function runClaude(prompt, opts = {}) {
     // ~/.claude/hooks/lib/cc-mirror.mjs (guard CC_MIRROR_SKIP).
     env.CC_MIRROR_SKIP = '1';
     const child = spawn('claude', args, { stdio: ['ignore', 'pipe', 'pipe'], env, cwd: opts.cwd || undefined });
+    activeChildren.add(child);
+    child.on('exit', () => activeChildren.delete(child));
     if (opts.onSpawn) { try { opts.onSpawn(child); } catch { /* noop */ } }
     let buf = '';
     let err = '';
     let result = null;
     let streamedText = ''; // texto acumulado dos deltas (streaming ao vivo)
     let pendingBreak = false; // houve tool entre rajadas de texto → quebra de parágrafo
+    let usedTools = false; // o turno executou ao menos uma tool? (guarda anti-promessa)
     // Uso da ÚLTIMA mensagem do assistant — reflete a janela de contexto real do
     // último turno (input+cache da chamada final), ao contrário do uso do evento
     // 'result', que SOMA todos os round-trips de tool calls e infla o número.
     let lastAssistantUsage = null;
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      reject(new Error(`timeout ${timeoutMs}ms`));
-    }, timeoutMs);
+    const startedAt = Date.now();
+    let lastActivity = startedAt;
+    let sessionAnnounced = false;
+    const timeoutErr = (kind) => {
+      const mins = Math.round((kind === 'idle' ? idleMs : timeoutMs) / 60000);
+      const e = new Error(kind === 'idle'
+        ? `sem atividade há ${mins}min (travou) — execução interrompida`
+        : `passou do teto de ${mins}min — execução interrompida`);
+      e.code = 'ETIMEOUT';
+      e.kind = kind;
+      e.partial = streamedText;
+      return e;
+    };
+    const timer = setInterval(() => {
+      const now = Date.now();
+      const kind = now - startedAt > timeoutMs ? 'max' : now - lastActivity > idleMs ? 'idle' : null;
+      if (!kind) return;
+      clearInterval(timer);
+      killTree(child);
+      reject(timeoutErr(kind));
+    }, 15_000);
 
     // cada linha do stdout é um evento NDJSON do stream-json
     const handleLine = (line) => {
@@ -652,6 +815,12 @@ function runClaude(prompt, opts = {}) {
       if (!s) return;
       let evt;
       try { evt = JSON.parse(s); } catch { return; }
+      // id da sessão do claude sai no 1º evento (init): avisa JÁ — se a ponte cair
+      // no meio, a re-execução retoma ESTA sessão (com o que já foi feito).
+      if (!sessionAnnounced && evt.session_id && opts.onSession) {
+        sessionAnnounced = true;
+        try { opts.onSession(evt.session_id); } catch { /* noop */ }
+      }
       // Delta de texto (--include-partial-messages) → acumula e emite pro painel.
       if (evt.type === 'stream_event' && evt.event?.type === 'content_block_delta' && evt.event.delta?.type === 'text_delta') {
         // Nova rajada de texto após uma tool → começa em parágrafo novo. Sem isso a
@@ -669,6 +838,7 @@ function runClaude(prompt, opts = {}) {
         for (const b of evt.message.content) {
           if (b && b.type === 'tool_use') {
             pendingBreak = true; // próxima rajada de texto começa em parágrafo novo
+            usedTools = true;
             if (opts.onEvent) {
               try { opts.onEvent({ kind: 'tool', toolUseId: b.id, label: b.name || 'tool', detail: summarizeToolInput(b.input), input: fullInput(b.input) }); }
               catch { /* nunca derruba o parse */ }
@@ -688,6 +858,7 @@ function runClaude(prompt, opts = {}) {
     };
 
     child.stdout.on('data', (d) => {
+      lastActivity = Date.now();
       buf += d;
       let nl;
       while ((nl = buf.indexOf('\n')) >= 0) {
@@ -695,10 +866,10 @@ function runClaude(prompt, opts = {}) {
         buf = buf.slice(nl + 1);
       }
     });
-    child.stderr.on('data', (d) => (err += d));
-    child.on('error', (e) => { clearTimeout(timer); reject(e); });
+    child.stderr.on('data', (d) => { lastActivity = Date.now(); err += d; });
+    child.on('error', (e) => { clearInterval(timer); reject(e); });
     child.on('close', (code) => {
-      clearTimeout(timer);
+      clearInterval(timer);
       if (buf.trim()) handleLine(buf); // última linha sem \n final
       if (result) {
         if (result.isError) reject(new Error(result.text || 'claude retornou erro'));
@@ -707,7 +878,7 @@ function runClaude(prompt, opts = {}) {
           const contextTokens = lu
             ? (lu.input_tokens || 0) + (lu.cache_creation_input_tokens || 0) + (lu.cache_read_input_tokens || 0) + (lu.output_tokens || 0)
             : null;
-          resolve({ text: result.text || streamedText, usage: result.usage, sessionId: result.sessionId, contextTokens });
+          resolve({ text: result.text || streamedText, usage: result.usage, sessionId: result.sessionId, contextTokens, usedTools });
         }
         return;
       }
@@ -718,7 +889,77 @@ function runClaude(prompt, opts = {}) {
 }
 
 async function processMessage(msg) {
-  await sb.from('collaborator_messages').update({ status: 'processing' }).eq('id', msg.id);
+  const startedAt = Date.now();
+  inflight.claimed.delete(msg.id);
+  inflight.chat.add(msg.id);
+  try {
+    return await processMessageInner(msg, startedAt);
+  } finally {
+    inflight.chat.delete(msg.id);
+  }
+}
+
+// Carimba o fim da execução na msg do usuário (o painel mostra "levou 3min 12s").
+// Nunca lança: o builder do PostgREST só tem then() (sem .catch) e é lazy — por
+// isso o await fica aqui dentro, e falha de rede só vai pro log.
+async function stampFinished(msgId, startedAt, patch = {}) {
+  const now = Date.now();
+  try {
+    const { error } = await sb.from('collaborator_messages')
+      .update({ ...patch, finished_at: new Date(now).toISOString(), duration_ms: now - startedAt })
+      .eq('id', msgId);
+    if (error) console.error(`[stamp] msg ${msgId}:`, error.message);
+  } catch (e) { console.error(`[stamp] msg ${msgId}:`, e.message); }
+}
+
+// Resultados de demandas despachadas DESTA conversa que voltaram (callback) e o
+// modelo ainda não viu — entram como contexto no próximo turno, pra conversa
+// continuar em cima do que a demanda entregou. Só marca como consumido DEPOIS que
+// o turno deu certo (markCallbacksConsumed) — turno cancelado/falho não perde o retorno.
+async function takeDemandCallbacks(sessionId) {
+  const none = { ctx: '', rows: [] };
+  if (!sessionId) return none;
+  try {
+    const { data } = await sb.from('collaborator_messages')
+      .select('id,content,meta')
+      .eq('session_id', sessionId)
+      .eq('meta->>type', 'demand_callback')
+      .is('meta->>consumed', null)
+      .order('created_at', { ascending: true })
+      .limit(5);
+    if (!data?.length) return none;
+    const items = data.map((r) => `- ${r.content.replace(/<!--[\s\S]*?-->/g, '').slice(0, 2500)}`).join('\n\n');
+    return {
+      ctx: `[RETORNO DE DEMANDAS — enquanto isso, demandas que saíram desta conversa terminaram no quadro. ` +
+        `Use como contexto pra continuar:\n${items}]\n\n`,
+      rows: data,
+    };
+  } catch (e) {
+    console.error('[callback ctx]', e.message);
+    return none;
+  }
+}
+async function markCallbacksConsumed(rows) {
+  for (const r of rows) {
+    await sb.from('collaborator_messages').update({ meta: { ...(r.meta || {}), consumed: true } }).eq('id', r.id).then(() => {}, () => {});
+  }
+}
+
+async function processMessageInner(msg, startedAt) {
+  // A msg já foi reivindicada ('processing') no tick, mas pode ter esperado na
+  // raia/pool: se o Charles clicou Parar nesse meio-tempo, NÃO executa (antes o
+  // update pra 'processing' apagava o 'cancelled' e rodava mesmo assim).
+  // started_at = início REAL (saiu da fila) — o painel mostra "na fila Xs" até
+  // aqui e "executando há Ys" daqui pra frente. O update condicional também
+  // detecta o cancelamento: se não está mais 'processing', não executa.
+  const { data: started } = await sb.from('collaborator_messages')
+    .update({ started_at: new Date(startedAt).toISOString() })
+    .eq('id', msg.id).eq('status', 'processing').select('id');
+  if (!started?.length) {
+    await stampFinished(msg.id, startedAt);
+    console.log(`[parado] msg ${msg.id} cancelada antes de começar`);
+    return;
+  }
 
   const { data: agent } = await sb
     .from('agents')
@@ -760,9 +1001,17 @@ async function processMessage(msg) {
   const voiceContext = backlog?.length
     ? `[Enquanto isso, por voz:\n${backlog.map((t) => `Charles: ${t.q}\n${agent.name}: ${t.a}`).join('\n')}]\n\n`
     : '';
-  const content = voiceContext + applyReplyContext(msg.content) + attachNote(files) + voiceNote;
+  // Mensagem re-enfileirada após a ponte cair no meio dela: avisa o modelo pra
+  // retomar (a sessão do claude já tem o que foi feito até a queda) em vez de
+  // refazer tudo — e não repetir ação com efeito colateral.
+  const recoveredNote = msg.meta?.recovered
+    ? '[SISTEMA — a ponte reiniciou NO MEIO da execução desta mensagem. Retome de onde parou: ' +
+      'confira o que já foi feito antes de refazer (não repita ação com efeito externo) e conclua.]\n\n'
+    : '';
+  const callbacks = msg.is_voice ? { ctx: '', rows: [] } : await takeDemandCallbacks(msg.session_id);
+  const content = recoveredNote + callbacks.ctx + voiceContext + applyReplyContext(msg.content) + attachNote(files) + voiceNote;
 
-  let evSeq = 0;
+  let evSeq = msg.meta?.recovered ? await nextStepSeq(msg.id) : 0;
   const onEvent = (e) => {
     if (e.kind === 'tool_result') { recordRunEventResult(msg.id, e.toolUseId, e.result); return; }
     recordRunEvent({ userId: msg.user_id, scope: 'chat', refId: msg.id, seq: evSeq++, label: e.label, detail: e.detail, input: e.input, toolUseId: e.toolUseId });
@@ -799,6 +1048,18 @@ async function processMessage(msg) {
     console.log(`[router] ${runModel}${routing.effort ? ' · ' + routing.effort : ''} (${rt.tier} — ${rt.reason})${sticky ? ` · sticky=${sticky}` : ''}`);
   }
   const opts = { model: runModel, effort: runEffort, ...voice, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent, cwd };
+  // Grava o id da sessão do claude ASSIM QUE ela nasce (não só no fim): se a ponte
+  // cair no meio, a mensagem re-enfileirada retoma esta sessão com o trabalho feito.
+  if (!msg.is_voice && msg.session_id) {
+    opts.onSession = (sid) => {
+      if (sid && sid !== resumeId) {
+        // sessão NOVA: zera também o contador de contexto — senão o valor antigo
+        // (acima do teto) faria a retomada reiniciar a sessão de novo e perder o
+        // trabalho parcial que acabou de ser feito.
+        sb.from('chat_sessions').update({ claude_session_id: sid, context_tokens: 0 }).eq('id', msg.session_id).then(() => {}, () => {});
+      }
+    };
+  }
 
   // ── Streaming ──────────────────────────────────────────────────────────────
   // A msg do assistente NASCE no 1º token de texto e o conteúdo cresce em chunks
@@ -813,7 +1074,7 @@ async function processMessage(msg) {
     if (done) finalized = true;
     if (!asstId) {
       const { data } = await sb.from('collaborator_messages')
-        .insert({ session_id: msg.session_id, agent_id: msg.agent_id, user_id: msg.user_id, role: 'assistant', content: text, status: done ? 'done' : 'processing', channel: msg.channel })
+        .insert({ session_id: msg.session_id, agent_id: msg.agent_id, user_id: msg.user_id, role: 'assistant', content: text, status: done ? 'done' : 'processing', channel: msg.channel, meta: { reply_to: msg.id } })
         .select('id').single();
       asstId = data?.id ?? null;
     } else {
@@ -836,7 +1097,7 @@ async function processMessage(msg) {
   const pollCancel = setInterval(async () => {
     try {
       const { data } = await sb.from('collaborator_messages').select('status').eq('id', msg.id).maybeSingle();
-      if (data?.status === 'cancelled') { ctl.cancelled = true; try { ctl.child?.kill('SIGKILL'); } catch { /* noop */ } }
+      if (data?.status === 'cancelled') { ctl.cancelled = true; killTree(ctl.child); }
     } catch { /* noop */ }
   }, 1500);
 
@@ -848,6 +1109,10 @@ async function processMessage(msg) {
         r = await runClaude(content, { ...opts, resumeSessionId: resumeId });
       } catch (e) {
         if (ctl.cancelled) throw e;
+        // Timeout NÃO é "sessão inválida": re-executar do zero dobrava a espera
+        // (15min + 15min) e quase sempre estourava de novo. Só recomeça sessão
+        // quando o --resume falhou de fato (sessão expirada/corrompida).
+        if (e.code === 'ETIMEOUT') throw e;
         console.error(`[resume falhou, recomeçando sessão] ${e.message}`);
         r = null;
       }
@@ -888,21 +1153,82 @@ async function processMessage(msg) {
     }
     // Despacho: o Bukowiski (supervisor) pode emitir ```demands no chat pra jogar
     // tarefas na fila do time — a ponte cria as demandas e remove o bloco do texto.
+    let demandsCreated = false;
+    const chatParent = { user_id: msg.user_id, agent_id: BUKOWISKI_ID, callback_session_id: msg.session_id || null, origin_message_id: msg.id };
     if (agent.id === BUKOWISKI_ID && /```demands/i.test(reply)) {
       const { demands: subs, clean } = extractDemandsBlock(reply);
       if (subs.length) {
-        const n = await createSubDemands({ user_id: msg.user_id, agent_id: BUKOWISKI_ID }, subs, lastTeamIds).catch(() => 0);
-        reply = (clean ? `${clean}\n\n` : '') + `_(${n} demanda(s) criada(s) na fila pro time.)_`;
+        const n = await createSubDemands(chatParent, subs, lastTeamIds).catch(() => 0);
+        reply = (clean ? `${clean}\n\n` : '') + `_(${n} demanda(s) criada(s) na fila pro time — o resultado volta aqui nesta conversa quando terminar.)_`;
+        demandsCreated = n > 0;
       } else if (clean) {
         reply = clean;
       }
     }
+
+    // ── Guarda anti-promessa (só Bukowiski) ────────────────────────────────────
+    // Causa raiz do "promete e some": o turno é single-shot; se ele só ESCREVE "já
+    // te retorno" sem executar tool nem despachar demanda, nada retoma e a sessão
+    // morre. Aqui forçamos a promessa a virar ação: re-executa 1x exigindo execução
+    // real (ou um bloco ```demands); se AINDA assim só prometer, auto-despacha o
+    // pedido original como demanda na fila (resultado volta no quadro de demandas).
+    if (
+      agent.id === BUKOWISKI_ID && !ctl.cancelled &&
+      !r.usedTools && !demandsCreated && looksLikePromise(reply)
+    ) {
+      console.log(`[anti-promessa] Bukowiski prometeu sem executar → re-forçando ("${reply.slice(0, 70).replace(/\n/g, ' ')}")`);
+      const forceInstr =
+        `${content}\n\n[SISTEMA — ANTI-PROMESSA] Sua resposta anterior apenas PROMETEU ação futura ` +
+        `("${reply.slice(0, 180).replace(/\n/g, ' ')}") sem executar nada. Isso é proibido no chat assíncrono: ` +
+        `não existe "depois" — quando esta resposta termina, o turno encerra e nada retoma. ` +
+        `Execute a ação AGORA, de ponta a ponta, usando suas tools, e devolva o RESULTADO concreto. ` +
+        `Se for trabalho longo/multi-etapa que não cabe neste turno, NÃO prometa: emita um bloco \`\`\`demands ` +
+        `(array JSON de sub-tarefas, cada uma com o colaborador certo) pra fila do time executar. ` +
+        `NUNCA diga "já te retorno", "vou verificar", "deixa comigo" ou similar.`;
+      try {
+        const r2 = await runClaude(forceInstr, { ...opts, resumeSessionId: r.sessionId || resumeId });
+        if (!ctl.cancelled && r2?.text) {
+          r = r2; // adota custo/sessão/usedTools da 2ª volta (recordUsage usa r.usage no fim)
+          reply = r2.text;
+          demandsCreated = false;
+          if (/```demands/i.test(reply)) {
+            const { demands: subs, clean } = extractDemandsBlock(reply);
+            if (subs.length) {
+              const n = await createSubDemands(chatParent, subs, lastTeamIds).catch(() => 0);
+              reply = (clean ? `${clean}\n\n` : '') + `_(${n} demanda(s) criada(s) na fila pro time — o resultado volta aqui nesta conversa quando terminar.)_`;
+              demandsCreated = n > 0;
+            } else if (clean) {
+              reply = clean;
+            }
+          }
+          // Passo B — ainda é promessa vazia: auto-despacha o pedido original.
+          if (!r2.usedTools && !demandsCreated && looksLikePromise(reply)) {
+            const n = await createSubDemands(
+              chatParent,
+              [{ title: msg.content.slice(0, 180), description: msg.content, agent: BUKOWISKI_ID }],
+              lastTeamIds,
+            ).catch(() => 0);
+            if (n) {
+              reply =
+                'Isso vai levar mais tempo pra fazer direito — despachei como demanda na fila do time. ' +
+                'O resultado volta aqui nesta conversa (e no quadro de demandas) assim que terminar.';
+              demandsCreated = true;
+              console.log('[anti-promessa] re-execução ainda prometeu → auto-despacho de 1 demanda');
+            }
+          }
+        }
+      } catch (e) {
+        console.error(`[anti-promessa] re-execução falhou: ${e.message} — mantendo resposta original`);
+      }
+    }
+
     if (!reply && !asstId) throw new Error('resposta vazia do claude');
 
     // Finaliza: insere (se nunca streamou) ou consolida o conteúdo com o texto
     // autoritativo do 'result' + status done (aí o painel mostra as ações).
     await writeStream(reply || '', true);
-    await sb.from('collaborator_messages').update({ status: 'done' }).eq('id', msg.id);
+    await stampFinished(msg.id, startedAt, { status: 'done' });
+    await markCallbacksConsumed(callbacks.rows);
 
     // grava a sessão do claude + a janela de contexto (pro painel mostrar X/1M).
     // Usa o uso da última mensagem do assistant (janela real do turno); só cai no
@@ -926,10 +1252,27 @@ async function processMessage(msg) {
         `${msg.is_voice ? ` · voz ${ctx ?? '?'} tok` : ''})`,
     );
   } catch (e) {
+    // Timeout: não some em silêncio. Mantém o que já foi escrito e diz o que houve
+    // + como seguir (reenviar ou mandar pro quadro, que roda sem teto de chat).
+    if (e.code === 'ETIMEOUT' && !ctl.cancelled) {
+      const partial = (e.partial || '').trim();
+      const note =
+        `\n\n---\n⏱️ _Execução interrompida: ${e.message}. ` +
+        (partial ? 'O que foi feito até aqui está acima. ' : '') +
+        'Reenvie pra continuar de onde parou, ou use **Virar demanda** pra rodar no quadro em background — o resultado volta aqui._';
+      try { await writeStream((partial || '') + note, true); } catch { /* noop */ }
+      await stampFinished(msg.id, startedAt, { status: 'error', error: String(e.message).slice(0, 500) });
+      console.error(`[timeout] msg ${msg.id}: ${e.message} (${Math.round((Date.now() - startedAt) / 1000)}s)`);
+      return;
+    }
     // Streaming parcial já gravado → finaliza como 'done' (mantém o que foi dito)
     // pra não deixar mensagem pela metade em 'processing'.
     if (asstId && !finalized) { try { await sb.from('collaborator_messages').update({ status: 'done' }).eq('id', asstId); } catch { /* noop */ } }
-    if (ctl.cancelled) { console.log(`[parado] msg ${msg.id} cancelada pelo usuário`); return; }
+    if (ctl.cancelled) {
+      await stampFinished(msg.id, startedAt);
+      console.log(`[parado] msg ${msg.id} cancelada pelo usuário`);
+      return;
+    }
     throw e;
   } finally {
     clearInterval(pollCancel);
@@ -959,13 +1302,17 @@ async function tick(teamIds) {
     if (!teamIds.has(msg.agent_id)) continue;
     // Claim atômico + dispara na raia da conversa: conversas diferentes em paralelo,
     // a mesma conversa serial. O loop NÃO espera aqui (não-bloqueante).
-    if (!(await claimRow('collaborator_messages', msg.id, 'pending', 'processing'))) continue;
+    // started_at fica nulo até a execução começar de fato (processMessageInner).
+    if (!(await claimRow('collaborator_messages', msg.id, 'pending', 'processing', { started_at: null }))) continue;
+    const queuedAt = Date.now();
+    inflight.claimed.add(msg.id);
     runOnLane(`chat:${msg.session_id || msg.id}`, () => processMessage(msg)).catch(async (e) => {
+      inflight.claimed.delete(msg.id);
+      // Saindo (SIGTERM/SIGINT): o claude morreu POR CAUSA do shutdown — o handler
+      // re-enfileira; gravar 'error' aqui sobrescreveria isso.
+      if (shuttingDown) return;
       console.error(`[erro] msg ${msg.id}:`, e.message);
-      await sb
-        .from('collaborator_messages')
-        .update({ status: 'error', error: String(e.message).slice(0, 500) })
-        .eq('id', msg.id);
+      await stampFinished(msg.id, queuedAt, { status: 'error', error: String(e.message).slice(0, 500) });
     });
   }
 }
@@ -1142,9 +1489,55 @@ async function tickCompaction(teamIds) {
   }
 }
 
+// ─── Callback demanda → chat ────────────────────────────────────────────────
+// Demanda que saiu de uma conversa (botão "mandar pro quadro", ```demands no
+// chat, anti-promessa) devolve o resultado NA conversa quando termina. Vai pela
+// raia da conversa pra não se intrometer no meio de uma resposta em andamento.
+// O próximo turno do chat recebe esse resultado como contexto (takeDemandCallbacks).
+const CALLBACK_MAX_CHARS = 6000;
+async function notifyDemandCallback(d, status, text) {
+  if (!d?.callback_session_id) return;
+  const sessionId = d.callback_session_id;
+  // Marca como pendente ANTES de entrar na raia: se a ponte cair até o insert, o
+  // boot (resendPendingCallbacks) reenvia. Só vira não-nulo depois do insert.
+  await sb.from('team_demands').update({ callback_sent_at: null }).eq('id', d.id).then(() => {}, () => {});
+  const icon = status === 'done' ? '✅' : '⚠️';
+  const head = status === 'done' ? 'Demanda concluída' : 'Demanda falhou';
+  const body = String(text || '').trim();
+  const shown = body.length > CALLBACK_MAX_CHARS
+    ? `${body.slice(0, CALLBACK_MAX_CHARS)}\n\n_(resposta completa no quadro de demandas)_`
+    : body;
+  const content = `${icon} **${head}:** ${d.title}\n\n${shown}`;
+  return runOnLane(`chat:${sessionId}`, async () => {
+    const { data: sess } = await sb.from('chat_sessions').select('agent_id').eq('id', sessionId).maybeSingle();
+    if (!sess) { // conversa apagada — nada a entregar
+      await sb.from('team_demands').update({ callback_sent_at: new Date().toISOString() }).eq('id', d.id);
+      return;
+    }
+    const { error } = await sb.from('collaborator_messages').insert({
+      session_id: sessionId, agent_id: sess.agent_id, user_id: d.user_id,
+      role: 'assistant', content, status: 'done', channel: 'thribus',
+      meta: { type: 'demand_callback', demand_id: d.id, status, title: d.title },
+    });
+    if (error) { console.error('[callback] insert falhou:', error.message); return; }
+    await sb.from('team_demands').update({ callback_sent_at: new Date().toISOString() }).eq('id', d.id);
+    await sb.from('chat_sessions').update({ updated_at: new Date().toISOString() }).eq('id', sessionId);
+    console.log(`[callback] demanda "${String(d.title).slice(0, 40)}" (${status}) → conversa ${sessionId}`);
+  }).catch((e) => console.error('[callback]', e.message));
+}
+
 // ─── Fila de demandas (Kanban "Demandas do time") ───────────────────────────
 // O Charles adiciona demandas no painel; aqui o agente EXECUTA a tarefa.
 async function processDemand(d, teamIds = new Set()) {
+  inflight.demand.add(d.id);
+  try {
+    return await processDemandInner(d, teamIds);
+  } finally {
+    inflight.demand.delete(d.id);
+  }
+}
+
+async function processDemandInner(d, teamIds) {
   const startedAt = Date.now();
   await sb.from('team_demands').update({ status: 'doing', started_at: new Date(startedAt).toISOString() }).eq('id', d.id);
 
@@ -1198,19 +1591,17 @@ async function processDemand(d, teamIds = new Set()) {
     `\n\nExecute a demanda de ponta a ponta. No final, devolva um resumo curto do que foi feito ` +
     `e, se algo precisa da decisão do Charles (gastar dinheiro, mexer em produção, etc.), diga claramente o que falta.`;
 
-  let evSeq = 0;
+  let evSeq = await nextStepSeq(d.id);
   const onEvent = (e) => {
     if (e.kind === 'tool_result') { recordRunEventResult(d.id, e.toolUseId, e.result); return; }
     recordRunEvent({ userId: d.user_id, scope: 'demand', refId: d.id, seq: evSeq++, label: e.label, detail: e.detail, input: e.input, toolUseId: e.toolUseId });
   };
-  const r = await runClaude(buildPrompt(agent, [], task), {
-    timeoutMs: DEMAND_TIMEOUT_MS,
-    model: BRAIN.model, effort: BRAIN.effort, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent,
-  });
+  const runOpts = demandRunOpts(d, onEvent, await demandCwd(d));
+  const r = await runClaude(buildPrompt(agent, [], task), runOpts);
   // Persiste o custo no ledger ASSIM QUE o run volta — antes de qualquer throw/
   // decomposição. Se algo abaixo falhar e a demanda cair no auto-retry, o gasto já
   // está em cortex_usage (recordUsage tem try/catch interno, não muda o fluxo).
-  await recordUsage({ userId: d.user_id, agentId: d.agent_id, kind: 'demand', refId: d.id, usage: r.usage });
+  await recordUsage({ userId: d.user_id, agentId: d.agent_id, kind: 'demand', refId: d.id, usage: r.usage, routing: demandRouting(d, runOpts) });
   let result = r.text;
   if (!result) throw new Error('resposta vazia do claude');
 
@@ -1238,11 +1629,37 @@ async function processDemand(d, teamIds = new Set()) {
     cost_usd: usage?.costUsd ?? 0,
     total_tokens: usage?.totalTokens ?? 0,
   }).eq('id', d.id);
+  notifyDemandCallback(d, 'done', result);
   // (recordUsage já foi gravado logo após o runClaude — não duplicar aqui)
   console.log(
     `[ok] ${agent.name} executou demanda "${d.title.slice(0, 50)}" (${result.length} chars` +
       `${usage ? `, $${usage.costUsd.toFixed(4)}` : ''})`,
   );
+}
+
+// Execução configurável por demanda (modal "Nova demanda" → avançado): modelo,
+// esforço e teto próprios; sem nada, segue o Cortex Brain global.
+const DEMAND_MODELS = new Set(['opus', 'sonnet', 'haiku', 'fable', 'claude-opus-5']);
+const DEMAND_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+function demandRunOpts(d, onEvent, cwd) {
+  const model = d.model && DEMAND_MODELS.has(d.model) ? d.model : BRAIN.model;
+  const effort = d.effort && DEMAND_EFFORTS.has(d.effort) ? d.effort : BRAIN.effort;
+  const timeoutMs = Number(d.max_minutes) > 0 ? Number(d.max_minutes) * 60_000 : DEMAND_TIMEOUT_MS;
+  return { timeoutMs, model, effort, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent, cwd };
+}
+// Demanda com modelo/esforço próprios grava o que REALMENTE rodou no cortex_usage
+// (sem isso aparecia o modelo global). Sem override → null (comportamento antigo).
+function demandRouting(d, runOpts) {
+  if (!d.model && !d.effort) return null;
+  return { model: runOpts.model, effort: effortApplies(runOpts.model) ? runOpts.effort : null, tier: null, reason: 'config da demanda' };
+}
+// Pasta da demanda: só se foi escolhida e está na allowlist (senão cwd neutro, como antes).
+async function demandCwd(d) {
+  if (!d.working_dir) return undefined;
+  const allowed = await loadWorkFolders();
+  if (allowed.has(d.working_dir)) return d.working_dir;
+  console.error('[cwd] pasta da demanda fora da allowlist, ignorando:', d.working_dir);
+  return undefined;
 }
 
 // Extrai o bloco ```demands [...] da resposta → sub-demandas + texto limpo (sem o bloco).
@@ -1318,6 +1735,10 @@ async function createSubDemands(parent, subs, teamIds) {
       orchestrate: s.orchestrate === true,
       tags,
       depends_on: depsUuids,
+      // resultado de cada sub-demanda volta pra conversa de onde a mãe saiu
+      callback_session_id: parent.callback_session_id || null,
+      origin_message_id: parent.origin_message_id || null,
+      scheduled_at: s.scheduled_at || null,
     };
   };
 
@@ -1396,21 +1817,27 @@ async function flagDependencyCycles(blocked) {
   for (const id of graph.keys()) if (!state.has(id)) dfs(id);
   const toFail = [...inCycle].filter((id) => ids.has(id));
   if (toFail.length) {
-    await sb.from('team_demands')
-      .update({ status: 'error', error: 'Dependência circular — demandas se bloqueiam mutuamente.' })
-      .in('id', toFail).eq('status', 'todo');
+    const { data: failed } = await sb.from('team_demands')
+      .update({ status: 'error', error: 'Dependência circular — demandas se bloqueiam mutuamente.', finished_at: new Date().toISOString() })
+      .in('id', toFail).eq('status', 'todo').select('*');
+    for (const d of failed ?? []) notifyDemandCallback(d, 'error', 'Não rodou: dependência circular entre demandas. Ajuste as dependências no quadro.');
     console.error('[demandas] ciclo de dependências →', toFail);
   }
 }
 
 async function tickDemands(teamIds) {
+  // Pool cheio → nem reivindica: demanda em 'doing' esperando vaga parecia
+  // "interrompida" no restart e gastava o limite de interrupções sem ter rodado.
+  if (DEMAND_POOL.busy + DEMAND_POOL.queued >= DEMAND_POOL.size) return;
+  const nowIso = new Date().toISOString();
   const { data: queue, error } = await sb
     .from('team_demands')
     .select('*')
     .eq('status', 'todo')
-    // due_date é AGENDAMENTO: demanda com data futura só entra na fila quando
-    // chegar a hora. Sem data (null) = roda já. (Charles, 2026-08-24)
-    .or(`due_date.is.null,due_date.lte.${new Date().toISOString()}`)
+    // scheduled_at = INÍCIO da execução: só entra na fila quando chegar a hora.
+    // Compat: demanda sem scheduled_at (cliente antigo) segue a regra antiga — o
+    // due_date era o agendamento; sem nenhuma data = roda já.
+    .or(`scheduled_at.lte.${nowIso},and(scheduled_at.is.null,due_date.is.null),and(scheduled_at.is.null,due_date.lte.${nowIso})`)
     .order('priority', { ascending: false })
     .order('created_at', { ascending: true })
     .limit(10); // candidatas — a 1ª pode estar bloqueada por dependência (pipeline)
@@ -1425,8 +1852,9 @@ async function tickDemands(teamIds) {
     if (!dep.ready) {
       if (dep.failedDep) {
         await sb.from('team_demands')
-          .update({ status: 'error', error: `bloqueada: dependência ${dep.failedDep} falhou` })
+          .update({ status: 'error', error: `bloqueada: dependência ${dep.failedDep} falhou`, finished_at: new Date().toISOString() })
           .eq('id', d.id);
+        notifyDemandCallback(d, 'error', 'Não rodou: uma demanda da qual ela depende falhou. Veja no quadro.');
         console.log(`[bloqueada] demanda ${d.id}: dependência ${dep.failedDep} em erro`);
       } else {
         blocked.push(d); // ainda esperando deps — candidata a ciclo se nada rodar
@@ -1435,15 +1863,29 @@ async function tickDemands(teamIds) {
     }
     // Claim atômico + raia da demanda — não bloqueia o loop (uma demanda longa de
     // 25min não trava o re-poll do chat).
-    if (!(await claimRow('team_demands', d.id, 'todo', 'doing'))) continue;
+    if (!(await claimRow('team_demands', d.id, 'todo', 'doing', { started_at: null }))) continue;
     runOnLane(`demand:${d.id}`, () => processDemand(d, teamIds)).catch(async (e) => {
+      if (shuttingDown) return; // o shutdown re-enfileira; não é falha da demanda
       console.error(`[erro] demanda ${d.id}:`, e.message);
+      // Timeout NÃO re-tenta: re-executar do zero dobrava o teto (tempo/custo) e
+      // repetia ações externas. Guarda o que foi feito até ali e marca erro.
+      if (e.code === 'ETIMEOUT') {
+        const partial = String(e.partial || '').trim();
+        await sb.from('team_demands').update({
+          status: 'error', error: String(e.message).slice(0, 500),
+          result: partial ? `${partial}\n\n---\n⏱️ _Interrompida: ${e.message}._` : null,
+          finished_at: new Date().toISOString(),
+        }).eq('id', d.id);
+        notifyDemandCallback(d, 'error', `${e.message}.${partial ? `\n\nO que foi feito até a interrupção:\n\n${partial}` : ''}`);
+        return;
+      }
       const tries = d.retry_count || 0;
       if (tries < DEMAND_AUTO_RETRY) {
         await sb.from('team_demands').update({ status: 'todo', retry_count: tries + 1, started_at: null }).eq('id', d.id);
         console.log(`[retry] demanda ${d.id} reenfileirada (${tries + 1}/${DEMAND_AUTO_RETRY})`);
       } else {
-        await sb.from('team_demands').update({ status: 'error', error: String(e.message).slice(0, 500) }).eq('id', d.id);
+        await sb.from('team_demands').update({ status: 'error', error: String(e.message).slice(0, 500), finished_at: new Date().toISOString() }).eq('id', d.id);
+        notifyDemandCallback(d, 'error', `Erro: ${e.message}`);
       }
     });
     return; // rodou 1 demanda neste tick
@@ -1466,7 +1908,9 @@ async function processDemandReply(m) {
     .single();
   if (!agent) throw new Error(`agente ${d.agent_id} não encontrado`);
 
-  await sb.from('team_demands').update({ status: 'doing' }).eq('id', d.id);
+  const replyStartedAt = Date.now();
+  await sb.from('demand_messages').update({ started_at: new Date(replyStartedAt).toISOString() }).eq('id', m.id);
+  await sb.from('team_demands').update({ status: 'doing', started_at: new Date(replyStartedAt).toISOString(), finished_at: null }).eq('id', d.id);
 
   // fio: turnos anteriores já concluídos (a 'pending' atual fica de fora)
   const { data: prior } = await sb
@@ -1487,15 +1931,13 @@ async function processDemandReply(m) {
     `\n\nContinue a tarefa a partir dessa resposta. Execute de ponta a ponta e devolva um resumo ` +
     `curto do que foi feito; se precisar de mais alguma decisão do Charles, diga claramente o que falta.`;
 
-  let evSeq = 0;
+  let evSeq = await nextStepSeq(d.id);
   const onEvent = (e) => {
     if (e.kind === 'tool_result') { recordRunEventResult(d.id, e.toolUseId, e.result); return; }
     recordRunEvent({ userId: d.user_id, scope: 'demand', refId: d.id, seq: evSeq++, label: e.label, detail: e.detail, input: e.input, toolUseId: e.toolUseId });
   };
-  const r = await runClaude(buildPrompt(agent, [], thread), {
-    timeoutMs: DEMAND_TIMEOUT_MS,
-    model: BRAIN.model, effort: BRAIN.effort, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent,
-  });
+  const runOpts = demandRunOpts(d, onEvent, await demandCwd(d));
+  const r = await runClaude(buildPrompt(agent, [], thread), runOpts);
   const result = r.text;
   if (!result) throw new Error('resposta vazia do claude');
 
@@ -1508,10 +1950,12 @@ async function processDemandReply(m) {
   await sb.from('team_demands').update({
     status: 'done', error: null,
     finished_at: new Date().toISOString(),
+    duration_ms: Date.now() - replyStartedAt,
     cost_usd: (Number(d.cost_usd) || 0) + (r.usage?.costUsd ?? 0),
     total_tokens: (Number(d.total_tokens) || 0) + (r.usage?.totalTokens ?? 0),
   }).eq('id', d.id);
-  await recordUsage({ userId: d.user_id, agentId: d.agent_id, kind: 'demand', refId: d.id, usage: r.usage });
+  await recordUsage({ userId: d.user_id, agentId: d.agent_id, kind: 'demand', refId: d.id, usage: r.usage, routing: demandRouting(d, runOpts) });
+  notifyDemandCallback(d, 'done', result);
   console.log(
     `[ok] ${agent.name} respondeu no thread "${d.title.slice(0, 40)}" (${result.length} chars` +
       `${r.usage ? `, $${r.usage.costUsd.toFixed(4)}` : ''})`,
@@ -1538,6 +1982,7 @@ async function tickDemandReplies(teamIds) {
     // demanda e sua resposta em paralelo, pois compartilham contexto).
     if (!(await claimRow('demand_messages', m.id, 'pending', 'processing'))) continue;
     runOnLane(`demand:${m.demand_id}`, () => processDemandReply(m)).catch(async (e) => {
+      if (shuttingDown) return; // boot re-enfileira a resposta presa em 'processing'
       console.error(`[erro] thread ${m.id}:`, e.message);
       await sb.from('demand_messages').update({ status: 'error', error: String(e.message).slice(0, 500) }).eq('id', m.id);
       await sb.from('team_demands').update({ status: 'done' }).eq('id', m.demand_id); // não deixa travada em 'doing'
@@ -1589,7 +2034,7 @@ async function tickRoutines(teamIds) {
       await sb.from('team_demands').insert({
         user_id: rt.user_id, agent_id: rt.agent_id,
         title: rt.title, description: rt.description, project: rt.project,
-        status: 'todo', priority: 3,
+        status: 'todo', priority: 3, scheduled_at: nowIso,
       });
       const next = computeNextRun(rt.schedule_kind, rt.run_time, rt.weekday, rt.day_of_month);
       await sb.from('team_routines').update({ last_run_at: nowIso, next_run_at: next }).eq('id', rt.id);
@@ -1743,6 +2188,7 @@ async function loop() {
     route = null;
   }
   for (;;) {
+    if (shuttingDown) return; // saindo: não pega demanda/rotina nova
     try {
       const teamIds = await loadTeamIds();
       lastTeamIds = teamIds;
@@ -1750,9 +2196,10 @@ async function loop() {
       await fetchUsageLimits();       // limites do plano (5h + semana) → painel (cache 2min)
       await importSkills();           // espelha as skills reais no painel (1x)
       await materializeSkills();      // skills do painel → ~/.claude/skills (cache 15s)
-      await tick(teamIds);            // chat interativo primeiro
+      // chat: poller próprio e rápido (startChatPoller) — não espera este ciclo.
       await tickCompaction(teamIds);  // compacta conversas (botão ou teto) → semente
-      await tickMemorySync();         // memória de longo prazo: espelho ↔ VPS (best-effort)
+      // memória: intervalo próprio (startMemorySync) — o túnel SSH lento/caído
+      // travava este loop inteiro (inclusive o chat) por vários segundos.
       await tickDemandReplies(teamIds); // respostas no thread (conversa ativa) têm prioridade
       await tickRoutines(teamIds);    // rotinas vencidas viram demanda
       await tickDemands(teamIds);     // depois 1 demanda nova da fila
@@ -1770,32 +2217,219 @@ async function loop() {
 // navegar fluido no seletor "Abrir pasta…" do painel.
 setInterval(tickFsBrowse, 700);
 
+// Chat: poller dedicado (1s). Antes o chat só era lido 1x por ciclo do loop
+// pesado (skills, memória, rotinas…) + 3s de sleep — a msg esperava 3–10s pra
+// começar, e mais quando a memória (SSH) engasgava.
+let _chatBusy = false;
+function startChatPoller() {
+  setInterval(async () => {
+    if (_chatBusy || shuttingDown || !lastTeamIds.size) return;
+    _chatBusy = true;
+    try { await tick(lastTeamIds); }
+    catch (e) { console.error('[chat poll erro]', e?.message || e); }
+    finally { _chatBusy = false; }
+  }, CHAT_POLL_MS);
+}
+let _memBusy = false;
+function startMemorySync() {
+  setInterval(async () => {
+    if (_memBusy || shuttingDown) return;
+    _memBusy = true;
+    try { await tickMemorySync(); }
+    catch (e) { console.error('[memory sync]', e?.message || e); }
+    finally { _memBusy = false; }
+  }, 10_000);
+}
+
+// Raio-x da fila a cada 5min (no log): quantos rodando/esperando em cada pool.
+setInterval(() => {
+  if (CHAT_POOL.busy || CHAT_POOL.queued || DEMAND_POOL.busy || DEMAND_POOL.queued) {
+    console.log(`[fila] chat ${CHAT_POOL.busy}/${CHAT_POOL.size} (+${CHAT_POOL.queued} esperando) · demandas ${DEMAND_POOL.busy}/${DEMAND_POOL.size} (+${DEMAND_POOL.queued})`);
+  }
+}, 300_000).unref();
+
+// Demanda interrompida por reinício (boot/SIGTERM) volta pra fila — no máximo
+// MAX_INTERRUPTS vezes. Passou disso vira erro: uma demanda que derruba/reinicia
+// a ponte rodaria pra sempre (e gastando) sem esse teto.
+const MAX_INTERRUPTS = 2;
+async function requeueInterruptedDemands(ids) {
+  const { data } = await sb.from('team_demands').select('*').in('id', ids).eq('status', 'doing');
+  for (const d of data ?? []) {
+    // started_at nulo = reivindicada mas não chegou a começar: volta sem contar.
+    if (!d.started_at) {
+      await sb.from('team_demands').update({ status: 'todo' }).eq('id', d.id).eq('status', 'doing');
+      continue;
+    }
+    const n = (d.retry_count || 0) + 1;
+    if (n > MAX_INTERRUPTS) {
+      const { data: hit } = await sb.from('team_demands').update({
+        status: 'error', error: `interrompida ${n}x por reinício da ponte — rode de novo manualmente`,
+        finished_at: new Date().toISOString(),
+      }).eq('id', d.id).eq('status', 'doing').select('id');
+      if (hit?.length) notifyDemandCallback(d, 'error', `Interrompida ${n}x por reinício da ponte. Rode de novo pelo quadro.`);
+    } else {
+      await sb.from('team_demands').update({ status: 'todo', started_at: null, retry_count: n }).eq('id', d.id).eq('status', 'doing');
+    }
+  }
+}
+
+// ── Shutdown limpo (deploy/kickstart/logout) ──────────────────────────────────
+// Re-enfileira o que estava rodando ANTES de sair, pra próxima instância retomar
+// (em vez de a msg sumir). O boot também faz isso (rede de segurança p/ kill -9).
+let shuttingDown = false;
+async function gracefulShutdown(sig) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[shutdown] ${sig} · ${inflight.chat.size} msg(s) em execução (o boot decide), ${inflight.claimed.size} na fila e ${inflight.demand.size} demanda(s) → fila`);
+  const t = setTimeout(() => process.exit(0), 5000);
+  try {
+    // Msg em execução fica em 'processing': o próximo boot aplica a mesma regra de
+    // sempre (recente → retoma; velha/voz/já retomada → erro com Reenviar). Voltar
+    // pra 'pending' aqui escapava da janela — Mac desligado por horas reexecutava.
+    if (inflight.claimed.size) {
+      await sb.from('collaborator_messages').update({ status: 'pending' })
+        .in('id', [...inflight.claimed]).eq('status', 'processing').is('started_at', null);
+    }
+    if (inflight.demand.size) await requeueInterruptedDemands([...inflight.demand]);
+  } catch (e) { console.error('[shutdown]', e.message); }
+  for (const c of activeChildren) killTree(c); // não deixa claude/Bash órfão rodando
+  clearTimeout(t);
+  process.exit(0);
+}
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+
 // ── Auto-limpeza de órfãs no boot ────────────────────────────────────────────
 // Um restart/deploy/crash do bridge pode matar o processo ENTRE um chunk de
 // streaming e o write final (status 'done'), deixando a msg presa em 'processing'
 // (spinner eterno no painel). No boot NÃO há sessão de chat ativa — toda msg em
 // 'processing' é resíduo de uma instância morta —, então destrava todas ANTES de
 // o loop principal começar a processar (sem race). Best-effort: falhou, segue.
+//
+// ANTES: tudo em 'processing' virava 'done' — a msg do Charles ficava "feita" SEM
+// resposta e sem aviso (o "caiu e nunca deu retorno"). AGORA:
+//   • msg do USUÁRIO interrompida e recente (< RECOVER_WINDOW) → volta pra fila
+//     marcada `recovered` → re-executa retomando a sessão do claude (que já tem o
+//     que foi feito até a queda, porque o session id é gravado no início).
+//   • msg do usuário velha, ou de voz → 'error' com motivo (painel mostra Reenviar).
+//   • resposta do ASSISTENTE pela metade → fecha como 'done' com aviso no fim.
 try {
-  const { data: reaped } = await sb.from('collaborator_messages')
-    .update({ status: 'done' })
-    .eq('status', 'processing')
-    .select('id');
-  if (reaped?.length) console.log(`[boot] destravadas ${reaped.length} msg(s) órfãs em 'processing'`);
-} catch (e) { console.error('[boot] auto-limpeza de órfãs falhou:', e.message); }
+  const { data: orphans } = await sb.from('collaborator_messages')
+    .select('id,role,content,session_id,created_at,started_at,is_voice,meta')
+    .eq('status', 'processing');
+  let requeued = 0, failed = 0, closed = 0, waiting = 0;
+  const resumed = new Set(); // conversas cuja msg volta pra fila (texto do aviso parcial)
+  for (const m of (orphans ?? []).filter((x) => x.role !== 'assistant')) {
+    // started_at nulo = estava só esperando raia/pool, não começou: volta pra fila
+    // como estava (sem marca de retomada). Voz parada não faz sentido responder depois.
+    if (!m.started_at && !m.is_voice) {
+      await sb.from('collaborator_messages').update({ status: 'pending' }).eq('id', m.id);
+      waiting++;
+      resumed.add(m.session_id);
+      continue;
+    }
+    const ref = new Date(m.started_at || m.created_at).getTime();
+    const recent = Date.now() - ref < RECOVER_WINDOW_MS;
+    if (recent && !m.is_voice && !m.meta?.recovered) {
+      await sb.from('collaborator_messages')
+        .update({ status: 'pending', meta: { ...(m.meta || {}), recovered: true } })
+        .eq('id', m.id);
+      requeued++;
+      resumed.add(m.session_id);
+    } else {
+      await sb.from('collaborator_messages')
+        .update({
+          status: 'error',
+          error: m.meta?.recovered
+            ? 'interrompida 2x por reinício da ponte — toque em Reenviar'
+            : 'interrompida: a ponte reiniciou no meio da execução — toque em Reenviar',
+          finished_at: new Date().toISOString(),
+        })
+        .eq('id', m.id);
+      failed++;
+    }
+  }
+  for (const m of (orphans ?? []).filter((x) => x.role === 'assistant')) {
+    const tail = resumed.has(m.session_id)
+      ? 'a ponte reiniciou no meio desta resposta (retomando na fila)'
+      : 'a ponte reiniciou no meio desta resposta — toque em Reenviar na sua mensagem pra continuar';
+    await sb.from('collaborator_messages')
+      .update({ status: 'done', content: `${m.content || ''}\n\n_— interrompido: ${tail}._` })
+      .eq('id', m.id);
+    closed++;
+  }
+  if (orphans?.length) console.log(`[boot] órfãs: ${requeued} msg(s) retomada(s), ${waiting} de volta à fila, ${failed} com erro, ${closed} resposta(s) parcial(is) fechada(s)`);
+} catch (e) { console.error('[boot] recuperação de órfãs falhou:', e.message); }
+
+// Callbacks demanda→chat pendentes (callback_sent_at nulo em demanda já finalizada
+// nas últimas 48h): a ponte caiu entre o fim da demanda e o insert no chat.
+// Roda ANTES do requeue de demandas abaixo — que dispara callbacks novos com
+// callback_sent_at ainda nulo (seriam reenviados em dobro).
+try {
+  const since = new Date(Date.now() - 48 * 3600_000).toISOString();
+  const { data: lost } = await sb.from('team_demands').select('*')
+    .not('callback_session_id', 'is', null).is('callback_sent_at', null)
+    .in('status', ['done', 'error']).gte('finished_at', since);
+  for (const d of lost ?? []) {
+    notifyDemandCallback(d, d.status, d.status === 'done' ? d.result : [d.error, d.result].filter(Boolean).join('\n\n'));
+  }
+  if (lost?.length) console.log(`[boot] ${lost.length} retorno(s) de demanda reenviado(s) pro chat`);
+} catch (e) { console.error('[boot] reenvio de callbacks falhou:', e.message); }
+
+// Respostas no thread de demanda interrompidas → voltam pra fila (antes ficavam
+// presas em 'processing' pra sempre).
+// Mesmo teto das demandas (MAX_INTERRUPTS): resposta que derruba/reinicia a ponte
+// viraria loop infinito. started_at nulo = só esperava a raia → volta sem contar.
+try {
+  const { data: reThread } = await sb.from('demand_messages')
+    .select('id,demand_id,started_at,interrupts')
+    .eq('status', 'processing');
+  let back = 0, dead = 0;
+  for (const m of reThread ?? []) {
+    if (!m.started_at) {
+      await sb.from('demand_messages').update({ status: 'pending' }).eq('id', m.id);
+      back++;
+      continue;
+    }
+    const n = (m.interrupts || 0) + 1;
+    if (n > MAX_INTERRUPTS) {
+      await sb.from('demand_messages').update({
+        status: 'error', interrupts: n,
+        error: `interrompida ${n}x por reinício da ponte — responda de novo no thread`,
+      }).eq('id', m.id);
+      // igual ao erro de thread no tick: não deixa a demanda travada em 'doing'
+      await sb.from('team_demands').update({ status: 'done' }).eq('id', m.demand_id).eq('status', 'doing');
+      dead++;
+    } else {
+      await sb.from('demand_messages').update({ status: 'pending', started_at: null, interrupts: n }).eq('id', m.id);
+      back++;
+    }
+  }
+  if (reThread?.length) console.log(`[boot] thread: ${back} resposta(s) de volta à fila, ${dead} com erro (interrompidas ${MAX_INTERRUPTS}x+)`);
+} catch (e) { console.error('[boot] thread reclaim falhou:', e.message); }
 
 // Mesma ideia pras DEMANDAS: uma demanda presa em 'doing' no boot é resíduo de uma
 // instância morta (o claim só vai de 'todo'→'doing' e não há execução ativa no boot).
 // Volta pra 'todo' pra ser reexecutada do zero — sem isso a demanda virava zumbi.
+// Exceção: demanda 'doing' com resposta de thread pendente estava (ou ia) responder
+// o thread — fica como está; a resposta re-enfileirada acima a finaliza. (Não usar
+// `result` como sinal: "Rodar de novo" mantém o result antigo.)
 try {
-  const { data: reapedD } = await sb.from('team_demands')
-    .update({ status: 'todo', started_at: null })
-    .eq('status', 'doing')
-    .select('id');
-  if (reapedD?.length) console.log(`[boot] destravadas ${reapedD.length} demanda(s) órfã(s) em 'doing' → 'todo'`);
+  const { data: doing } = await sb.from('team_demands').select('id').eq('status', 'doing');
+  if (doing?.length) {
+    const { data: pendReplies } = await sb.from('demand_messages').select('demand_id')
+      .eq('role', 'user').eq('status', 'pending').in('demand_id', doing.map((x) => x.id));
+    const withReply = new Set((pendReplies ?? []).map((x) => x.demand_id));
+    const rerun = doing.map((x) => x.id).filter((id) => !withReply.has(id));
+    if (rerun.length) await requeueInterruptedDemands(rerun);
+    console.log(`[boot] demandas órfãs: ${rerun.length} → fila, ${withReply.size} aguardando a resposta do thread`);
+  }
 } catch (e) { console.error('[boot] reclaim de demandas órfãs falhou:', e.message); }
 
 await initMemory(); // memória de longo prazo (best-effort: se falhar, segue sem)
+try { lastTeamIds = await loadTeamIds(); } catch { /* o loop tenta de novo */ }
+startChatPoller();
+startMemorySync();
 loop().catch((e) => {
   console.error('fatal:', e);
   process.exit(1);

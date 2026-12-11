@@ -103,6 +103,20 @@ export async function listSessions(agentId: string, userId: string): Promise<Cha
   return ((data ?? []) as SessionRow[]).map(toSession);
 }
 
+/** Conversas recentes do usuário (todos os colaboradores) — destino do retorno de uma demanda. */
+export async function listRecentSessions(userId: string, limit = 25): Promise<ChatSession[]> {
+  if (!supabase) return [];
+  const { data, error } = await supabase
+    .from('chat_sessions')
+    .select(SESSION_COLS)
+    .eq('user_id', userId)
+    .is('archived_at', null)
+    .order('updated_at', { ascending: false })
+    .limit(limit);
+  if (error) throw error;
+  return ((data ?? []) as SessionRow[]).map(toSession);
+}
+
 export async function createSession(
   agentId: string,
   userId: string,

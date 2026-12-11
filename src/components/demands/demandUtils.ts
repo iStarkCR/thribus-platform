@@ -60,3 +60,54 @@ export function dueTimeFromIso(dueDate: string | null): string {
     minute: '2-digit',
   });
 }
+
+// ─── Data/hora no fuso do Brasil (agendamento) ──────────────────────────────
+const TZ = 'America/Sao_Paulo';
+
+/** { date: 'YYYY-MM-DD', time: 'HH:MM' } de um instante, no fuso Brasil. */
+export function brParts(d: Date = new Date()): { date: string; time: string } {
+  const date = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
+  const time = d.toLocaleTimeString('pt-BR', { timeZone: TZ, hourCycle: 'h23', hour: '2-digit', minute: '2-digit' });
+  return { date, time };
+}
+
+/** 'YYYY-MM-DD' + 'HH:MM' (Brasil, -03:00 fixo — sem horário de verão desde 2019) → ISO.
+ *  Data inválida (ex.: ano de 5 dígitos digitado no input) → null, nunca lança. */
+export function brIso(date: string, time: string): string | null {
+  const d = new Date(`${date}T${time || '00:00'}:00-03:00`);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+/** Próximo horário "redondo" (:00/:30) daqui a pelo menos `minAheadMin` minutos. */
+export function nextSlot(minAheadMin = 15, now = new Date()): { date: string; time: string } {
+  const t = new Date(now.getTime() + minAheadMin * 60_000);
+  t.setSeconds(0, 0);
+  const m = t.getMinutes();
+  t.setMinutes(m === 0 || m === 30 ? m : m < 30 ? 30 : 60);
+  return brParts(t);
+}
+
+/** "hoje 14:30" · "amanhã 08:00" · "qui 12/12 09:00" */
+export function formatStart(iso: string | null, now = new Date()): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  const { date, time } = brParts(d);
+  const today = brParts(now).date;
+  const tomorrow = brParts(new Date(now.getTime() + 86_400_000)).date;
+  if (date === today) return `hoje ${time}`;
+  if (date === tomorrow) return `amanhã ${time}`;
+  const wd = d.toLocaleDateString('pt-BR', { timeZone: TZ, weekday: 'short' }).replace('.', '');
+  const dm = d.toLocaleDateString('pt-BR', { timeZone: TZ, day: '2-digit', month: '2-digit' });
+  return `${wd} ${dm} ${time}`;
+}
+
+/** "daqui 25min" · "daqui 3h" · "daqui 2d" (ou "agora"). */
+export function formatUntil(iso: string, now = Date.now()): string {
+  const diff = new Date(iso).getTime() - now;
+  if (diff <= 60_000) return 'agora';
+  const min = Math.round(diff / 60_000);
+  if (min < 60) return `daqui ${min}min`;
+  const h = Math.round(min / 60);
+  if (h < 48) return `daqui ${h}h`;
+  return `daqui ${Math.round(h / 24)}d`;
+}
