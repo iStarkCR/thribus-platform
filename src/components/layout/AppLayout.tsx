@@ -52,7 +52,7 @@ function useVisibleViewportBox(enabled: boolean): CSSProperties | undefined {
 }
 
 export function AppLayout({ children }: AppLayoutProps) {
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
   const collapsed = useAppStore((s) => s.sidebarCollapsed);
   const setSidebarCollapsed = useAppStore((s) => s.setSidebarCollapsed);
   const mobileNavOpen = useAppStore((s) => s.mobileNavOpen);
@@ -84,7 +84,10 @@ export function AppLayout({ children }: AppLayoutProps) {
   const isChat = pathname.startsWith('/talk');
   // Demandas (Kanban) é "altura cheia" como o chat: ocupa a viewport e rola por
   // dentro (colunas), sem scroll de página. Demais páginas rolam normalmente.
-  const isBoard = pathname.startsWith('/demands');
+  // O Escritório 3D (/agents?view=escritorio) segue o mesmo modelo: o canvas
+  // ocupa o resto da viewport em vez de a página rolar.
+  const isOffice = pathname === '/agents' && new URLSearchParams(search).get('view') === 'escritorio';
+  const isBoard = pathname.startsWith('/demands') || isOffice;
   const isFull = isChat || isBoard;
   const kbBox = useVisibleViewportBox(isFull);
   return (

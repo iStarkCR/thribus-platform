@@ -1,0 +1,380 @@
+/*
+ * Escritório 3D — camada DOM do motor (CSS2DRenderer) + detalhes do HUD.
+ *
+ * As classes .office-bubble / .office-name / .office-room-label / .office-packet
+ * são criadas pelo engine.ts: não renomear sem atualizar o motor.
+ *
+ * O .office-anchor é posicionado pelo CSS2DRenderer via `transform` inline (e o
+ * motor escolhe o ponto de ancoragem com CSS2DObject.center). Por isso nenhuma
+ * regra aqui toca no transform/posição dele — animações vão sempre no filho.
+ *
+ * Desempenho: esses elementos se movem a cada frame. Nada de backdrop-filter
+ * nem filter neles (forçaria re-rasterizar o fundo a cada quadro); sombras leves.
+ */
+
+/* ─── Contêiner ──────────────────────────────────────────────────────────── */
+
+.office-root {
+  background:
+    radial-gradient(120% 90% at 50% 18%, #1f2c1d 0%, #121a11 55%, #0b100a 100%);
+  isolation: isolate;
+}
+:root.light .office-root {
+  background:
+    radial-gradient(120% 90% at 50% 18%, #f4f1e8 0%, #e6e9dc 60%, #d9dfcc 100%);
+}
+.office-root:fullscreen {
+  border-radius: 0;
+  border-width: 0;
+}
+
+.office-canvas {
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.office-labels {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 1;
+  font-family: 'Manrope', system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.office-anchor {
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* ─── Balão de fala ──────────────────────────────────────────────────────── */
+
+.office-bubble {
+  --bubble-bg: rgb(250 247 239 / 0.97);
+  --bubble-ink: #1c211b;
+  --bubble-name: #646a60;
+  --bubble-edge: 0 6px 18px -6px rgb(9 14 9 / 0.45), 0 1px 2px rgb(9 14 9 / 0.18);
+  position: relative;
+  display: block;
+  width: max-content;
+  max-width: 220px;
+  /* Espaço do rabicho: o fundo do âncora fica na ponta dele. */
+  margin-bottom: 9px;
+  padding: 6px 11px 7px;
+  border-radius: 14px;
+  background: var(--bubble-bg);
+  color: var(--bubble-ink);
+  box-shadow: var(--bubble-edge);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  text-align: left;
+  overflow-wrap: break-word;
+  pointer-events: none;
+  transform-origin: 50% 100%;
+}
+:root.light .office-bubble {
+  --bubble-bg: #ffffff;
+  --bubble-edge: 0 6px 18px -6px rgb(40 44 50 / 0.32), 0 1px 2px rgb(40 44 50 / 0.14);
+}
+
+/* Rabicho centralizado embaixo (triângulo na cor do balão). */
+.office-bubble::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 100%;
+  margin-left: -7px;
+  border: 7px solid transparent;
+  border-top-color: var(--bubble-bg);
+  border-bottom-width: 0;
+}
+
+.office-bubble__name {
+  display: block;
+  margin-bottom: 1px;
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--bubble-name);
+}
+
+.office-bubble__text {
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* Trabalho: filete sage à esquerda + nome em sage escuro. */
+.office-bubble.is-work {
+  --bubble-name: #3f5a36;
+  box-shadow: inset 3px 0 0 #6b8f5e, var(--bubble-edge);
+  padding-left: 12px;
+}
+
+/* Pensamento: itálico, fundo um pouco transparente, rabicho em bolinhas. */
+.office-bubble.is-think {
+  --bubble-bg: rgb(250 247 239 / 0.84);
+  --bubble-ink: #2d332b;
+  margin-bottom: 17px;
+  font-style: italic;
+  font-weight: 500;
+}
+:root.light .office-bubble.is-think {
+  --bubble-bg: rgb(255 255 255 / 0.88);
+}
+.office-bubble.is-think::after {
+  top: calc(100% + 2px);
+  width: 8px;
+  height: 8px;
+  margin-left: -4px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--bubble-bg);
+}
+.office-bubble.is-think::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: calc(100% + 12px);
+  width: 4px;
+  height: 4px;
+  margin-left: -7px;
+  border-radius: 50%;
+  background: var(--bubble-bg);
+}
+
+@keyframes officeBubbleIn {
+  from { opacity: 0; transform: translateY(4px) scale(0.85); }
+  to   { opacity: 1; transform: none; }
+}
+@keyframes officeBubbleOut {
+  from { opacity: 1; }
+  to   { opacity: 0; transform: translateY(-3px) scale(0.98); }
+}
+.office-bubble.is-in {
+  animation: officeBubbleIn 180ms cubic-bezier(0.34, 1.3, 0.64, 1) both;
+}
+.office-bubble.is-out {
+  animation: officeBubbleOut 220ms ease forwards;
+}
+
+/* ─── Crachá de nome ─────────────────────────────────────────────────────── */
+
+.office-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 4px;
+  padding: 2px 8px 2px 6px;
+  border-radius: 999px;
+  border: 1px solid rgb(240 236 226 / 0.1);
+  background: rgb(14 20 13 / 0.74);
+  color: #f0ece2;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.35;
+  white-space: nowrap;
+  box-shadow: 0 2px 8px -2px rgb(0 0 0 / 0.35);
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.office-name__dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1.5px rgb(0 0 0 / 0.28);
+}
+/* Cargo só no hover/seleção: com 20 pessoas na tela, o crachá completo vira
+   uma parede de texto sobre o diorama. */
+.office-name__role {
+  display: none;
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 10px;
+  font-weight: 600;
+  color: rgb(240 236 226 / 0.58);
+}
+.office-name.is-hover,
+.office-name.is-selected {
+  background: rgb(20 32 20 / 0.92);
+  border-color: rgb(240 236 226 / 0.22);
+}
+.office-name.is-hover .office-name__role,
+.office-name.is-selected .office-name__role {
+  display: inline;
+}
+.office-name.is-selected {
+  border-color: var(--accent, #8cc47a);
+  box-shadow: 0 0 0 1px var(--accent, #8cc47a), 0 4px 14px -4px rgb(0 0 0 / 0.5);
+}
+
+/* ─── Rótulo de sala (estilo planta ilustrada) ───────────────────────────── */
+
+.office-room-label {
+  padding: 4px 9px 3px;
+  border-radius: 4px;
+  border-bottom: 2px solid var(--accent, #6b8f5e);
+  background: rgb(20 32 20 / 0.8);
+  color: #f0ece2;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.16em;
+  line-height: 1.3;
+  text-transform: uppercase;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px -6px rgb(0 0 0 / 0.5);
+}
+
+/* ─── Pacote de mensagem (delegação/entrega em trânsito) ─────────────────── */
+
+.office-packet {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 180px;
+  padding: 2px 9px 2px 5px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, #7a9e6c, #5b7f4e);
+  color: #f0ece2;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.4;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px -4px rgb(20 32 20 / 0.6), inset 0 1px 0 rgb(255 255 255 / 0.2);
+  transition: opacity 0.25s ease;
+}
+.office-packet__dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #f0ece2;
+  box-shadow: 0 0 6px 1px rgb(226 198 132 / 0.85);
+}
+.office-packet__text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.office-packet.is-out {
+  opacity: 0;
+}
+
+/* Vista geral (engine marca .is-far): balões compactos e pacote só com o ponto,
+   para não cobrir a planta. */
+.office-labels.is-far .office-bubble {
+  max-width: 170px;
+  padding: 4px 9px 5px;
+  border-radius: 11px;
+  font-size: 11px;
+}
+.office-labels.is-far .office-bubble__text {
+  -webkit-line-clamp: 2;
+}
+.office-labels.is-far .office-packet__text {
+  display: none;
+}
+.office-labels.is-tiny .office-bubble.is-chat {
+  display: none;
+}
+.office-labels.is-tiny .office-room-label {
+  padding: 2px 6px 2px;
+  font-size: 8.5px;
+  letter-spacing: 0.1em;
+}
+
+/* ─── HUD (React) ────────────────────────────────────────────────────────── */
+
+/* Vidro mais leve no HUD: o canvas por baixo muda a cada frame, e blur grande
+   sobre WebGL custa GPU. Em qualidade "Leve" o vidro vira painel opaco. */
+html.glass .office-root .office-hud.glass-panel {
+  backdrop-filter: blur(14px) saturate(140%);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+}
+/* Sobre a cena de dia (clara) o vidro escuro padrão (0.55) lava o texto. */
+html.glass:not(.light) .office-root .office-hud.glass-panel {
+  background: rgb(var(--glass-bg) / 0.84) !important;
+}
+html.glass.light .office-root .office-hud.glass-panel {
+  background: rgb(255 255 255 / 0.86) !important;
+}
+html.glass .office-root.is-lite .office-hud.glass-panel {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background: rgb(var(--glass-bg) / 0.92) !important;
+}
+
+.office-scroll {
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+}
+.office-scroll::-webkit-scrollbar {
+  width: 8px;
+}
+
+@keyframes officeFadeUp {
+  from { opacity: 0; transform: translateY(6px); }
+  to   { opacity: 1; transform: none; }
+}
+@keyframes officeSheetIn {
+  from { opacity: 0; transform: translateY(28px); }
+  to   { opacity: 1; transform: none; }
+}
+@keyframes officePanelIn {
+  from { opacity: 0; transform: translateX(24px); }
+  to   { opacity: 1; transform: none; }
+}
+.office-fade-up {
+  animation: officeFadeUp 0.26s var(--ease-out, ease) both;
+}
+.office-inspector,
+.office-decor {
+  animation: officeSheetIn 0.28s var(--ease-out, ease) both;
+}
+@media (min-width: 768px) {
+  .office-inspector,
+  .office-decor {
+    animation-name: officePanelIn;
+  }
+}
+
+/* ThinkingActivity usa tipografia do chat grande; no painel compacto, menor. */
+.office-chat-thinking .text-\[15px\] {
+  font-size: 13px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .office-bubble.is-in,
+  .office-bubble.is-out,
+  .office-fade-up,
+  .office-inspector,
+  .office-decor {
+    animation: none;
+  }
+  .office-bubble.is-out {
+    opacity: 0;
+  }
+  .office-packet,
+  .office-name {
+    transition: none;
+  }
+}
+
+/* Telhado visível: nomes, balões e rótulos de sala somem (ficariam "flutuando" sobre o teto). */
+.office-labels.is-roof {
+  display: none;
+}
+
+/* Modo decoração (engine marca .is-decor): simulação pausada, então crachás, balões
+   e pacotes somem; os rótulos de sala ficam para orientar a pintura. */
+.office-labels.is-decor .office-name,
+.office-labels.is-decor .office-bubble,
+.office-labels.is-decor .office-packet {
+  display: none;
+}

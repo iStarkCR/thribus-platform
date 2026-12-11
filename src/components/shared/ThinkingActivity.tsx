@@ -3,6 +3,7 @@
  * trás: a lista ao vivo dos passos (tool calls) que o colaborador executa.
  */
 import { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Loader2, ChevronDown, ChevronRight, ChevronLeft, Wrench, X, Copy, Check, Download, MessageCircleQuestion, ListChecks, UploadCloud, Timer } from 'lucide-react';
 import { listRunEvents, subscribeRunEvents, type RunEvent } from '@/services/runEvents';
 import { formatElapsed, spanMs, useNow } from '@/lib/elapsed';
@@ -110,7 +111,17 @@ export function StepDetailModal({ events, index, onIndex, onClose, onAct }: {
     URL.revokeObjectURL(a.href);
   };
   const act = (a: StepAction) => { onAct?.(a, event); onClose(); };
-  return (
+  // Portal: dentro de painéis com backdrop-filter/transform/overflow (inspetor do
+  // Escritório) o `fixed` vira relativo ao painel e o modal sai cortado. Em tela
+  // cheia só o subtree do fullscreenElement aparece, então ele é o alvo — e o alvo
+  // acompanha a troca (Esc sai da tela cheia com o modal aberto).
+  const [host, setHost] = useState<Element>(() => document.fullscreenElement ?? document.body);
+  useEffect(() => {
+    const on = () => setHost(document.fullscreenElement ?? document.body);
+    document.addEventListener('fullscreenchange', on);
+    return () => document.removeEventListener('fullscreenchange', on);
+  }, []);
+  return createPortal(
     <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-[85] p-4" onClick={onClose}>
       <div className="bg-surface-1 border border-default rounded-2xl w-full max-w-2xl max-h-[85vh] flex flex-col shadow-2xl overflow-hidden" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-default shrink-0">
@@ -172,7 +183,8 @@ export function StepDetailModal({ events, index, onIndex, onClose, onAct }: {
           </div>
         )}
       </div>
-    </div>
+    </div>,
+    host,
   );
 }
 
