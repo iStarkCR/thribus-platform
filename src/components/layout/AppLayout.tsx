@@ -3,6 +3,8 @@ import { useLocation } from 'react-router-dom';
 import { Menu } from 'lucide-react';
 import { Sidebar } from './Sidebar';
 import { useAppStore } from '@/hooks/useAppStore';
+import { useSession } from '@/hooks/useSession';
+import { useDemandNotifications } from '@/hooks/useDemandNotifications';
 
 interface AppLayoutProps {
   children: ReactNode;
@@ -55,6 +57,8 @@ export function AppLayout({ children }: AppLayoutProps) {
   const setSidebarCollapsed = useAppStore((s) => s.setSidebarCollapsed);
   const mobileNavOpen = useAppStore((s) => s.mobileNavOpen);
   const setMobileNavOpen = useAppStore((s) => s.setMobileNavOpen);
+  const { user } = useSession();
+  useDemandNotifications(user?.id); // demanda terminou → toast + notificação nativa, em qualquer tela
 
   // Fecha o drawer da nav ao trocar de rota (mobile).
   useEffect(() => { setMobileNavOpen(false); }, [pathname, setMobileNavOpen]);

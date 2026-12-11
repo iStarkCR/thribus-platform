@@ -152,6 +152,13 @@ function demand(
     orchestrate: extra.orchestrate ?? false,
     startedAt: status === 'todo' ? null : iso(at),
     finishedAt: status === 'done' ? iso(at) : null,
+    scheduledAt: null,
+    model: null,
+    effort: null,
+    maxMinutes: null,
+    workingDir: null,
+    callbackSessionId: null,
+    originMessageId: null,
     createdAt: iso(at),
     updatedAt: iso(at),
   };

@@ -25,7 +25,8 @@ import { RoutingBadge } from '@/components/cortex/RoutingBadge';
 import { WorkFolderBar } from '@/components/cortex/WorkFolderBar';
 import { ThinkingActivity, MessageSteps, type StepAction } from '@/components/shared/ThinkingActivity';
 import { type RunEvent } from '@/services/runEvents';
-import { listMessages, sendMessage, cancelMessage, waitForReply, deleteMessagesFrom, subscribeChat, chatConfigured, uploadAttachment, improvePrompt, buildReplyContent, parseReply, summarizeForQuote, type ChatMessage, type Attachment, type ReplyRef } from '@/services/collaboratorChat';
+import { listMessages, sendMessage, cancelMessage, waitForReply, deleteMessagesFrom, subscribeChat, chatConfigured, uploadAttachment, improvePrompt, buildReplyContent, parseReply, summarizeForQuote, recordSentToDemands, type ChatMessage, type Attachment, type ReplyRef } from '@/services/collaboratorChat';
+import { looksLongTask } from '@/lib/longTask';
 import { MessageAttachments } from '@/components/chat/MessageAttachments';
 import { ReplyQuote } from '@/components/chat/ReplyQuote';
 import { createDemand } from '@/services/demands';
@@ -117,12 +118,13 @@ export function TalkPage() {
   // id da pergunta (user) imediatamente anterior a cada mensagem — pré-calculado
   // 1x por mudança de `messages`. Antes: O(n²) (slice+reverse+find por msg, a cada
   // render/tecla), o que travava a tela em conversas longas.
+  const msgById = useMemo(() => new Map(messages.map((m) => [m.id, m])), [messages]);
   const precedingUserId = useMemo(() => {
     const map = new Map<string, string | null>();
     let lastUser: string | null = null;
     for (const m of messages) {
       if (m.role === 'user') lastUser = m.id;
-      else map.set(m.id, lastUser);
+      else map.set(m.id, m.meta?.reply_to ?? lastUser);
     }
     return map;
   }, [messages]);
@@ -133,6 +135,12 @@ export function TalkPage() {
   const [editingFrom, setEditingFrom] = useState<{ id: string; sessionId: string; createdAt: string } | null>(null);
   // "Responder" (reply/quote estilo WhatsApp): mensagem citada no próximo envio.
   const [replyTo, setReplyTo] = useState<ReplyRef | null>(null);
+  // Pedido longo detectado no envio: pergunta se vai pro quadro de demandas (roda
+  // em background e o resultado volta aqui) ou processa no chat mesmo.
+  const [longAsk, setLongAsk] = useState<{ text: string; reply: ReplyRef | null; sessionId: string | null } | null>(null);
+  const [longAskBusy, setLongAskBusy] = useState(false);
+  const bypassLongAskRef = useRef(false);
+  const noLongAskSessionsRef = useRef<Set<string>>(new Set()); // "não perguntar nesta conversa"
   // Pasta de trabalho escolhida na landing → vira o working_dir da 1ª conversa criada.
   const [pendingWorkingDir, setPendingWorkingDir] = useState<string | null>(null);
   const pendingWorkingDirRef = useRef<string | null>(null);
@@ -325,6 +333,9 @@ export function TalkPage() {
   useEffect(() => { setEditingFrom((e) => (e && e.sessionId !== activeId ? null : e)); }, [activeId]);
   // troca de conversa limpa a citação pendente (não faz sentido citar entre conversas)
   useEffect(() => { setReplyTo(null); }, [activeId]);
+  // O card "isso parece um processo longo" é da conversa onde nasceu: trocou de
+  // conversa, some (senão mandava o texto/pedido pra conversa errada).
+  useEffect(() => { setLongAsk((a) => (a && a.sessionId !== activeId ? null : a)); }, [activeId]);
   // Anexos são por conversa: ao trocar de sessão, os que ainda não foram enviados
   // (selecionados no composer) não devem "vazar" pra próxima conversa.
   useEffect(() => {
@@ -671,14 +682,28 @@ export function TalkPage() {
 
   // Ponte offline? A ponte marca a msg como 'processing' ao pegá-la (poll de 3s).
   // Se ficar 'pending' por ~15s, provavelmente está fora do ar → avisa + reenviar.
-  const lastMsg = messages[messages.length - 1];
-  const lastPending = lastMsg?.role === 'user' && lastMsg.status === 'pending';
+  // Última mensagem "de turno" (ignora retornos de demanda que chegam no meio):
+  // é ela que diz se há pedido esperando resposta.
+  const turnMsgs = messages.filter((m) => m.meta?.type !== 'demand_callback');
+  const lastTurn = turnMsgs[turnMsgs.length - 1];
+  // Pedido aberto (pending/processing) ainda sem resposta streamando depois dele.
+  // Não exige ser a ÚLTIMA msg: uma msg retomada após reinício da ponte fica ANTES
+  // da resposta parcial que foi fechada — e segue rodando.
+  const waitingMsg = (() => {
+    for (let i = turnMsgs.length - 1; i >= 0; i--) {
+      const m = turnMsgs[i];
+      if (m.role === 'assistant' && m.status === 'processing') return null;
+      if (m.role === 'user') return ['pending', 'processing'].includes(m.status) ? m : null; // pedido fechado = turno acabou
+    }
+    return null;
+  })();
+  const lastPending = waitingMsg?.status === 'pending';
   useEffect(() => {
     if (!lastPending) { setBridgeStale(false); return; }
     setBridgeStale(false);
     const t = window.setTimeout(() => setBridgeStale(true), 15000);
     return () => window.clearTimeout(t);
-  }, [lastMsg?.id, lastPending]);
+  }, [waitingMsg?.id, lastPending]);
 
   // Rede de segurança: enquanto aguarda resposta, refetch leve a cada 10s — cobre
   // o caso do canal realtime ter caído sem o reconnect ainda ter pego o evento.
@@ -760,25 +785,17 @@ export function TalkPage() {
     })();
     return () => { alive = false; };
   }, [inChat, userId]);
-  const waiting =
-    messages.length > 0 &&
-    messages[messages.length - 1].role === 'user' &&
-    ['pending', 'processing'].includes(messages[messages.length - 1].status);
+  const waiting = waitingMsg != null;
   waitingRef.current = waiting;
   // mensagem do usuário em processamento → chave dos passos "por trás"
-  const lastUserMsgId = waiting ? messages[messages.length - 1].id : null;
+  const lastUserMsgId = waitingMsg?.id ?? null;
   // Turno em andamento — mais amplo que `waiting`: cobre o ANTES do streaming
   // (última msg = user pending/processing) E o DURANTE (a ponte já inseriu a msg
   // do assistant e está streamando/executando passos). Sem isso o botão "Parar"
   // sumia assim que a resposta começava a aparecer, deixando um turno rodando sem
   // como cancelar. A ponte cancela pelo id da msg do USUÁRIO (pollCancel + kill),
   // que segue 'processing' até o fim — então é esse id que devolvemos.
-  const running =
-    messages.length > 0 &&
-    (
-      (lastMsg.role === 'user' && ['pending', 'processing'].includes(lastMsg.status)) ||
-      (lastMsg.role === 'assistant' && lastMsg.status === 'processing')
-    );
+  const running = waiting || (lastTurn?.role === 'assistant' && lastTurn.status === 'processing');
   const runningUserMsgId = running
     ? ([...messages].reverse().find((m) => m.role === 'user' && ['pending', 'processing'].includes(m.status))?.id ?? null)
     : null;
@@ -1168,8 +1185,8 @@ export function TalkPage() {
   async function msgToDemand(text: string) {
     if (!userId || !agent) return;
     try {
-      await createDemand(userId, { title: text.slice(0, 100), description: text.length > 100 ? text : undefined, agentId: agent.id });
-      useAppStore.getState().addToast('Jogado nas Demandas', 'green');
+      await createDemand(userId, { title: text.slice(0, 100), description: text.length > 100 ? text : undefined, agentId: agent.id, callbackSessionId: activeId });
+      useAppStore.getState().addToast(activeId ? 'Jogado nas Demandas — o resultado volta nesta conversa' : 'Jogado nas Demandas', 'green');
     } catch (e) { useAppStore.getState().addToast('Falha: ' + (e as Error).message, 'red'); }
   }
 
@@ -1193,11 +1210,73 @@ export function TalkPage() {
     const name = collaborators.find((c) => c.id === targetAgentId)?.name ?? 'colaborador';
     setPlusOpen(false); setDelegateOpen(false);
     try {
-      await createDemand(userId, { title: text.slice(0, 100), description: text.length > 100 ? text : undefined, agentId: targetAgentId });
+      await createDemand(userId, { title: text.slice(0, 100), description: text.length > 100 ? text : undefined, agentId: targetAgentId, callbackSessionId: activeId });
       setInput('');
-      useAppStore.getState().addToast(`Jogado nas Demandas — ${name} vai executar`, 'green');
+      useAppStore.getState().addToast(`Jogado nas Demandas — ${name} vai executar${activeId ? '; o resultado volta nesta conversa' : ''}`, 'green');
     } catch (e) {
       useAppStore.getState().addToast('Falha ao criar demanda: ' + (e as Error).message, 'red');
+    }
+  }
+
+  // Manda o pedido pro quadro de demandas: a demanda roda em background (sem
+  // ocupar o chat nem o teto de tempo do chat) e o RESULTADO VOLTA NESTA CONVERSA
+  // (callback da ponte), entrando no contexto do próximo turno.
+  async function sendToDemands(text: string, reply: ReplyRef | null) {
+    if (!agent || !userId || longAskBusy) return;
+    setLongAskBusy(true);
+    try {
+      let sessionId = activeId;
+      if (!sessionId) {
+        const s = await createSession(agent.id, userId, { workingDir: pendingWorkingDir, modelOverride: pendingBrain?.model, effortOverride: pendingBrain?.effort });
+        const title = text.slice(0, 40);
+        await renameSession(s.id, title).catch(() => {});
+        setSessions((prev) => [{ ...s, title }, ...prev]);
+        setActiveId(s.id);
+        sessionId = s.id;
+      }
+      const recent = messages
+        .filter((m) => m.role !== 'system' && m.status === 'done')
+        .slice(-6)
+        .map((m) => `${m.role === 'user' ? 'Charles' : agent.name}: ${parseReply(m.content).body.replace(/\s+/g, ' ').slice(0, 600)}`)
+        .join('\n');
+      const firstLine = text.split('\n').find((l) => l.trim())?.trim() ?? text;
+      const d = await createDemand(userId, {
+        title: firstLine.slice(0, 100),
+        description:
+          text +
+          (reply ? `\n\n[O Charles estava respondendo a: "${reply.text}"]` : '') +
+          (recent ? `\n\n---\nContexto recente da conversa de onde saiu este pedido:\n${recent}` : ''),
+        agentId: agent.id,
+        orchestrate: agent.id === 'bukowiski-thribus',
+        scheduledAt: new Date().toISOString(),
+        workingDir: sessions.find((x) => x.id === sessionId)?.workingDir ?? pendingWorkingDir ?? null,
+        callbackSessionId: sessionId,
+      });
+      // A demanda já existe: daqui pra frente nada pode reabrir o card (um 2º
+      // clique criaria demanda duplicada). Falha no registro = sucesso parcial.
+      setInput(''); setReplyTo(null); setLongAsk(null);
+      let recorded = true;
+      try {
+        await recordSentToDemands(sessionId, agent.id, userId, buildReplyContent(reply, text), d.id);
+        await touchSession(sessionId).catch(() => {});
+      } catch { recorded = false; }
+      // listMessages direto (não refetch): vindo do orbe, o refetch desta closure
+      // ainda vê a sessão antiga (null) e zeraria a lista.
+      try {
+        const msgs = await listMessages(sessionId);
+        if (activeIdRef.current === sessionId) setMessages(msgs);
+      } catch { /* o realtime traz */ }
+      setView('chat'); setChatMode(true);
+      useAppStore.getState().addToast(
+        recorded
+          ? 'Mandado pro quadro de demandas — o resultado volta aqui quando terminar'
+          : 'Demanda criada no quadro (não consegui registrar aqui na conversa) — o resultado volta aqui mesmo assim',
+        recorded ? 'green' : 'amber',
+      );
+    } catch (e) {
+      useAppStore.getState().addToast('Falha ao mandar pro quadro: ' + (e as Error).message, 'red');
+    } finally {
+      setLongAskBusy(false);
     }
   }
 
@@ -1211,6 +1290,17 @@ export function TalkPage() {
     const reply = replyArg !== undefined ? replyArg : (textArg === undefined ? replyTo : null);
     const atts = attachments;
     if ((!raw && atts.length === 0) || !agent || !userId || sending || uploading > 0) return;
+    // Pedido longo vindo do composer → pergunta antes (quadro x aqui). Envio
+    // programático (sugestões, refazer), edição, anexo e modo plano não perguntam.
+    const bypass = bypassLongAskRef.current;
+    bypassLongAskRef.current = false;
+    if (
+      !bypass && textArg === undefined && !planMode && atts.length === 0 && !editingFrom &&
+      !(activeId && noLongAskSessionsRef.current.has(activeId)) && looksLongTask(raw)
+    ) {
+      setLongAsk({ text: raw, reply, sessionId: activeId });
+      return;
+    }
     stickToBottomRef.current = true; // ao enviar, volta a acompanhar o fundo
     setSending(true);
     setHistOpen(false);
@@ -1394,6 +1484,57 @@ export function TalkPage() {
   const mentionMatches = mentionQuery === null ? [] : collaborators.filter((c) => c.id !== agent.id && c.name.toLowerCase().includes(mentionQuery));
   const mentionOpen = mentionMatches.length > 0;
   const insertMention = (c: { name: string }) => { setInput((prev) => prev.replace(/(^|\s)@([\p{L}\d_-]*)$/u, `$1@${c.name} `)); setMenIdx(0); };
+
+  // "Processar aqui": usa o que está no composer (o card é desta conversa) ou o
+  // texto original, se o composer foi esvaziado.
+  function processLongAskHere(dontAskAgain: boolean) {
+    if (!longAsk) return;
+    if (dontAskAgain && activeId) noLongAskSessionsRef.current.add(activeId);
+    const t = input.trim() || longAsk.text;
+    const r = longAsk.reply;
+    setLongAsk(null); setInput(''); setReplyTo(null);
+    bypassLongAskRef.current = true;
+    void send(t, r);
+  }
+  const longAskCard = longAsk && (
+    <div className="mb-2 rounded-2xl border border-brand/35 bg-brand/[0.07] px-4 py-3">
+      <div className="flex items-start gap-2.5">
+        <ListChecks size={16} className="text-brand-bright shrink-0 mt-0.5" />
+        <div className="min-w-0 flex-1">
+          <div className="text-[13.5px] font-semibold text-creme">Isso parece um processo longo</div>
+          <div className="text-[12.5px] text-creme-mute mt-0.5 leading-snug">
+            Mando pro <b className="text-creme-dim">quadro de demandas</b>? Roda em background sem ocupar o chat, e o resultado volta aqui nesta conversa quando terminar.
+          </div>
+          <div className="flex flex-wrap items-center gap-2 mt-2.5">
+            <button
+              onClick={() => sendToDemands(input.trim() || longAsk.text, longAsk.reply)}
+              disabled={longAskBusy}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-brand text-white text-[12.5px] font-semibold hover:bg-brand-bright disabled:opacity-50 transition-colors"
+            >
+              {longAskBusy ? <Loader2 size={13} className="animate-spin" /> : <ListChecks size={13} />} Mandar pro quadro
+            </button>
+            <button
+              onClick={() => processLongAskHere(false)}
+              disabled={longAskBusy}
+              className="px-3 py-1.5 rounded-lg bg-surface-3 border border-default text-[12.5px] font-semibold text-creme-dim hover:text-creme disabled:opacity-50 transition-colors"
+            >
+              Processar aqui
+            </button>
+            {activeId && (
+              <button
+                onClick={() => processLongAskHere(true)}
+                disabled={longAskBusy}
+                className="text-[11.5px] text-creme-faint hover:text-creme-mute underline underline-offset-2"
+              >
+                processar aqui e não perguntar mais nesta conversa
+              </button>
+            )}
+          </div>
+        </div>
+        <button onClick={() => setLongAsk(null)} title="Fechar" className="shrink-0 text-creme-faint hover:text-creme"><X size={14} /></button>
+      </div>
+    </div>
+  );
 
   return (
     <div className="relative flex-1 min-h-0 flex overflow-hidden">
@@ -1821,6 +1962,7 @@ export function TalkPage() {
                       )}
                     </div>
                   )}
+                  {longAskCard}
                   <input ref={heroFileRef} type="file" multiple className="hidden" onChange={(e) => { addFiles(Array.from(e.target.files ?? [])); e.target.value = ''; }} />
                   {recording ? (
                     <AudioRecorderBar agentId={agentId ?? ''} onResult={(t) => { setRecording(false); if (t) setInput((c) => (c ? `${c} ${t}` : t)); }} onCancel={() => setRecording(false)} />
@@ -2009,6 +2151,15 @@ export function TalkPage() {
                         )}
                       </div>
                     </div>
+                    {m.meta?.type === 'sent_to_demands' && (
+                      <button
+                        onClick={(e) => { e.stopPropagation(); navigate('/demands'); }}
+                        className="flex items-center gap-1.5 mr-0.5 text-[11px] font-semibold text-brand-bright/90 hover:text-brand-bright"
+                        title="Roda em background no quadro de demandas; o resultado volta nesta conversa"
+                      >
+                        <ListChecks size={12} /> Enviado pro quadro de demandas · o resultado volta aqui
+                      </button>
+                    )}
                     {/* horário + ações: hover no desktop, toque na mensagem no celular */}
                     <div className={`items-center gap-1 mr-0.5 flex-wrap justify-end ${isMobile ? (actionsFor === m.id ? 'flex' : 'hidden') : 'flex opacity-0 group-hover:opacity-100 transition-opacity'}`}>
                       {time && <span className="text-[10.5px] text-creme-faint mr-1">{time}</span>}
@@ -2043,6 +2194,15 @@ export function TalkPage() {
                       <div className="flex items-center gap-2 mb-1.5">
                         <span className="w-[22px] h-[22px] rounded-[7px] bg-brand text-surface-0 text-[12px] font-extrabold flex items-center justify-center shrink-0">{agent.name[0]}</span>
                         <span className="text-[13px] font-bold text-creme-dim">{agent.name}</span>
+                        {m.meta?.type === 'demand_callback' && (
+                          <button
+                            onClick={(e) => { e.stopPropagation(); navigate('/demands'); }}
+                            title="Abrir no quadro de demandas"
+                            className={`flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-semibold border transition-colors ${m.meta.status === 'error' ? 'border-semantic-red/40 bg-semantic-red/10 text-semantic-red' : 'border-semantic-green/40 bg-semantic-green/10 text-semantic-green'} hover:brightness-125`}
+                          >
+                            <ListChecks size={11} /> Retorno da demanda
+                          </button>
+                        )}
                       </div>
                       <div className="text-creme text-[15px] md:text-[16px] leading-[1.6]">
                         <StreamingMarkdown text={m.content} streaming={m.status === 'pending' || m.status === 'processing'} onAction={handleSuggestion} onOpenArtifact={setArtifact} />
@@ -2050,7 +2210,21 @@ export function TalkPage() {
                         {(m.status === 'pending' || m.status === 'processing') && <span className="inline-block w-[2px] h-[1.1em] -mb-[2px] ml-0.5 bg-brand-bright align-middle animate-[twBlink_1.05s_step-end_infinite]" />}
                         {m.status === 'error' && <div className="text-[11px] mt-1 text-semantic-red">erro: {m.error}</div>}
                       </div>
-                      <MessageSteps refId={precedingUserId.get(m.id) ?? null} live={m.status === 'pending' || m.status === 'processing'} onAct={handleStepAct} />
+                      {(() => {
+                        const uid = precedingUserId.get(m.id) ?? null;
+                        const um = uid ? msgById.get(uid) : undefined;
+                        const isLive = m.status === 'pending' || m.status === 'processing';
+                        const callback = m.meta?.type === 'demand_callback';
+                        return callback ? null : (
+                          <MessageSteps
+                            refId={uid}
+                            live={isLive}
+                            onAct={handleStepAct}
+                            startedAt={um?.startedAt ?? null}
+                            durationMs={um?.durationMs ?? null}
+                          />
+                        );
+                      })()}
                       <RoutingBadge info={routingMap[precedingUserId.get(m.id) ?? '']} />
                       {/* Ações: hover no desktop, toque na mensagem no celular */}
                       {m.status === 'done' && (
@@ -2059,7 +2233,7 @@ export function TalkPage() {
                             { icon: Reply, label: 'Responder', on: () => startReply(m), gold: false },
                             { icon: Copy, label: 'Copiar', on: () => copyMsg(m.content), gold: false },
                             { icon: Volume2, label: 'Ouvir', on: () => speakReply(m.content), gold: true },
-                            { icon: RefreshCw, label: 'Refazer', on: () => regenerate(mi), gold: false },
+                            ...(m.meta?.type === 'demand_callback' ? [] : [{ icon: RefreshCw, label: 'Refazer', on: () => regenerate(mi), gold: false }]),
                             { icon: ListChecks, label: 'Virar demanda', on: () => msgToDemand(m.content), gold: false },
                           ].map((a) => (
                             <button key={a.label} onClick={a.on} title={a.label} className={`group/act h-7 px-1.5 rounded-lg border flex items-center transition-all ${a.gold ? 'bg-surface-3 border-gold/30 text-gold-bright hover:bg-gold/10' : 'bg-surface-3 border-default text-creme-faint hover:text-creme hover:bg-surface-hover'}`}>
@@ -2090,7 +2264,15 @@ export function TalkPage() {
                   </div>
                 ),
               )}
-              {waiting && !bridgeStale && <ThinkingActivity agentName={agent.name} refId={lastUserMsgId} onAct={handleStepAct} />}
+              {waiting && !bridgeStale && (
+                <ThinkingActivity
+                  agentName={agent.name}
+                  refId={lastUserMsgId}
+                  onAct={handleStepAct}
+                  queuedAt={waitingMsg?.createdAt || null}
+                  startedAt={waitingMsg?.startedAt ?? null}
+                />
+              )}
               {waiting && bridgeStale && (
                 <div className="flex">
                   <div className="flex items-start gap-2.5 px-4 py-3 rounded-2xl rounded-tl-md bg-semantic-amber/10 border border-semantic-amber/30 max-w-full">
@@ -2148,6 +2330,8 @@ export function TalkPage() {
               <ReplyQuote role={replyTo.role} text={replyTo.text} agentName={agent.name} onCancel={() => setReplyTo(null)} />
             </div>
           )}
+
+          {longAskCard}
 
           {(attachments.length > 0 || uploading > 0) && (
             <div className="flex flex-wrap gap-2 mb-2 px-1">

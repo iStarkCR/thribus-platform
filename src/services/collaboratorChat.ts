@@ -31,6 +31,24 @@ export interface ChatMessage {
   error: string | null;
   attachments: Attachment[];
   createdAt: string;
+  /** Ponte pegou a msg (fim da fila). Só na msg do usuário. */
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  /** Quanto levou pra processar o pedido (msg do usuário). */
+  durationMs?: number | null;
+  meta?: ChatMessageMeta | null;
+}
+
+/** Metadados de mensagens especiais (callback de demanda, pedido mandado pro quadro…). */
+export interface ChatMessageMeta {
+  type?: 'demand_callback' | 'sent_to_demands';
+  demand_id?: string;
+  status?: 'done' | 'error';
+  title?: string;
+  consumed?: boolean;
+  recovered?: boolean;
+  /** Resposta do assistente → id da msg do usuário que ela responde. */
+  reply_to?: string;
 }
 
 // ─── Reply / quote (estilo WhatsApp) ────────────────────────────────────────
@@ -118,6 +136,10 @@ interface Row {
   error: string | null;
   attachments: Attachment[] | null;
   created_at: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+  duration_ms?: number | null;
+  meta?: ChatMessageMeta | null;
 }
 
 const toMsg = (r: Row): ChatMessage => ({
@@ -132,6 +154,10 @@ const toMsg = (r: Row): ChatMessage => ({
   error: r.error,
   attachments: Array.isArray(r.attachments) ? r.attachments : [],
   createdAt: r.created_at,
+  startedAt: r.started_at ?? null,
+  finishedAt: r.finished_at ?? null,
+  durationMs: r.duration_ms ?? null,
+  meta: r.meta ?? null,
 });
 
 export async function listMessages(sessionId: string): Promise<ChatMessage[]> {
@@ -160,6 +186,32 @@ export async function sendMessage(
       session_id: sessionId, agent_id: agentId, user_id: userId, role: 'user',
       content, status: 'pending', channel: 'thribus', is_voice: isVoice,
       attachments: attachments && attachments.length ? attachments : null,
+    })
+    .select('*')
+    .single();
+  if (error) throw error;
+  return toMsg(data as Row);
+}
+
+/**
+ * Pedido mandado pro quadro de demandas em vez de rodar no chat: grava a mensagem
+ * do usuário já 'done' (a ponte só pega 'pending', então não executa aqui) com o
+ * vínculo da demanda. O resultado volta nesta conversa (callback da ponte).
+ */
+export async function recordSentToDemands(
+  sessionId: string,
+  agentId: string,
+  userId: string,
+  content: string,
+  demandId: string,
+): Promise<ChatMessage> {
+  if (!supabase) throw new Error('Supabase não configurado');
+  const { data, error } = await supabase
+    .from('collaborator_messages')
+    .insert({
+      session_id: sessionId, agent_id: agentId, user_id: userId, role: 'user',
+      content, status: 'done', channel: 'thribus',
+      meta: { type: 'sent_to_demands', demand_id: demandId },
     })
     .select('*')
     .single();
@@ -241,14 +293,19 @@ export async function waitForReply(
     if (st === 'done') {
       const { data: rows } = await sb
         .from('collaborator_messages')
-        .select('content')
+        .select('content,meta')
         .eq('session_id', userMsg.sessionId)
         .eq('role', 'assistant')
         .eq('is_voice', false) // ignora as transcrições da própria camada de voz
         .gte('created_at', userMsg.createdAt)
         .order('created_at', { ascending: false })
-        .limit(1);
-      return { kind: 'done', content: (rows?.[0] as { content?: string } | undefined)?.content ?? '' };
+        .limit(5);
+      // A resposta DESTE pedido (reply_to); sem o vínculo (ponte antiga), a mais
+      // recente que não seja retorno de demanda chegando no meio.
+      const list = (rows ?? []) as { content?: string; meta?: ChatMessageMeta | null }[];
+      const hit = list.find((r) => r.meta?.reply_to === userMsg.id)
+        ?? list.find((r) => r.meta?.type !== 'demand_callback');
+      return { kind: 'done', content: hit?.content ?? '' };
     }
     await new Promise((r) => setTimeout(r, interval));
   }

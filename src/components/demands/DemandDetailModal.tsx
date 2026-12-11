@@ -2,16 +2,17 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   X, Loader2, Send, AlertTriangle, Folder, Trash2, RefreshCw, Check, Pencil, Save,
-  DollarSign, Clock, Cpu, Link2, ThumbsUp,
+  DollarSign, Clock, Cpu, Link2, ThumbsUp, CalendarClock, MessageSquare, Timer,
 } from 'lucide-react';
 import { useAppStore } from '@/hooks/useAppStore';
 import {
   updateDemand, deleteDemand, retryDemand, listDemandMessages, sendDemandReply, subscribeDemandMessages,
-  type Demand, type DemandMessage, type DemandStatus,
+  demandStartAt, isScheduledFuture, type Demand, type DemandMessage, type DemandStatus,
 } from '@/services/demands';
+import { formatElapsed, spanMs, useNow } from '@/lib/elapsed';
 import { Markdown } from '@/components/shared/Markdown';
 import { MessageSteps } from '@/components/shared/ThinkingActivity';
-import { PRIORITIES, priorityMeta, formatCost, formatDuration, formatTokens, dueMeta, dueTimeFromIso } from './demandUtils';
+import { PRIORITIES, priorityMeta, formatCost, formatDuration, formatTokens, dueMeta, dueTimeFromIso, brParts, brIso, formatStart, formatUntil } from './demandUtils';
 
 const STATUS_LABEL: Record<DemandStatus, string> = {
   todo: 'A fazer', doing: 'Executando', waiting: 'Aguardando você', done: 'Feito', error: 'Erro',
@@ -44,10 +45,17 @@ export function DemandDetailModal({
   const [eProject, setEProject] = useState(demand.project ?? '');
   const [eAgent, setEAgent] = useState(demand.agentId);
   const [ePriority, setEPriority] = useState(demand.priority);
-  const [eDue, setEDue] = useState(demand.dueDate ? demand.dueDate.slice(0, 10) : '');
+  const [eDue, setEDue] = useState(demand.dueDate ? brParts(new Date(demand.dueDate)).date : '');
   const [eDueTime, setEDueTime] = useState(dueTimeFromIso(demand.dueDate));
   const [eTags, setETags] = useState(demand.tags.join(', '));
   const [eDeps, setEDeps] = useState<string[]>(demand.dependsOn);
+  // Início mostrado no form: scheduled_at; legado em fila agendado pelo due_date → o due_date.
+  const startParts = (d: Demand) => {
+    const iso = d.scheduledAt ?? (d.status === 'todo' ? d.dueDate : null);
+    return iso ? brParts(new Date(iso)) : { date: '', time: '' };
+  };
+  const [eStartDate, setEStartDate] = useState(startParts(demand).date);
+  const [eStartTime, setEStartTime] = useState(startParts(demand).time);
 
   const refetch = useCallback(() => { listDemandMessages(demand.id).then(setMessages).catch(() => {}); }, [demand.id]);
   useEffect(() => { refetch(); return subscribeDemandMessages(demand.id, refetch); }, [demand.id, refetch]);
@@ -62,13 +70,17 @@ export function DemandDetailModal({
     setEProject(demand.project ?? '');
     setEAgent(demand.agentId);
     setEPriority(demand.priority);
-    setEDue(demand.dueDate ? demand.dueDate.slice(0, 10) : '');
+    setEDue(demand.dueDate ? brParts(new Date(demand.dueDate)).date : '');
     setEDueTime(dueTimeFromIso(demand.dueDate));
     setETags(demand.tags.join(', '));
     setEDeps(demand.dependsOn);
+    setEStartDate(startParts(demand).date);
+    setEStartTime(startParts(demand).time);
   }, [demand, editing]);
 
   const working = demand.status === 'doing';
+  const scheduled = isScheduledFuture(demand);
+  const now = useNow(working || scheduled, working ? 1000 : 30_000);
   const hasPending = messages.some((m) => m.role === 'user' && m.status === 'pending');
   const prio = priorityMeta(demand.priority);
   const due = dueMeta(demand.dueDate);
@@ -96,6 +108,14 @@ export function DemandDetailModal({
   }
 
   async function saveEdits() {
+    const dueIso = eDue ? brIso(eDue, eDueTime || '23:59') : null;
+    if (eDue && !dueIso) { addToast('Data do prazo de entrega inválida', 'red'); return; }
+    // Só re-agenda se o Charles mexeu no início (editar o título de uma demanda
+    // legada não pode fazê-la rodar na hora).
+    const sp = startParts(demand);
+    const startChanged = demand.status === 'todo' && (eStartDate !== sp.date || eStartTime !== sp.time);
+    const startIso = eStartDate ? brIso(eStartDate, eStartTime || '08:00') : new Date().toISOString();
+    if (startChanged && !startIso) { addToast('Data de início inválida', 'red'); return; }
     await act(async () => {
       await updateDemand(demand.id, {
         title: eTitle.trim() || demand.title,
@@ -105,9 +125,11 @@ export function DemandDetailModal({
         priority: ePriority,
         // Sem hora escolhida = fim do dia. Fuso Brasil explícito (-03:00) — sem
         // isso o cálculo do agendamento vaza pro horário local do navegador.
-        dueDate: eDue ? `${eDue}T${eDueTime || '23:59'}:00-03:00` : null,
+        dueDate: dueIso,
         tags: eTags.split(',').map((t) => t.trim()).filter(Boolean),
         dependsOn: eDeps,
+        // só mexe no início se a demanda ainda não rodou e o campo foi alterado
+        ...(startChanged ? { scheduledAt: startIso } : {}),
       });
       setEditing(false);
     }, 'Demanda atualizada');
@@ -132,7 +154,9 @@ export function DemandDetailModal({
               {demand.project && <Chip><Folder size={9} /> {demand.project}</Chip>}
               <span className={`px-1.5 py-0.5 rounded-full ${working ? 'bg-semantic-blue/15 text-semantic-blue' : demand.status === 'waiting' ? 'bg-semantic-amber/15 text-semantic-amber' : demand.status === 'error' ? 'bg-semantic-red/15 text-semantic-red' : 'bg-surface-3 text-creme-dim'}`}>{working ? 'executando…' : STATUS_LABEL[demand.status]}</span>
               {demand.priority !== 0 && <span className="px-1.5 py-0.5 rounded-full" style={{ background: `${prio.color}22`, color: prio.color }}>{prio.label}</span>}
-              {due && <span className={`px-1.5 py-0.5 rounded-full ${due.overdue ? 'bg-semantic-red/15 text-semantic-red' : 'bg-surface-3 text-creme-dim'}`}>{due.label}</span>}
+              {scheduled && <span className="px-1.5 py-0.5 rounded-full bg-semantic-blue/15 text-semantic-blue flex items-center gap-1"><CalendarClock size={9} /> começa {formatStart(demandStartAt(demand))} · {formatUntil(demandStartAt(demand), now)}</span>}
+              {due && <span className={`px-1.5 py-0.5 rounded-full ${due.overdue && demand.status !== 'done' ? 'bg-semantic-red/15 text-semantic-red' : 'bg-surface-3 text-creme-dim'}`}>prazo: {due.label}</span>}
+              {demand.callbackSessionId && <Chip><MessageSquare size={9} /> retorna pro chat</Chip>}
               {parent && <Chip><Link2 size={9} /> sub de: {parent.title.slice(0, 24)}</Chip>}
               {demand.tags.map((t) => <Chip key={t}>#{t}</Chip>)}
             </div>
@@ -152,7 +176,7 @@ export function DemandDetailModal({
                 demand.description && <Bubble who="Charles" side="user"><span className="whitespace-pre-wrap">{demand.description}</span></Bubble>
               )}
               {!editing && demand.result && <Bubble who={name} side="agent"><Markdown text={demand.result} /></Bubble>}
-              <MessageSteps refId={demand.id} className="-mt-1 ml-9" />
+              <MessageSteps refId={demand.id} className="-mt-1 ml-9" live={working} startedAt={demand.startedAt} durationMs={demand.durationMs || null} />
               {!editing && messages.map((m) =>
                 m.status === 'error' ? (
                   <Bubble key={m.id} who={name} side="agent"><span className="text-semantic-red flex items-start gap-1.5"><AlertTriangle size={12} className="mt-0.5 shrink-0" /> {m.error || 'Falhou ao responder'}</span></Bubble>
@@ -163,11 +187,19 @@ export function DemandDetailModal({
                 ),
               )}
               {(working || hasPending) && (
-                <div className="flex items-center gap-2 text-[12px] text-semantic-blue pl-1"><Loader2 size={13} className="animate-spin" /> {name} está trabalhando nisso…</div>
+                <div className="flex items-center gap-2 text-[12px] text-semantic-blue pl-1">
+                  <Loader2 size={13} className="animate-spin" /> {name} está trabalhando nisso…
+                  {working && demand.startedAt && <span className="flex items-center gap-1 font-mono tabular-nums text-creme-faint"><Timer size={12} /> {formatElapsed(spanMs(demand.startedAt, null, now))}</span>}
+                </div>
               )}
               <div ref={threadEnd} />
             </div>
-            {userId && !editing && (
+            {userId && !editing && scheduled && (
+              <div className="px-5 py-3 border-t border-default shrink-0 text-[12px] text-creme-mute">
+                Agendada — começa {formatStart(demandStartAt(demand))}. Pra mudar algo antes disso, use <b className="text-creme-dim">Editar</b>; o thread abre depois que ela rodar.
+              </div>
+            )}
+            {userId && !editing && !scheduled && (
               <div className="px-5 py-3 border-t border-default shrink-0">
                 {/* Aprovação rápida quando o agente espera você */}
                 {demand.status === 'waiting' && (
@@ -197,6 +229,12 @@ export function DemandDetailModal({
                 <Metric icon={<Cpu size={12} />} label="tokens" value={formatTokens(demand.totalTokens)} />
               </div>
               {demand.retryCount > 0 && <div className="text-[10.5px] text-creme-faint mt-1.5">{demand.retryCount} tentativa(s) de retry</div>}
+              <div className="mt-2 space-y-0.5 text-[10.5px] text-creme-faint">
+                <div>Início: <span className="text-creme-dim">{formatStart(demandStartAt(demand))}</span>{demand.startedAt && <> · rodou {formatStart(demand.startedAt)}</>}</div>
+                {(demand.model || demand.effort) && <div>Modelo: <span className="text-creme-dim">{demand.model ?? 'padrão'}{demand.effort ? ` · ${demand.effort}` : ''}</span></div>}
+                {demand.maxMinutes && <div>Tempo máximo: <span className="text-creme-dim">{demand.maxMinutes} min</span></div>}
+                {demand.workingDir && <div className="truncate" title={demand.workingDir}>Pasta: <span className="text-creme-dim font-mono">{demand.workingDir}</span></div>}
+              </div>
             </Section>
 
             {/* Ações rápidas */}
@@ -237,18 +275,28 @@ export function DemandDetailModal({
                       ))}
                     </div>
                   </div>
+                  {demand.status === 'todo' && (
+                    <div>
+                      <label className="text-[10px] text-creme-faint">Início da execução</label>
+                      <div className="flex gap-1 mt-0.5">
+                        <input type="date" max="9999-12-31" className="input flex-1 text-[12px]" value={eStartDate} onChange={(e) => setEStartDate(e.target.value)} />
+                        <input type="time" className="input w-[86px] text-[12px]" value={eStartTime} onChange={(e) => setEStartTime(e.target.value)} />
+                      </div>
+                      <p className="text-[10px] text-creme-faint mt-0.5">Vazio = entra na fila agora.</p>
+                    </div>
+                  )}
                   <div className="grid grid-cols-2 gap-2">
                     <div>
-                      <label className="text-[10px] text-creme-faint">Prazo</label>
+                      <label className="text-[10px] text-creme-faint">Prazo de entrega</label>
                       <div className="flex gap-1 mt-0.5">
-                        <input type="date" className="input flex-1 text-[12px]" value={eDue} onChange={(e) => setEDue(e.target.value)} />
+                        <input type="date" max="9999-12-31" className="input flex-1 text-[12px]" value={eDue} onChange={(e) => setEDue(e.target.value)} />
                         <input
                           type="time"
                           className="input w-[86px] text-[12px] disabled:opacity-40"
                           value={eDueTime}
                           disabled={!eDue}
                           onChange={(e) => setEDueTime(e.target.value)}
-                          title="Hora do agendamento (vazio = fim do dia, 23:59)"
+                          title="Hora do prazo (vazio = fim do dia, 23:59)"
                         />
                       </div>
                     </div>

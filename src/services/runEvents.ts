@@ -13,20 +13,25 @@ export interface RunEvent {
   input: string | null;
   result: string | null;
   createdAt: string;
+  /** Fim do passo (tool_result chegou). Duração = finishedAt - createdAt. */
+  finishedAt: string | null;
 }
 
-interface Row { id: string; kind: string; label: string | null; detail: string | null; input: string | null; result: string | null; created_at: string; }
+interface Row { id: string; kind: string; label: string | null; detail: string | null; input: string | null; result: string | null; created_at: string; finished_at?: string | null; }
 
 export async function listRunEvents(refId: string): Promise<RunEvent[]> {
   if (!supabase || !refId) return [];
   const { data, error } = await supabase
     .from('run_events')
-    .select('id,kind,label,detail,input,result,created_at')
+    .select('*')
     .eq('ref_id', refId)
     .order('seq', { ascending: true })
     .order('created_at', { ascending: true });
   if (error) throw error;
-  return (data as Row[]).map((r) => ({ id: r.id, kind: r.kind, label: r.label, detail: r.detail, input: r.input, result: r.result, createdAt: r.created_at }));
+  return (data as Row[]).map((r) => ({
+    id: r.id, kind: r.kind, label: r.label, detail: r.detail, input: r.input, result: r.result,
+    createdAt: r.created_at, finishedAt: r.finished_at ?? null,
+  }));
 }
 
 let seqN = 0;
@@ -35,7 +40,8 @@ export function subscribeRunEvents(refId: string, onChange: () => void): () => v
   if (!sb || !refId) return () => {};
   const ch = sb
     .channel(`run-events:${refId}:${++seqN}`)
-    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'run_events', filter: `ref_id=eq.${refId}` }, () => onChange())
+    // '*' (não só INSERT): o fim de cada passo chega como UPDATE (finished_at/result).
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'run_events', filter: `ref_id=eq.${refId}` }, () => onChange())
     .subscribe();
   return () => { sb.removeChannel(ch); };
 }

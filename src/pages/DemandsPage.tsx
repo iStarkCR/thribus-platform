@@ -1,19 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ListChecks, Plus, Loader2, Trash2, Folder, AlertTriangle, RefreshCw, Search,
-  LayoutGrid, Clock, BarChart3, DollarSign, Link2, Layers,
+  LayoutGrid, Clock, BarChart3, DollarSign, Link2, Layers, CalendarClock, Timer, MessageSquare,
 } from 'lucide-react';
 import { useSession } from '@/hooks/useSession';
 import { useAppStore } from '@/hooks/useAppStore';
 import {
   listDemands, updateDemand, deleteDemand, retryDemand, subscribeDemands,
-  demandsConfigured, type Demand, type DemandStatus,
+  demandsConfigured, demandStartAt, isScheduledFuture, type Demand, type DemandStatus,
 } from '@/services/demands';
+import { DateRangeFilter, dayRange, inRange, todayBR, ymdOf, type RangeValue } from '@/components/demands/DateRangeFilter';
+import { formatElapsed, spanMs, useNow } from '@/lib/elapsed';
 import { AddDemandModal } from '@/components/demands/AddDemandModal';
 import { DemandDetailModal } from '@/components/demands/DemandDetailModal';
 import { RoutinesPanel } from '@/components/demands/RoutinesPanel';
 import { DemandsDashboard } from '@/components/demands/DemandsDashboard';
-import { priorityMeta, formatCost, dueMeta } from '@/components/demands/demandUtils';
+import { priorityMeta, formatCost, formatDuration, dueMeta, formatStart, formatUntil } from '@/components/demands/demandUtils';
 
 const COLUMNS: { key: DemandStatus; label: string; dot: string; accent: string }[] = [
   { key: 'todo', label: 'A fazer · fila', dot: '#64748b', accent: 'text-creme-mute' },
@@ -42,6 +44,8 @@ export function DemandsPage() {
   const [filterAgent, setFilterAgent] = useState('');
   const [filterProject, setFilterProject] = useState('');
   const [groupByProject, setGroupByProject] = useState(false);
+  // Quadro sempre abre no DIA (agendadas/criadas hoje); calendário abre o intervalo.
+  const [range, setRange] = useState<RangeValue>(() => dayRange(todayBR()));
 
   const agentName = useCallback((id: string) => agents.find((a) => a.id === id)?.name ?? id, [agents]);
 
@@ -62,16 +66,32 @@ export function DemandsPage() {
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return demands.filter((d) => {
+      if (!inRange(ymdOf(demandStartAt(d)), range)) return false;
       if (filterAgent && d.agentId !== filterAgent) return false;
       if (filterProject && d.project !== filterProject) return false;
       if (q && !(`${d.title} ${d.description ?? ''} ${d.tags.join(' ')}`.toLowerCase().includes(q))) return false;
       return true;
     });
-  }, [demands, search, filterAgent, filterProject]);
+  }, [demands, search, filterAgent, filterProject, range]);
+
+  // Pendências fora do período filtrado (rodando, aguardando você, erro) — não
+  // podem sumir só porque são de outro dia.
+  const outsidePending = useMemo(
+    () => (range ? demands.filter((d) => ['doing', 'waiting', 'error'].includes(d.status) && !inRange(ymdOf(demandStartAt(d)), range)).length : 0),
+    [demands, range],
+  );
 
   const byStatus = useMemo(() => {
     const m: Record<DemandStatus, Demand[]> = { todo: [], doing: [], waiting: [], done: [], error: [] };
     for (const d of filtered) m[d.status]?.push(d);
+    // Fila: prontas primeiro (prioridade), depois as agendadas pela hora de início.
+    const now = Date.now();
+    m.todo.sort((a, b) => {
+      const fa = isScheduledFuture(a, now), fb = isScheduledFuture(b, now);
+      if (fa !== fb) return fa ? 1 : -1;
+      if (fa) return demandStartAt(a).localeCompare(demandStartAt(b));
+      return b.priority - a.priority || demandStartAt(a).localeCompare(demandStartAt(b));
+    });
     return m;
   }, [filtered]);
 
@@ -108,12 +128,12 @@ export function DemandsPage() {
             <ListChecks size={18} className="text-brand" /> Demandas do time
           </h1>
           <p className="text-[12.5px] text-creme-mute mt-0.5">
-            Central de comando do time de IA. O time lê a fila <b className="text-creme">A fazer</b> e executa.
+            Central de comando do time de IA. Cada demanda começa no <b className="text-creme">horário agendado</b> — o time pega da fila e executa.
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
           {waitingCount > 0 && (
-            <button onClick={() => { setTab('board'); setFilterAgent(''); }} className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-semantic-amber/15 text-semantic-amber text-[12.5px] font-semibold hover:bg-semantic-amber/25 transition-colors">
+            <button onClick={() => { setTab('board'); setFilterAgent(''); setRange(null); }} className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-semantic-amber/15 text-semantic-amber text-[12.5px] font-semibold hover:bg-semantic-amber/25 transition-colors">
               <AlertTriangle size={14} /> {waitingCount} aguardando você
             </button>
           )}
@@ -140,6 +160,12 @@ export function DemandsPage() {
         <div className="flex-1 min-h-0 flex flex-col">
           {/* Filtros */}
           <div className="flex flex-wrap items-center gap-2 mb-3 shrink-0">
+            <DateRangeFilter value={range} onChange={setRange} />
+            {outsidePending > 0 && (
+              <button onClick={() => setRange(null)} className="flex items-center gap-1 px-2 py-1.5 rounded-lg text-[12px] font-semibold text-semantic-amber hover:bg-semantic-amber/10 transition-colors" title="Rodando, aguardando você ou com erro — de outros dias">
+                <AlertTriangle size={12} /> +{outsidePending} pendente(s) de outros dias
+              </button>
+            )}
             <div className="relative">
               <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-creme-faint" />
               <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Buscar…" className="input pl-8 py-1.5 text-[12.5px] w-44" />
@@ -216,7 +242,19 @@ export function DemandsPage() {
       {tab === 'dashboard' && <div className="flex-1 min-h-0 overflow-y-auto [scrollbar-width:thin]"><DemandsDashboard demands={demands} agentName={agentName} /></div>}
 
       {addOpen && userId && (
-        <AddDemandModal userId={userId} agents={agents} onClose={() => setAddOpen(false)} onCreated={(d) => { setDemands((prev) => [d, ...prev]); setAddOpen(false); }} />
+        <AddDemandModal
+          userId={userId}
+          agents={agents}
+          projects={projects}
+          demands={demands}
+          onClose={() => setAddOpen(false)}
+          onCreated={(d) => {
+            setDemands((prev) => [d, ...prev]);
+            setAddOpen(false);
+            // agendou pra outro dia → leva o filtro até lá pra ver o card
+            if (range && !inRange(ymdOf(demandStartAt(d)), range)) setRange(dayRange(ymdOf(demandStartAt(d))));
+          }}
+        />
       )}
       {detail && (
         <DemandDetailModal
@@ -250,6 +288,11 @@ function DemandCard({ d, agentName, onOpen, onRemove, onRetry, onDragStart }: {
 }) {
   const prio = priorityMeta(d.priority);
   const due = dueMeta(d.dueDate);
+  const now = useNow(d.status === 'doing' || isScheduledFuture(d), d.status === 'doing' ? 1000 : 30_000);
+  // Date.now() (não o `now` do useNow, que só anda a cada 30s): demanda que acabou
+  // de ficar pronta não pode seguir com o badge "agendada".
+  const scheduled = isScheduledFuture(d);
+  const startIso = demandStartAt(d);
   return (
     <div
       draggable
@@ -271,7 +314,19 @@ function DemandCard({ d, agentName, onOpen, onRemove, onRetry, onDragStart }: {
         <span className="px-1.5 py-0.5 rounded-full bg-surface-3 text-creme-dim font-medium">{agentName(d.agentId)}</span>
         {d.priority !== 0 && <span className="px-1.5 py-0.5 rounded-full font-semibold" style={{ background: `${prio.color}22`, color: prio.color }}>{prio.label}</span>}
         {d.project && <span className="flex items-center gap-1"><Folder size={10} /> {d.project}</span>}
-        {due && <span className={due.overdue ? 'text-semantic-red font-semibold' : ''}>{due.label}</span>}
+        {scheduled && (
+          <span className="flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-semantic-blue/15 text-semantic-blue font-semibold" title={`Entra na fila ${formatStart(startIso)}`}>
+            <CalendarClock size={10} /> {formatStart(startIso)} · {formatUntil(startIso, now)}
+          </span>
+        )}
+        {d.status === 'doing' && d.startedAt && (
+          <span className="flex items-center gap-0.5 font-mono tabular-nums text-semantic-blue" title="rodando há"><Timer size={10} /> {formatElapsed(spanMs(d.startedAt, null, now))}</span>
+        )}
+        {d.status === 'done' && d.durationMs > 0 && (
+          <span className="flex items-center gap-0.5 font-mono tabular-nums" title="tempo de execução"><Timer size={10} /> {formatDuration(d.durationMs)}</span>
+        )}
+        {d.callbackSessionId && <span className="flex items-center gap-0.5" title="O resultado volta pro chat de origem"><MessageSquare size={10} /> chat</span>}
+        {due && <span className={due.overdue && d.status !== 'done' ? 'text-semantic-red font-semibold' : ''}>prazo: {due.label}</span>}
         {d.dependsOn.length > 0 && <span className="flex items-center gap-0.5" title="depende de outras"><Link2 size={10} /> {d.dependsOn.length}</span>}
         {d.status === 'done' && d.costUsd > 0 && <span className="flex items-center gap-0.5 text-gold-bright/80"><DollarSign size={10} />{formatCost(d.costUsd).replace('$', '')}</span>}
         {d.status === 'doing' && <Loader2 size={11} className="animate-spin text-semantic-blue" />}

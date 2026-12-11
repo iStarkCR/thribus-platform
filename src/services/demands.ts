@@ -28,8 +28,29 @@ export interface Demand {
   orchestrate: boolean;
   startedAt: string | null;
   finishedAt: string | null;
+  /** Início da execução: a ponte só pega quando chegar a hora. null = legado (roda já / due_date). */
+  scheduledAt: string | null;
+  /** Execução configurável (null = Cortex Brain global). */
+  model: string | null;
+  effort: string | null;
+  maxMinutes: number | null;
+  workingDir: string | null;
+  /** Conversa do chat que recebe o resultado ao terminar. */
+  callbackSessionId: string | null;
+  originMessageId: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** Quando a demanda entra (ou entrou) na fila — o que define "a demanda do dia". */
+export function demandStartAt(d: Pick<Demand, 'scheduledAt' | 'dueDate' | 'status' | 'createdAt'>): string {
+  // Legado sem scheduled_at: na fila, o due_date era o agendamento.
+  return d.scheduledAt ?? (d.status === 'todo' && d.dueDate ? d.dueDate : d.createdAt);
+}
+
+/** Na fila mas ainda esperando o horário agendado. */
+export function isScheduledFuture(d: Pick<Demand, 'scheduledAt' | 'dueDate' | 'status' | 'createdAt'>, now = Date.now()): boolean {
+  return d.status === 'todo' && new Date(demandStartAt(d)).getTime() > now;
 }
 
 export const demandsConfigured = Boolean(supabase);
@@ -43,6 +64,9 @@ interface Row {
   retry_count: number | null; depends_on: string[] | null; due_date: string | null;
   tags: string[] | null; orchestrate: boolean | null;
   started_at: string | null; finished_at: string | null;
+  scheduled_at?: string | null; model?: string | null; effort?: string | null;
+  max_minutes?: number | null; working_dir?: string | null;
+  callback_session_id?: string | null; origin_message_id?: string | null;
 }
 
 const toDemand = (r: Row): Demand => ({
@@ -54,6 +78,10 @@ const toDemand = (r: Row): Demand => ({
   retryCount: r.retry_count ?? 0, dependsOn: r.depends_on ?? [], dueDate: r.due_date,
   tags: r.tags ?? [], orchestrate: r.orchestrate ?? false,
   startedAt: r.started_at, finishedAt: r.finished_at,
+  scheduledAt: r.scheduled_at ?? null,
+  model: r.model ?? null, effort: r.effort ?? null, maxMinutes: r.max_minutes ?? null,
+  workingDir: r.working_dir ?? null,
+  callbackSessionId: r.callback_session_id ?? null, originMessageId: r.origin_message_id ?? null,
   createdAt: r.created_at, updatedAt: r.updated_at,
 });
 
@@ -73,6 +101,8 @@ export async function createDemand(
   input: {
     title: string; description?: string; project?: string; agentId?: string; priority?: number;
     parentId?: string; dueDate?: string | null; tags?: string[]; dependsOn?: string[]; orchestrate?: boolean;
+    scheduledAt?: string | null; model?: string | null; effort?: string | null; maxMinutes?: number | null;
+    workingDir?: string | null; callbackSessionId?: string | null; originMessageId?: string | null;
   },
 ): Promise<Demand> {
   if (!supabase) throw new Error('Supabase não configurado');
@@ -90,6 +120,14 @@ export async function createDemand(
       tags: input.tags ?? [],
       depends_on: input.dependsOn ?? [],
       orchestrate: input.orchestrate ?? false,
+      // Sem início explícito = agora (nunca mais "sem data → roda quando der").
+      scheduled_at: input.scheduledAt ?? new Date().toISOString(),
+      model: input.model ?? null,
+      effort: input.effort ?? null,
+      max_minutes: input.maxMinutes ?? null,
+      working_dir: input.workingDir ?? null,
+      callback_session_id: input.callbackSessionId ?? null,
+      origin_message_id: input.originMessageId ?? null,
     })
     .select('*')
     .single();
@@ -159,7 +197,8 @@ export async function updateDemand(
   patch: {
     status?: DemandStatus; title?: string; description?: string | null; project?: string | null;
     agentId?: string; priority?: number; dueDate?: string | null; tags?: string[]; dependsOn?: string[];
-    orchestrate?: boolean;
+    orchestrate?: boolean; scheduledAt?: string | null; model?: string | null; effort?: string | null;
+    maxMinutes?: number | null; workingDir?: string | null;
   },
 ): Promise<void> {
   if (!supabase) return;
@@ -174,6 +213,11 @@ export async function updateDemand(
   if (patch.tags !== undefined) row.tags = patch.tags;
   if (patch.dependsOn !== undefined) row.depends_on = patch.dependsOn;
   if (patch.orchestrate !== undefined) row.orchestrate = patch.orchestrate;
+  if (patch.scheduledAt !== undefined) row.scheduled_at = patch.scheduledAt;
+  if (patch.model !== undefined) row.model = patch.model;
+  if (patch.effort !== undefined) row.effort = patch.effort;
+  if (patch.maxMinutes !== undefined) row.max_minutes = patch.maxMinutes;
+  if (patch.workingDir !== undefined) row.working_dir = patch.workingDir;
   const { error } = await supabase.from('team_demands').update(row).eq('id', id);
   if (error) throw error;
 }
@@ -188,7 +232,9 @@ export async function retryDemand(id: string): Promise<void> {
     .from('team_demands')
     .update({
       status: 'todo', error: null, retry_count: 0, started_at: null, finished_at: null,
-      cost_usd: 0, total_tokens: 0, duration_ms: 0,
+      cost_usd: 0, total_tokens: 0, duration_ms: 0, result: null,
+      // re-rodar = agora (sem isso uma demanda agendada pro futuro esperaria de novo)
+      scheduled_at: new Date().toISOString(),
     })
     .eq('id', id);
   if (error) throw error;

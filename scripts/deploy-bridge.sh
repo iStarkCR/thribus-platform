@@ -25,6 +25,34 @@ LABEL="com.thribus.bukowiski-bridge"
 echo "🔎 Validando sintaxe do repo…"
 node --check "$REPO_BRIDGE" || { echo "❌ sintaxe inválida — abortado (produção intacta)"; exit 1; }
 
+# A ponte depende das colunas da migration 20261210_demands_schedule_callback_timing
+# (scheduled_at, started_at, meta…). Subir a ponte ANTES da migration derruba o
+# chat (o claim da mensagem falha). Confere no banco antes de tocar em produção.
+echo "🔎 Conferindo schema no Supabase…"
+ENV_FILE="$HOME/.thribus/bukowiski-bridge.env"
+[ -f "$ENV_FILE" ] || { echo "❌ $ENV_FILE não encontrado"; exit 1; }
+# shellcheck disable=SC1090
+SUPA_URL=$(bash -c "source '$ENV_FILE' >/dev/null 2>&1; echo \$SUPABASE_URL")
+SUPA_KEY=$(bash -c "source '$ENV_FILE' >/dev/null 2>&1; echo \$SUPABASE_SERVICE_ROLE_KEY")
+for probe in "team_demands?select=scheduled_at,callback_session_id,callback_sent_at&limit=1" "collaborator_messages?select=started_at,meta&limit=1" "run_events?select=finished_at&limit=1" "demand_messages?select=started_at,interrupts&limit=1"; do
+  code=$(curl -s -o /dev/null -w '%{http_code}' "$SUPA_URL/rest/v1/$probe" -H "apikey: $SUPA_KEY" -H "Authorization: Bearer $SUPA_KEY")
+  [ "$code" = "200" ] || { echo "❌ schema desatualizado ($probe → HTTP $code). Aplique supabase/migrations/20261210_demands_schedule_callback_timing.sql antes. Produção intacta."; exit 1; }
+done
+echo "✅ schema ok"
+
+# Reiniciar com execução em voo interrompe o trabalho (e a ponte antiga não grava
+# started_at, então a nova não sabe se a msg chegou a começar). Espera a fila
+# esvaziar; FORCE=1 pula a checagem.
+if [ "${FORCE:-0}" != "1" ]; then
+  busy=""
+  for q in "collaborator_messages?select=id&status=eq.processing&limit=1" "team_demands?select=id&status=eq.doing&limit=1" "demand_messages?select=id&status=eq.processing&limit=1"; do
+    body=$(curl -s "$SUPA_URL/rest/v1/$q" -H "apikey: $SUPA_KEY" -H "Authorization: Bearer $SUPA_KEY")
+    [ "$body" = "[]" ] || busy="$busy ${q%%\?*}"
+  done
+  [ -z "$busy" ] || { echo "⏸️  Há execução em andamento ($busy ). Rode de novo quando terminar, ou FORCE=1 $0. Produção intacta."; exit 1; }
+  echo "✅ nada em execução"
+fi
+
 mkdir -p "$PROD_DIR"
 if [ -f "$PROD_BRIDGE" ]; then
   TS=$(date +%Y%m%d-%H%M%S)
