@@ -1,24 +1,35 @@
 /**
- * Planta do Escritório 3D (módulo puro, sem three/DOM). Especificação: docs/ESCRITORIO-3D.md, "Planta".
+ * Planta do Escritório 3D (módulo puro, sem three/DOM). Especificação: docs/ESCRITORIO-3D.md,
+ * "Planta" e "Andares".
  *
- * Prédio retangular centrado na origem: faixa norte de salas (z menores, fundo), corredor
- * leste-oeste, faixa sul de salas (frente, entrada principal na recepção) e, a leste, o
- * Lounge & Café ocupando a profundidade toda, aberto para o corredor. Terraço (deck) fora do
- * prédio a leste do lounge; jardim em volta.
+ * Prédio retangular centrado na origem, com três andares no mesmo XZ (`plan.levels`):
+ * - Térreo (0): faixa norte de salas (z menores, fundo), corredor leste-oeste, faixa sul de salas
+ *   (frente, entrada principal na recepção) e, a leste, o Lounge & Café ocupando a profundidade
+ *   toda, aberto para o corredor, com o núcleo da escada encostado na parede norte. Terraço (deck)
+ *   fora do prédio a leste do lounge; jardim em volta. No oeste da faixa norte, a suíte do
+ *   supervisor ('coo'); a reunião geral cresce com o time (uma cadeira por colaborador).
+ * - 1º andar (1): mesmas faixas e corredor; a Diretoria do CEO ('ceo') logo acima da suíte do
+ *   supervisor, estúdio e auditório no fim das faixas (perto da escada), até duas salas de
+ *   convivência por faixa na sobra; na coluna leste o vão da escada, o patamar e o lounge.
+ * - Laje (2): deque com guarda-corpo sobre a coluna leste e a casinha da escada.
+ * Escada em U (`plan.stairs`): lance A térreo → 1º andar na pista sul, subindo de oeste para leste;
+ * lance B 1º andar → laje na pista norte (junto da parede), subindo de leste para oeste.
  *
  * Determinística: mesma entrada → mesma planta (nada de Math.random; variações vêm do hash dos ids).
  *
  * Convenções (types.ts): X leste, Z sul. Móvel rot 0 = frente para +Z; Spot.rot = yaw para onde o
  * personagem olha (0 = +Z, PI/2 = +X). Mesa/mesa executiva: frente = lado de quem senta (monitor no
  * fundo). Balcão da recepção: frente = lado das visitas. Itens de parede: fundo encostado na face
- * interna da parede.
+ * interna da parede. Salas, paredes, móveis e spots do térreo omitem `level`; os de cima o trazem,
+ * sempre igual ao da sala.
  */
-import { CEO_ID } from './types';
+import { CEO_ID, MEETING_HEAD_GROUP } from './types';
 import type {
   FloorKind,
   FloorPlan,
   FurnitureSpec,
   FurnitureType,
+  LevelInfo,
   OfficeAgent,
   OfficeInput,
   OfficeSector,
@@ -30,10 +41,11 @@ import type {
   Spot,
   SpotKind,
   SpotPose,
+  StairLink,
   Vec2,
   WallSpec,
 } from './types';
-import { FURNITURE_SIZES, SEAT_Y, blockingFootprint } from './furniture-sizes';
+import { COUNTER_H, FURNITURE_SIZES, LEVEL_H, SEAT_Y, blockingFootprint } from './furniture-sizes';
 
 // ─── Escala ──────────────────────────────────────────────────────────────────
 
@@ -50,26 +62,69 @@ export const SILL = 0.8;
 export const WIN_TOP = 2.2;
 export const LOUNGE_W = 10.5;
 
+/** Largura fixa das suítes executivas (Diretoria do CEO e suíte do supervisor). */
 export const CEO_ROOM_W = 10.5;
 /** Largura antiga da Diretoria, usada só na distribuição dos setores pelas faixas. */
 const CEO_ASSIGN_W = 5.5;
-/** Onde a divisória de vidro corta a Diretoria (m a partir da parede oeste). */
+/** Onde a divisória de vidro corta a suíte (m a partir da parede oeste). */
 export const CEO_SPLIT_U = 5.4;
 export const COO_ROOM_MIN_W = 5.0;
 export const RECEPTION_W = 6.0;
+/** Largura mínima da sala de reunião geral (a de antes: mesa de 3,6 m com 4 cadeiras por lado). */
 export const MEETING_W = 7.0;
+/** Reunião geral: uma cadeira executiva por colaborador nas laterais, de MIN a MAX (16 por lado). */
+export const MEETING_MIN_SEATS = 8;
+export const MEETING_MAX_SEATS = 32;
+/** Passo das cadeiras executivas ao longo da mesa (0,65 de cadeira + folga). */
+export const MEETING_SEAT_PITCH = 0.8;
+const MEETING_TABLE_MIN = 3.6;
+/** Folgas da sala de reunião: face da parede oeste → centro da cabeceira; ponta da mesa → face da parede do telão. */
+const MEETING_HEAD_CLEAR = 1.14;
+const MEETING_FOOT_CLEAR = 1.64;
+/**
+ * Telão da reunião geral: base acima do encosto da cadeira da cabeceira (na frente dele) e topo
+ * 0,1 m abaixo da parede interna; o que sobra de parede soma MARGIN nas duas pontas.
+ */
+export const MEETING_TV_BOTTOM = 0.95;
+export const MEETING_TV_H = r4(WALL_INT_H - 0.1 - MEETING_TV_BOTTOM);
+export const MEETING_TV_MARGIN = 1.2;
 export const BATHROOM_W = 3.6;
 /**
  * Salas fixas que não entram na escolha de faixa dos setores (assignW 0).
- * NOC + estúdio = auditório + jogos: as duas faixas ganham a mesma largura, então
- * o espaço colaborativo, a recepção e a Diretoria ficam do tamanho de antes e a
- * decoração salva nelas continua no lugar.
+ * Térreo: NOC (norte) = jogos (sul), as duas faixas ganham a mesma largura, então o espaço
+ * colaborativo, a recepção e a Diretoria ficam do tamanho de antes e a decoração salva nelas
+ * continua no lugar. Estúdio e auditório ficam no 1º andar.
  */
 export const NOC_W = 7.5;
 export const STUDIO_W = 8.0;
 export const AUDITORIUM_W = 8.5;
-export const GAME_W = 7.0;
+export const GAME_W = 7.5;
+/**
+ * 1º andar: a sobra da faixa vira 1 sala de convivência (2 acima de LEISURE_SPLIT_W, de tipos
+ * alternados); abaixo de LEISURE_MIN_W soma na sala fixa vizinha.
+ */
+const LEISURE_SPLIT_W = 18.0;
+const LEISURE_MIN_W = 3.0;
+/** Nomes das salas de convivência por tipo (sem número: a segunda do mesmo tipo no andar usa o 2º nome). */
+const LEISURE_LABELS: Record<'reading' | 'chill', readonly [string, string]> = {
+  reading: ['Espaço de leitura', 'Biblioteca'],
+  chill: ['Área de descompressão', 'Sala de descanso'],
+};
+/**
+ * Núcleo da escada no lounge (coluna leste), encostado na parede norte e correndo em X: ponta
+ * oeste a STAIR_U0 m do eixo da parede oeste do lounge. Pista B (norte, junto da parede) e pista A
+ * (sul), cada uma com metade de `FURNITURE_SIZES.stairs.w`; comprimento `FURNITURE_SIZES.stairs.d`.
+ * Sobra a oeste o pé da escada (térreo) e a saída da casinha (laje); a leste, o patamar do 1º andar.
+ */
+export const STAIR_U0 = 2.7;
+/**
+ * Distância da ponta do lance até `bottom`/`top` do StairLink: o ponto fica fora da pegada do
+ * móvel + folga da grade (célula 0.25) e a altura linear ao longo do path erra pouco nas pontas.
+ */
+export const STAIR_LANDING = 0.3;
 export const SECTOR_MIN_W = 5.0;
+/** Espaço colaborativo mais estreito que ainda vira sala (porta + nicho verde). */
+const OPEN_NICHE_W = 1.6;
 /** Sala de uma pessoa só em setores de apoio (jurídico/governança/contabilidade). */
 export const COMPACT_ROOM_W = 3.8;
 const COMPACT_SECTOR = /jur[ií]dic|governan|legal|contab|compliance/i;
@@ -87,6 +142,27 @@ export const SITE_MARGIN = { north: 6, west: 6, eastBeyondTerrace: 8, south: 10 
 /** Largura da sala de setor para n colaboradores (ilhas de 2 mesas, passo 2.1 m). */
 export function sectorRoomWidth(n: number): number {
   return Math.max(SECTOR_MIN_W, Math.ceil(n / 2) * ISLAND_PITCH + 2.0);
+}
+
+/** Cadeiras nas laterais da mesa de reunião geral para n colaboradores. */
+export function meetingSeats(n: number): number {
+  return Math.min(MEETING_MAX_SEATS, Math.max(MEETING_MIN_SEATS, n));
+}
+
+/** Comprimento da mesa de reunião com `perSide` cadeiras no lado mais cheio. */
+function meetingTableLength(perSide: number): number {
+  return r4(Math.max(MEETING_TABLE_MIN, perSide * MEETING_SEAT_PITCH + 0.4));
+}
+
+/** Largura da sala de reunião geral (eixo a eixo das divisórias) para `seats` cadeiras laterais. */
+export function meetingRoomWidth(seats: number): number {
+  const need = MEETING_HEAD_CLEAR + 0.5 + meetingTableLength(Math.ceil(seats / 2)) + MEETING_FOOT_CLEAR + T_INT;
+  return Math.max(MEETING_W, Math.ceil(need * 10 - EPS) / 10);
+}
+
+/** Telão da reunião geral numa parede com `wallLen` m livres (face a face): quase a parede toda. */
+export function meetingTvSize(wallLen: number): { w: number; d: number; h: number } {
+  return { w: r4(Math.floor((wallLen - MEETING_TV_MARGIN) * 20 + EPS) / 20), d: FURNITURE_SIZES.tvScreen.d, h: MEETING_TV_H };
 }
 
 // ─── Utilidades puras ────────────────────────────────────────────────────────
@@ -173,6 +249,7 @@ interface FurnitureExtra {
   attachedTo?: string;
   /** Id fixo em vez do sequencial (jardim: ligado à posição, não à ordem de geração). */
   id?: string;
+  variant?: number;
 }
 
 interface SpotExtra {
@@ -186,6 +263,8 @@ class PlanBuilder {
   readonly spots: Spot[] = [];
   readonly pending: PendingSpot[] = [];
   private readonly seq = new Map<string, number>();
+  /** Andar do que for adicionado daqui em diante (0 = térreo: o campo fica omitido). */
+  level = 0;
 
   private nextId(prefix: string): string {
     const n = this.seq.get(prefix) ?? 0;
@@ -195,6 +274,7 @@ class PlanBuilder {
 
   add(roomId: string, type: FurnitureType, x: number, z: number, rot: number, extra: FurnitureExtra = {}): FurnitureSpec {
     const spec: FurnitureSpec = { id: extra.id ?? this.nextId(`${roomId}:${type}`), type, x: r4(x), z: r4(z), rot: normAngle(rot), roomId };
+    if (extra.variant !== undefined) spec.variant = extra.variant;
     if (extra.color) spec.color = extra.color;
     if (extra.label) spec.label = extra.label;
     if (extra.agentId) spec.agentId = extra.agentId;
@@ -202,6 +282,7 @@ class PlanBuilder {
     const fp = blockingFootprint(type, extra.size);
     if (fp) spec.footprint = fp;
     if (extra.attachedTo) spec.attachedTo = extra.attachedTo;
+    if (this.level > 0) spec.level = this.level;
     this.furniture.push(spec);
     return spec;
   }
@@ -223,6 +304,7 @@ class PlanBuilder {
     if (extra.agentId) spot.agentId = extra.agentId;
     if (extra.group) spot.group = extra.group;
     if (extra.furnitureId) spot.furnitureId = extra.furnitureId;
+    if (this.level > 0) spot.level = this.level;
     this.spots.push(spot);
     this.pending.push({ spot, pref, region });
     return spot;
@@ -309,7 +391,44 @@ function westDoorU(f: Frame): number {
 
 // ─── Salas da faixa ──────────────────────────────────────────────────────────
 
-type BandKind = 'ceo' | 'coo' | 'sector' | 'reception' | 'meeting' | 'bathroom' | 'noc' | 'studio' | 'auditorium' | 'gameRoom';
+/**
+ * `ceo`: Diretoria do CEO (1º andar). `cooSuite`: a mesma suíte no térreo, do supervisor (sala
+ * 'coo'). `coo`: sala da equipe do supervisor ('coo-team': outros supervisores e o setor dele).
+ */
+type BandKind =
+  | 'ceo'
+  | 'cooSuite'
+  | 'coo'
+  | 'sector'
+  | 'reception'
+  | 'meeting'
+  | 'bathroom'
+  | 'noc'
+  | 'studio'
+  | 'auditorium'
+  | 'gameRoom'
+  | 'reading'
+  | 'chill';
+
+/** Salas de convivência do 1º andar são `lounge` na planta (espaço de descanso, sem setor). */
+const ROOM_KIND: Record<BandKind, RoomKind> = {
+  ceo: 'ceo',
+  cooSuite: 'coo',
+  coo: 'coo',
+  sector: 'sector',
+  reception: 'reception',
+  meeting: 'meeting',
+  bathroom: 'bathroom',
+  noc: 'noc',
+  studio: 'studio',
+  auditorium: 'auditorium',
+  gameRoom: 'gameRoom',
+  reading: 'lounge',
+  chill: 'lounge',
+};
+
+/** Salas da diretoria: divisória de vidro para o corredor e entre elas. */
+const EXEC_KINDS: ReadonlySet<BandKind> = new Set<BandKind>(['ceo', 'cooSuite', 'coo']);
 
 interface BandRoom {
   kind: BandKind;
@@ -321,11 +440,12 @@ interface BandRoom {
   paint?: string;
   sectorId?: string;
   members: OfficeAgent[];
+  /** Supervisores da sala (na suíte, só o dono). */
   sups: OfficeAgent[];
   /**
    * Largura usada só para decidir a faixa (norte/sul) de cada setor. Mantém a
-   * distribuição de antes quando uma sala muda de tamanho por gosto (Diretoria
-   * maior, jurídico compacto): os setores não trocam de lado no corredor.
+   * distribuição de antes quando uma sala muda de tamanho por gosto (jurídico compacto,
+   * reunião que cresce com o time): os setores não trocam de lado no corredor.
    */
   assignW?: number;
 }
@@ -405,6 +525,11 @@ function furnishSector(b: PlanBuilder, f: Frame, room: BandRoom, desks: Record<s
     put(b, f, 'floorLamp', f.uMax - 0.3, 4.4, 0);
     put(b, f, 'plantLarge', f.uMax - 0.45, f.vMin + 0.45, 0);
     put(b, f, 'plantSmall', f.uMax - 0.4, f.vMax - 0.4, 0);
+  } else if (n === 0 && f.uMax - f.uMin < ISLAND_PITCH + 1.0) {
+    // Sobra estreita (espaço colaborativo de ~1.6 m): ilha de mesas não cabe com passagem, então
+    // vira um nicho verde sem lugares inalcançáveis.
+    put(b, f, 'plantLarge', (f.uMin + f.uMax) / 2, f.vMin + 0.45, 0);
+    put(b, f, 'plantSmall', f.uMax - 0.3, ISLAND_VC, 0);
   } else {
     let seats: Array<OfficeAgent | null>;
     if (n === 0) {
@@ -421,15 +546,29 @@ function furnishSector(b: PlanBuilder, f: Frame, room: BandRoom, desks: Record<s
   return { door: corridorDoor(b, f, westDoorU(f), room.label, 1) };
 }
 
-function furnishCeo(b: PlanBuilder, f: Frame, plateLabel: string, desks: Record<string, string>): BandResult {
+/** Dono de uma suíte executiva: o CEO (Diretoria, 1º andar) ou o supervisor (térreo). */
+interface SuiteOwner {
+  id: string;
+  /** Tipo do lugar na mesa: 'ceoDesk' (CEO) ou 'cooDesk' (supervisor). */
+  desk: 'ceoDesk' | 'cooDesk';
+  /** Placa da porta. */
+  plate: string;
+}
+
+/**
+ * Suíte executiva (Diretoria): mesa com estante, sofá, sala de reunião privativa atrás da
+ * divisória de vidro. A mesma receita serve à Diretoria do CEO (1º andar) e à suíte do supervisor
+ * (térreo, logo abaixo): muda só o dono da mesa, da placa e da cabeceira da mesa privativa.
+ */
+function furnishSuite(b: PlanBuilder, f: Frame, owner: SuiteOwner, desks: Record<string, string>): BandResult {
   // Área da mesa (oeste): mesa no mesmo lugar de sempre, estante atrás, sofá encostado na divisória.
   const uc = f.uMin + 1.9;
   const { seatV, deskFrontV } = backDesk(f, 'ceoDesk');
   put(b, f, 'bookshelf', uc, f.vMin + FS.bookshelf.d / 2, 0);
-  const desk = put(b, f, 'ceoDesk', uc, deskFrontV - FS.ceoDesk.d / 2, Math.PI, { agentId: CEO_ID });
+  const desk = put(b, f, 'ceoDesk', uc, deskFrontV - FS.ceoDesk.d / 2, Math.PI, { agentId: owner.id });
   put(b, f, 'execChair', uc, seatV, 0, { attachedTo: desk.id });
-  const spot = seatAt(b, f, 'ceoDesk', uc, seatV, 0, FS.execChair.seat, { dir: Math.PI, dist: 0.55 }, { agentId: CEO_ID, furnitureId: desk.id });
-  desks[CEO_ID] = spot.id;
+  const spot = seatAt(b, f, owner.desk, uc, seatV, 0, FS.execChair.seat, { dir: Math.PI, dist: 0.55 }, { agentId: owner.id, furnitureId: desk.id });
+  desks[owner.id] = spot.id;
   standFacing(b, f, 'visitor', uc, deskFrontV + 0.6, [uc, seatV], { furnitureId: desk.id });
   rugAt(b, f, uc, 2.3, 2.4, 3.0, f.accent);
 
@@ -441,12 +580,13 @@ function furnishCeo(b: PlanBuilder, f: Frame, plateLabel: string, desks: Record<
   put(b, f, 'floorLamp', split - T_INT / 2 - 0.3, f.vMin + 0.4, 0);
 
   // Sala de reunião privativa (leste): TV na parede norte, mesa no eixo norte-sul,
-  // 3 cadeiras de cada lado e a cadeira executiva do CEO na cabeceira, de frente para a TV.
+  // 3 cadeiras de cada lado e a cadeira executiva do dono na cabeceira, de frente para a TV.
   const mu = (split + T_INT / 2 + f.uMax) / 2;
   const tl = 2.8;
   const tw = 1.1;
   const tv0 = 2.15;
   const tvC = tv0 + tl / 2;
+  const group = `${f.id}-meeting`;
   put(b, f, 'tvScreen', mu, f.vMin + FS.tvScreen.d / 2, 0);
   rugAt(b, f, mu, tvC + 0.15, 3.4, 4.5, C.sageDeep);
   const table = put(b, f, 'meetingTable', mu, tvC, HALF_PI, { size: { w: tl, d: tw, h: FS.meetingTable.h } });
@@ -455,12 +595,12 @@ function furnishCeo(b: PlanBuilder, f: Frame, plateLabel: string, desks: Record<
       const r = side < 0 ? HALF_PI : -HALF_PI;
       const cu = mu + side * (tw / 2 + 0.38);
       const chair = put(b, f, 'meetingChair', cu, tvC + dv, r, { color: C.sage, attachedTo: table.id });
-      seatAt(b, f, 'visitor', cu, tvC + dv, r, FS.meetingChair.seat, { dir: r + Math.PI, dist: 0.55 }, { group: 'ceo-meeting', furnitureId: chair.id });
+      seatAt(b, f, 'visitor', cu, tvC + dv, r, FS.meetingChair.seat, { dir: r + Math.PI, dist: 0.55 }, { group, furnitureId: chair.id });
     }
   }
   const headV = tv0 + tl + 0.5;
   const head = put(b, f, 'execChair', mu, headV, Math.PI, { attachedTo: table.id });
-  seatAt(b, f, 'visitor', mu, headV, Math.PI, FS.execChair.seat, { dir: 0, dist: 0.6 }, { group: 'ceo-meeting', agentId: CEO_ID, furnitureId: head.id });
+  seatAt(b, f, 'visitor', mu, headV, Math.PI, FS.execChair.seat, { dir: 0, dist: 0.6 }, { group, agentId: owner.id, furnitureId: head.id });
   put(b, f, 'cabinet', f.uMax - FS.cabinet.d / 2 - 0.05, tvC, -HALF_PI);
   put(b, f, 'plantLarge', f.uMax - 0.45, f.vMin + 0.45, 0);
   put(b, f, 'plantLarge', split + T_INT / 2 + 0.45, f.vMin + 0.45, 0);
@@ -469,10 +609,10 @@ function furnishCeo(b: PlanBuilder, f: Frame, plateLabel: string, desks: Record<
   // Divisória de vidro (parede baixa sólida + vidro) com porta perto do corredor.
   const [px0, pz0] = fpos(f, split, f.vMin);
   const [px1, pz1] = fpos(f, split, f.vMax);
-  const partition = wallSpec('ceo-partition', [px0, pz0], [px1, pz1], false, [1, 0], true);
+  const partition = wallSpec(`${f.id}-partition`, [px0, pz0], [px1, pz1], false, [1, 0], true, b.level);
   const len = Math.abs(pz1 - pz0);
   partition.openings.push(opening('door', r4(len - 1.75), r4(len - 0.75)));
-  return { door: corridorDoor(b, f, westDoorU(f), plateLabel, 1), walls: [partition] };
+  return { door: corridorDoor(b, f, westDoorU(f), owner.plate, 1), walls: [partition] };
 }
 
 const COO_BAY_W = 2.7;
@@ -540,38 +680,57 @@ function furnishReception(b: PlanBuilder, f: Frame, companyName: string): BandRe
   };
 }
 
-function furnishMeeting(b: PlanBuilder, f: Frame, hasCeo: boolean): BandResult {
-  const uc = (f.uMin + f.uMax) / 2;
+/**
+ * Reunião geral: mesa longa no eixo leste-oeste com uma cadeira executiva por colaborador nas
+ * laterais (até MEETING_MAX_SEATS) e a do CEO na cabeceira oeste (esquerda na vista padrão).
+ * Telão na parede oeste, atrás da cabeceira, ocupando quase a parede toda: é a parede do fundo
+ * na vista padrão (o telão fica à vista no corte, de frente para a câmera e com o CEO na frente);
+ * quem apresenta fica em pé ao lado dele. Quadro branco na parede leste.
+ */
+function furnishMeeting(b: PlanBuilder, f: Frame, hasCeo: boolean, seats: number): BandResult {
   const vc = BAND_D / 2;
-  const tw = 3.6;
-  const td = 1.2;
-  put(b, f, 'meetingTable', uc, vc, 0, { size: { w: tw, d: td, h: FS.meetingTable.h } });
-  rugAt(b, f, uc, vc, 5.8, 3.6, f.accent);
-  const chair = (u: number, v: number, r: number): void => {
-    const c = put(b, f, 'meetingChair', u, v, r, { color: f.accent });
-    seatAt(b, f, 'meeting', u, v, r, FS.meetingChair.seat, { dir: r + Math.PI, dist: 0.55 }, { group: 'meeting', furnitureId: c.id });
-  };
-  for (const du of [-1.2, -0.4, 0.4, 1.2]) {
-    chair(uc + du, vc - td / 2 - 0.3, 0);
-    chair(uc + du, vc + td / 2 + 0.3, Math.PI);
-  }
-  // Cabeceira oeste (esquerda na vista padrão, junto da TV): cadeira executiva do CEO.
-  if (hasCeo) {
-    const hu = uc - tw / 2 - 0.5;
-    const c = put(b, f, 'execChair', hu, vc, HALF_PI);
-    seatAt(b, f, 'meeting', hu, vc, HALF_PI, FS.execChair.seat, { dir: -HALF_PI, dist: 0.6 }, { group: 'meeting', agentId: CEO_ID, furnitureId: c.id });
-  } else chair(uc - tw / 2 - 0.45, vc, HALF_PI);
-  chair(uc + tw / 2 + 0.45, vc, -HALF_PI);
+  const perSide = [Math.ceil(seats / 2), Math.floor(seats / 2)];
+  const tl = meetingTableLength(perSide[0]);
+  const td = perSide[0] > MEETING_MIN_SEATS / 2 ? 1.4 : 1.2;
+  // Folga que sobra do arredondamento da largura da sala fica dividida entre as pontas.
+  const extra = Math.max(0, f.uMax - f.uMin - (MEETING_HEAD_CLEAR + 0.5 + tl + MEETING_FOOT_CLEAR));
+  const t0 = f.uMin + MEETING_HEAD_CLEAR + 0.5 + extra / 2;
+  const uc = t0 + tl / 2;
+  const table = put(b, f, 'meetingTable', uc, vc, 0, { size: { w: tl, d: td, h: FS.meetingTable.h } });
+  rugAt(b, f, uc, vc, r4(tl + 2.2), r4(td + 2.4), f.accent);
 
-  // TV na parede oeste (fundo para a câmera padrão, sempre visível); quadro na leste.
-  const tv = put(b, f, 'tvScreen', f.uMin + FS.tvScreen.d / 2, vc, HALF_PI);
-  standAt(b, f, 'meetingHost', f.uMin + 0.6, vc - FS.tvScreen.w / 2 - 0.45, HALF_PI, { furnitureId: tv.id });
+  // Cabeceira oeste: cadeira executiva do CEO (sem CEO, lugar livre de quem conduz).
+  const hu = t0 - 0.5;
+  const head = put(b, f, 'execChair', hu, vc, HALF_PI, { attachedTo: table.id, variant: 1 });
+  seatAt(b, f, 'meeting', hu, vc, HALF_PI, FS.execChair.seat, { dir: -HALF_PI, dist: 0.6 }, { group: MEETING_HEAD_GROUP, agentId: hasCeo ? CEO_ID : undefined, furnitureId: head.id });
+
+  // Laterais, de oeste (perto da cabeceira) para leste; com número ímpar o lado norte/sul de
+  // menos cadeiras deixa vago o lugar da ponta leste (o mais longe da cabeceira).
+  const off = td / 2 + 0.4;
+  perSide.forEach((count, side) => {
+    const s = side === 0 ? -1 : 1;
+    const r = s < 0 ? 0 : Math.PI;
+    for (let i = 0; i < count; i++) {
+      const u = t0 + 0.2 + (i + 0.5) * MEETING_SEAT_PITCH;
+      const v = vc + s * off;
+      const chair = put(b, f, 'execChair', u, v, r, { attachedTo: table.id, variant: 0 });
+      seatAt(b, f, 'meeting', u, v, r, FS.execChair.seat, { dir: r + Math.PI, dist: 0.55 }, { group: 'meeting', furnitureId: chair.id });
+    }
+  });
+
+  // Telão na parede oeste, atrás da cabeceira (olhando para a mesa), centrado na parede; quem
+  // apresenta fica ao lado dele, do lado do corredor, longe da cabeceira e da porta (leste).
+  const tvV = (f.vMin + f.vMax) / 2;
+  const tv = put(b, f, 'tvScreen', f.uMin + FS.tvScreen.d / 2, tvV, HALF_PI, { size: meetingTvSize(f.vMax - f.vMin) });
+  standAt(b, f, 'meetingHost', f.uMin + 0.6, vc + 1.6, HALF_PI, { furnitureId: tv.id });
+  // Quadro branco na parede leste, de frente para a mesa.
   const board = put(b, f, 'whiteboard', f.uMax - FS.whiteboard.d / 2, vc, -HALF_PI);
   standAt(b, f, 'whiteboard', f.uMax - 0.65, vc + FS.whiteboard.w / 2 + 0.3, HALF_PI, { furnitureId: board.id });
 
-  put(b, f, 'plantLarge', f.uMin + 0.45, f.vMin + 0.45, 0);
-  put(b, f, 'plantSmall', f.uMax - 0.45, f.vMin + 0.45, 0);
+  // Vasos baixos nas sobras da parede do telão (não tampam a tela) e um grande no canto leste.
+  put(b, f, 'plantSmall', f.uMin + 0.4, f.vMin + 0.24, 0);
   put(b, f, 'plantSmall', f.uMin + 0.4, f.vMax - 0.4, 0);
+  put(b, f, 'plantLarge', f.uMax - 0.45, f.vMin + 0.45, 0);
   return { door: corridorDoor(b, f, f.uMax - 0.35 - DOOR_W, 'Reunião geral', -1) };
 }
 
@@ -725,37 +884,153 @@ function furnishGameRoom(b: PlanBuilder, f: Frame): BandResult {
   return { door: corridorDoor(b, f, f.uMax - 0.35 - DOOR_W, 'Sala de jogos', -1) };
 }
 
+// ─── Convivência do 1º andar (leitura, descompressão) ────────────────────────
+
+/** Folga entre a parede lateral e o primeiro/último módulo (vasos e estantes dos cantos). */
+const MODULE_EDGE = 0.6;
+
+/**
+ * Centros dos módulos de largura mínima `pitch` espalhados pela largura útil inteira da sala
+ * (sem chão vazio nas salas largas). Sala estreita: um módulo no meio.
+ */
+function modules(f: Frame, pitch: number): number[] {
+  const span = f.uMax - f.uMin - 2 * MODULE_EDGE;
+  const n = Math.max(1, Math.floor(span / pitch + EPS));
+  if (n === 1) return [(f.uMin + f.uMax) / 2];
+  const step = span / n;
+  return Array.from({ length: n }, (_, k) => f.uMin + MODULE_EDGE + (k + 0.5) * step);
+}
+
+/**
+ * Espaço de leitura / biblioteca: estantes no fundo nas duas pontas (janelas no meio), mais
+ * estantes no meio e na parede lateral quando a sala é larga, e cantos de leitura (duas poltronas
+ * frente a frente, mesinha, luminária e tapete) espalhados pela largura toda.
+ */
+function furnishReading(b: PlanBuilder, f: Frame, label: string): BandResult {
+  const sw = FS.bookshelf.w;
+  const shelfV = f.vMin + FS.bookshelf.d / 2;
+  const width = f.uMax - f.uMin;
+  const wide = width >= 7.5;
+  const shelves = wide
+    ? [f.uMin + 0.1 + sw / 2, f.uMin + 0.15 + sw * 1.5, f.uMax - 0.15 - sw * 1.5, f.uMax - 0.1 - sw / 2]
+    : [f.uMin + 0.1 + sw / 2, f.uMax - 0.1 - sw / 2];
+  const uc = (f.uMin + f.uMax) / 2;
+  if (width >= 12) shelves.push(uc - sw / 2 - 0.025, uc + sw / 2 + 0.025);
+  for (const u of shelves) put(b, f, 'bookshelf', u, shelfV, 0);
+  if (wide && width < 12) put(b, f, 'plantSmall', uc, f.vMin + 0.3, 0);
+  if (width >= 10) put(b, f, 'bookshelf', f.uMax - FS.bookshelf.d / 2, 1.65, -HALF_PI);
+
+  const vc = 3.5;
+  modules(f, 3.1).forEach((u, k) => {
+    const group = `${f.id}:nook-${k}`;
+    rugAt(b, f, u, vc, 2.9, 2.2, k % 2 === 0 ? C.sand : C.sageMist);
+    put(b, f, 'coffeeTable', u, vc, HALF_PI);
+    for (const side of [-1, 1] as const) {
+      const r = side < 0 ? HALF_PI : -HALF_PI;
+      const cu = u + side * 0.95;
+      const chair = put(b, f, 'armchair', cu, vc, r, { color: f.accent });
+      seatAt(b, f, 'armchair', cu - side * 0.05, vc, r, FS.armchair.seat, { dir: r, dist: 0.55 }, { group, furnitureId: chair.id });
+    }
+    put(b, f, 'floorLamp', u + 0.95, vc - 0.85, 0);
+  });
+  put(b, f, 'plantLarge', f.uMax - 0.45, f.vMax - 0.45, 0);
+  return { door: corridorDoor(b, f, westDoorU(f), label, 1) };
+}
+
+/**
+ * Área de descompressão / sala de descanso: módulos alternados de sofá encostado no fundo (mesinha
+ * e dois pufes de frente para ele) e roda de três pufes em volta de uma mesinha, espalhados pela
+ * largura toda; vasos nos cantos e entre os módulos.
+ */
+function furnishChill(b: PlanBuilder, f: Frame, label: string): BandResult {
+  const sofaV = f.vMin + FS.sofa.d / 2 + 0.05;
+  const centers = modules(f, 3.4);
+  centers.forEach((u, k) => {
+    const group = `${f.id}:chill-${k}`;
+    if (k % 2 === 0) {
+      rugAt(b, f, u, sofaV + 1.5, 3.0, 3.2, k % 4 === 0 ? C.sand : C.sageMist);
+      const sofa = put(b, f, 'sofa', u, sofaV, 0, { color: f.accent });
+      for (const du of [-0.6, 0, 0.6]) seatAt(b, f, 'sofa', u + du, sofaV + 0.08, 0, FS.sofa.seat, { dir: 0, dist: 0.55 }, { group, furnitureId: sofa.id });
+      put(b, f, 'coffeeTable', u, sofaV + 1.685, 0);
+      for (const du of [-0.6, 0.6]) {
+        const bag = put(b, f, 'beanbag', u + du, sofaV + 2.75, Math.PI, { color: du < 0 ? C.sageBright : C.gold });
+        seatAt(b, f, 'beanbag', u + du, sofaV + 2.75, Math.PI, FS.beanbag.seat, { dir: Math.PI, dist: 0.55 }, { group, furnitureId: bag.id });
+      }
+      put(b, f, 'floorLamp', u + 1.3, f.vMin + 0.3, 0);
+    } else {
+      const vc = 3.0;
+      rugAt(b, f, u, vc, 3.0, 2.8, C.sand);
+      put(b, f, 'coffeeTable', u, vc, 0);
+      for (const [du, dv, r, color] of [
+        [-0.95, 0, HALF_PI, C.sageBright],
+        [0.95, 0, -HALF_PI, C.gold],
+        [0, -0.95, 0, C.sage],
+      ] as const) {
+        const bag = put(b, f, 'beanbag', u + du, vc + dv, r, { color });
+        seatAt(b, f, 'beanbag', u + du, vc + dv, r, FS.beanbag.seat, { dir: r + Math.PI, dist: 0.55 }, { group, furnitureId: bag.id });
+      }
+      // Vaso grande no fundo, entre a roda de pufes e o sofá vizinho.
+      put(b, f, 'plantLarge', u, f.vMin + 0.45, 0);
+    }
+  });
+  cornerPlants(b, f);
+  put(b, f, 'plantSmall', f.uMax - 0.4, f.vMax - 0.4, 0);
+  return { door: corridorDoor(b, f, westDoorU(f), label, 1) };
+}
+
 // ─── Lounge, corredor, terraço ───────────────────────────────────────────────
 
+/** Ponto (x, z) no referencial de um móvel: mesma rotação Y de spotsForFurniture e do three. */
+function onFurniture(spec: FurnitureSpec, lx: number, lz: number): Vec2 {
+  const c = Math.cos(spec.rot);
+  const s = Math.sin(spec.rot);
+  return [spec.x + c * lx + s * lz, spec.z - s * lx + c * lz];
+}
+
+/**
+ * Lounge & Café do térreo. O núcleo da escada ocupa a parede norte (u STAIR_U0 → + comprimento),
+ * então a copa vai para a parede oeste, de frente para a câmera padrão; ilha e mesas ficam ao sul
+ * da escada, baixas, para o lance continuar visível. A ordem das chamadas é a de antes (ids iguais);
+ * itens novos entram no fim.
+ */
 function furnishLounge(b: PlanBuilder, f: Frame, zN: number): void {
   const V = (z: number): number => z - zN;
   const back = f.vMin;
+  const wallU = f.uMin;
+  const stairV1 = back + FS.stairs.w;
 
-  // Copa ao longo da parede norte.
-  const counter = put(b, f, 'kitchenCounter', 4.0, back + FS.kitchenCounter.d / 2, 0);
-  const fridge = put(b, f, 'fridge', 2.075, back + FS.fridge.d / 2, 0);
-  standAt(b, f, 'fridge', 2.075, back + FS.fridge.d + 0.45, Math.PI, { furnitureId: fridge.id });
-  const coffee = put(b, f, 'coffeeMachine', 5.85, back + FS.coffeeMachine.d / 2, 0);
-  standAt(b, f, 'coffee', 5.55, back + 1.05, Math.PI, { furnitureId: coffee.id });
-  standAt(b, f, 'coffee', 6.2, back + 1.05, Math.PI, { furnitureId: coffee.id });
-  const water = put(b, f, 'waterCooler', 6.95, back + FS.waterCooler.d / 2 + 0.05, 0);
-  standAt(b, f, 'water', 6.95, back + 0.95, Math.PI, { furnitureId: water.id });
-  put(b, f, 'phoneBooth', 0.65, back + FS.phoneBooth.d / 2 + 0.03, 0);
-  put(b, f, 'plantSmall', 1.45, back + 0.25, 0);
+  // Copa na parede oeste: geladeira no canto, bancada, cafeteiras com o filtro de água entre elas.
+  const fridgeV = back + 0.06 + FS.fridge.w / 2;
+  const counterV = fridgeV + FS.fridge.w / 2 + 0.15 + FS.kitchenCounter.w / 2;
+  const coffeeV = counterV + FS.kitchenCounter.w / 2 + 0.2 + FS.coffeeMachine.w / 2;
+  const waterV = coffeeV + FS.coffeeMachine.w / 2 + 0.45 + FS.waterCooler.w / 2;
+  const coffee2V = waterV + FS.waterCooler.w / 2 + 0.35 + FS.coffeeMachine.w / 2;
+  const counter = put(b, f, 'kitchenCounter', wallU + FS.kitchenCounter.d / 2, counterV, HALF_PI);
+  const fridge = put(b, f, 'fridge', wallU + FS.fridge.d / 2, fridgeV, HALF_PI);
+  standAt(b, f, 'fridge', wallU + FS.fridge.d + 0.45, fridgeV, -HALF_PI, { furnitureId: fridge.id });
+  const coffee = put(b, f, 'coffeeMachine', wallU + FS.coffeeMachine.d / 2, coffeeV, HALF_PI);
+  standAt(b, f, 'coffee', wallU + 1.05, coffeeV - 0.3, -HALF_PI, { furnitureId: coffee.id });
+  standAt(b, f, 'coffee', wallU + 1.05, coffeeV + 0.35, -HALF_PI, { furnitureId: coffee.id });
+  const water = put(b, f, 'waterCooler', wallU + FS.waterCooler.d / 2 + 0.05, waterV, HALF_PI);
+  standAt(b, f, 'water', wallU + 0.95, waterV, -HALF_PI, { furnitureId: water.id });
+  put(b, f, 'phoneBooth', wallU + FS.phoneBooth.d / 2 + 0.03, V(3.2), HALF_PI);
+  // Canto verde ao lado do topo do lance (leste do núcleo).
+  put(b, f, 'plantSmall', f.uMax - 0.3, stairV1 - 0.35, 0);
 
-  // Ilha com banquetas (olhando para a copa).
-  const islandV = V(-5.3);
+  // Ilha com banquetas, olhando para a escada.
+  const islandV = 3.95;
   const islandD = 0.9;
-  put(b, f, 'kitchenCounter', 4.0, islandV, 0, { size: { w: 2.4, d: islandD, h: FS.kitchenCounter.h } });
-  for (const u of [3.1, 3.7, 4.3, 4.9]) {
+  put(b, f, 'kitchenCounter', 4.5, islandV, 0, { size: { w: 2.4, d: islandD, h: FS.kitchenCounter.h } });
+  for (const u of [3.6, 4.2, 4.8, 5.4]) {
     const sv = islandV + islandD / 2 + 0.3;
     const stool = put(b, f, 'barStool', u, sv, Math.PI);
     seatAt(b, f, 'counter', u, sv, Math.PI, FS.barStool.seat, { dir: 0, dist: 0.55 }, { group: 'counter', furnitureId: stool.id });
   }
 
-  // Mesa de refeição.
-  const dv = V(-4.6);
-  put(b, f, 'diningTable', 7.1, dv, 0);
+  // Mesas de refeição lado a lado.
+  const dv = 4.3;
+  const du1 = 6.7;
+  put(b, f, 'diningTable', du1, dv, 0);
   for (const [du, side] of [
     [-0.4, -1],
     [0.4, -1],
@@ -764,8 +1039,8 @@ function furnishLounge(b: PlanBuilder, f: Frame, zN: number): void {
   ] as const) {
     const cv = dv + side * (FS.diningTable.d / 2 + 0.3);
     const r = side < 0 ? 0 : Math.PI;
-    const chair = put(b, f, 'diningChair', 7.1 + du, cv, r);
-    seatAt(b, f, 'counter', 7.1 + du, cv, r, FS.diningChair.seat, { dir: r + Math.PI, dist: 0.55 }, { group: 'dining', furnitureId: chair.id });
+    const chair = put(b, f, 'diningChair', du1 + du, cv, r);
+    seatAt(b, f, 'counter', du1 + du, cv, r, FS.diningChair.seat, { dir: r + Math.PI, dist: 0.55 }, { group: 'dining', furnitureId: chair.id });
   }
 
   // Dois conjuntos de estar encostados na parede sul.
@@ -796,8 +1071,8 @@ function furnishLounge(b: PlanBuilder, f: Frame, zN: number): void {
 
   // Conversas em pé (pares a 1 m, frente a frente) fora da passagem corredor → terraço.
   const talks: Array<[number, number]> = [
-    [1.0, V(-2.9)],
-    [5.7, V(-2.5)],
+    [2.0, 6.2],
+    [5.9, 6.3],
     [3.9, V(2.6)],
   ];
   talks.forEach(([u, v], i) => {
@@ -807,18 +1082,19 @@ function furnishLounge(b: PlanBuilder, f: Frame, zN: number): void {
   // Junto ao vidro leste (painéis ao lado da abertura do terraço).
   for (const z of [-2.5, 2.5]) standAt(b, f, 'window', f.uMax - 0.46, V(z), HALF_PI);
 
-  put(b, f, 'plantLarge', 0.45, V(-1.9), 0);
+  put(b, f, 'plantLarge', f.uMax - 0.46, back + 1.35, 0);
   put(b, f, 'plantLarge', 0.45, V(1.9), 0);
   put(b, f, 'plantLarge', f.uMax - 0.46, back + 0.45, 0);
   put(b, f, 'plantLarge', f.uMax - 0.46, V(4.2), 0);
 
   // Copa maior (sempre no fim: os ids acima não mudam). Micro-ondas na bancada, entre os
-  // enfeites e a cuba que furniture.ts desenha nela.
-  const coffee2 = put(b, f, 'coffeeMachine', 8.1, back + FS.coffeeMachine.d / 2, 0);
-  standAt(b, f, 'coffee', 7.8, back + 1.05, Math.PI, { furnitureId: coffee2.id });
-  standAt(b, f, 'coffee', 8.45, back + 1.05, Math.PI, { furnitureId: coffee2.id });
-  put(b, f, 'microwave', 4.3, back + 0.03 + FS.microwave.d / 2, 0, { attachedTo: counter.id });
-  const du2 = 9.3;
+  // enfeites e a cuba que furniture.ts desenha nela (mesmo ponto do referencial da bancada).
+  const coffee2 = put(b, f, 'coffeeMachine', wallU + FS.coffeeMachine.d / 2, coffee2V, HALF_PI);
+  standAt(b, f, 'coffee', wallU + 1.05, coffee2V - 0.3, -HALF_PI, { furnitureId: coffee2.id });
+  standAt(b, f, 'coffee', wallU + 1.05, coffee2V + 0.35, -HALF_PI, { furnitureId: coffee2.id });
+  const [mx, mz] = onFurniture(counter, 0.3, -(FS.kitchenCounter.d / 2 - 0.03 - FS.microwave.d / 2));
+  b.add(f.id, 'microwave', mx, mz, counter.rot, { attachedTo: counter.id });
+  const du2 = 8.7;
   put(b, f, 'diningTable', du2, dv, 0);
   for (const [du, side] of [
     [-0.4, -1],
@@ -830,6 +1106,216 @@ function furnishLounge(b: PlanBuilder, f: Frame, zN: number): void {
     const r = side < 0 ? 0 : Math.PI;
     const chair = put(b, f, 'diningChair', du2 + du, cv, r);
     seatAt(b, f, 'counter', du2 + du, cv, r, FS.diningChair.seat, { dir: r + Math.PI, dist: 0.55 }, { group: 'dining-2', furnitureId: chair.id });
+  }
+
+  // Escada (lance A + depósito sob o lance B): ver stairsAt.
+  stairsAt(b, f, 0);
+}
+
+/**
+ * Móvel `stairs` sobre o núcleo inteiro (as duas pistas), no frame da coluna leste. Convenção de
+ * furniture.ts: variant 0 = lance na pista -X local subindo para +Z local, depósito fechado na
+ * pista +X; variant 1 = lance na pista +X subindo para -Z local, pista -X vazia (vão). Com rot PI/2
+ * (+Z local = leste, +X local = norte) as duas batem com os lances: A na pista sul subindo para
+ * leste, B na pista norte subindo para oeste.
+ */
+function stairsAt(b: PlanBuilder, f: Frame, variant: 0 | 1): FurnitureSpec {
+  const [x, z] = fpos(f, STAIR_U0 + FS.stairs.d / 2, T_EXT / 2 + FS.stairs.w / 2);
+  return b.add(f.id, 'stairs', x, z, HALF_PI, { variant });
+}
+
+/**
+ * Lounge do 1º andar (sala ao sul do vão da escada; o frame `f` é o retângulo dela). Coordenadas
+ * em v da coluna leste (a partir do eixo da parede norte), como no térreo; `top` = início da sala.
+ * Guarda-corpo na borda do vão (aberto só no patamar, a leste), café na parede oeste, mesa alta
+ * com banquetas, sofás frente a frente e poltronas olhando pelo vidro leste.
+ */
+function furnishLoungeUpper(b: PlanBuilder, f: Frame, top: number): void {
+  const V = (vcol: number): number => vcol - top;
+  const wallU = f.uMin;
+  const stairU1 = STAIR_U0 + FS.stairs.d;
+
+  const rail = FS.railing;
+  put(b, f, 'railing', (wallU + stairU1) / 2, rail.d / 2, 0, { size: { w: r4(stairU1 - wallU), d: rail.d, h: rail.h } });
+
+  // Café: bancada curta, cafeteira e filtro de água na parede oeste.
+  const counterW = 2.0;
+  const counterV = V(top + 0.3) + counterW / 2;
+  const coffeeV = counterV + counterW / 2 + 0.2 + FS.coffeeMachine.w / 2;
+  const waterV = coffeeV + FS.coffeeMachine.w / 2 + 0.45 + FS.waterCooler.w / 2;
+  put(b, f, 'kitchenCounter', wallU + FS.kitchenCounter.d / 2, counterV, HALF_PI, { size: { w: counterW, d: FS.kitchenCounter.d, h: COUNTER_H } });
+  const coffee = put(b, f, 'coffeeMachine', wallU + FS.coffeeMachine.d / 2, coffeeV, HALF_PI);
+  standAt(b, f, 'coffee', wallU + 1.05, coffeeV - 0.3, -HALF_PI, { furnitureId: coffee.id });
+  standAt(b, f, 'coffee', wallU + 1.05, coffeeV + 0.35, -HALF_PI, { furnitureId: coffee.id });
+  const water = put(b, f, 'waterCooler', wallU + FS.waterCooler.d / 2 + 0.05, waterV, HALF_PI);
+  standAt(b, f, 'water', wallU + 0.95, waterV, -HALF_PI, { furnitureId: water.id });
+
+  // Mesa alta com banquetas dos dois lados.
+  const hu = 3.6;
+  const hv = V(top + 1.9);
+  const hd = 0.8;
+  const high = put(b, f, 'kitchenCounter', hu, hv, 0, { size: { w: 1.6, d: hd, h: COUNTER_H } });
+  for (const side of [-1, 1] as const) {
+    const sv = hv + side * (hd / 2 + 0.3);
+    const r = side < 0 ? 0 : Math.PI;
+    for (const du of [-0.4, 0.4]) {
+      const stool = put(b, f, 'barStool', hu + du, sv, r, { attachedTo: high.id });
+      seatAt(b, f, 'counter', hu + du, sv, r, FS.barStool.seat, { dir: r + Math.PI, dist: 0.55 }, { group: 'l1-bar', furnitureId: stool.id });
+    }
+  }
+
+  // Poltronas olhando pelo vidro leste, mesinha entre elas e o vidro.
+  const pu = f.uMax - 1.46;
+  for (const vcol of [7.6, 8.8]) {
+    const chair = put(b, f, 'armchair', pu, V(vcol), HALF_PI, { color: C.sage });
+    seatAt(b, f, 'armchair', pu + 0.05, V(vcol), HALF_PI, FS.armchair.seat, { dir: HALF_PI, dist: 0.55 }, { group: 'l1-view', furnitureId: chair.id });
+  }
+  put(b, f, 'coffeeTable', pu + 0.8, V(8.2), HALF_PI);
+  put(b, f, 'floorLamp', pu, V(9.65), 0);
+  for (const vcol of [5.7, 10.7]) standAt(b, f, 'window', f.uMax - 0.46, V(vcol), HALF_PI);
+
+  // Sofás frente a frente (eixo leste-oeste) no sul da sala.
+  const su = 3.4;
+  const sv = V(13.3);
+  rugAt(b, f, su, sv, 3.6, 2.8, C.sand);
+  put(b, f, 'coffeeTable', su, sv, HALF_PI);
+  for (const side of [-1, 1] as const) {
+    const r = side < 0 ? HALF_PI : -HALF_PI;
+    const u = su + side * 1.45;
+    const sofa = put(b, f, 'sofa', u, sv, r, { color: side < 0 ? C.sage : C.gold });
+    for (const dv of [-0.6, 0, 0.6]) seatAt(b, f, 'sofa', u - side * 0.08, sv + dv, r, FS.sofa.seat, { dir: r, dist: 0.55 }, { group: 'l1-sofas', furnitureId: sofa.id });
+  }
+  put(b, f, 'floorLamp', su - 1.45, sv + 1.45, 0);
+
+  // Roda de pufes no canto sudeste.
+  const bu = 7.9;
+  const bv = V(13.6);
+  rugAt(b, f, bu, bv, 2.8, 2.6, C.sageMist);
+  put(b, f, 'coffeeTable', bu, bv, 0);
+  for (const [du, dv, r, color] of [
+    [-0.95, 0, HALF_PI, C.sageBright],
+    [0.95, 0, -HALF_PI, C.gold],
+    [0, 0.95, Math.PI, C.sage],
+  ] as const) {
+    const bag = put(b, f, 'beanbag', bu + du, bv + dv, r, { color });
+    seatAt(b, f, 'beanbag', bu + du, bv + dv, r, FS.beanbag.seat, { dir: r + Math.PI, dist: 0.55 }, { group: 'l1-beanbags', furnitureId: bag.id });
+  }
+
+  // Conversas em pé.
+  for (const [u, vcol, g] of [
+    [5.9, 6.3, 'l1-talk-1'],
+    [6.6, 11.2, 'l1-talk-2'],
+  ] as const) {
+    standAt(b, f, 'standTalk', u, V(vcol), HALF_PI, { group: g });
+    standAt(b, f, 'standTalk', u + 1.0, V(vcol), -HALF_PI, { group: g });
+  }
+
+  put(b, f, 'plantLarge', 0.45, V(10.1), 0);
+  put(b, f, 'plantLarge', 0.45, f.vMax - 0.45, 0);
+  put(b, f, 'plantLarge', f.uMax - 0.46, f.vMax - 0.45, 0);
+  put(b, f, 'plantSmall', f.uMax - 0.46, V(12.6), 0);
+}
+
+/**
+ * Deque da laje (frame da coluna leste, sem paredes). Casinha da escada com a frente (porta) para
+ * oeste, rente à ponta de cima do lance B; guarda-corpo em todo o perímetro; bar perto da casinha,
+ * dois conjuntos de sofás, guarda-sol com mesa, floreiras e luzes de chão.
+ */
+function furnishRooftop(b: PlanBuilder, f: Frame): void {
+  const W = f.rect.w;
+  const D = f.rect.d;
+  const t = FS.railing.d;
+  const houseU0 = STAIR_U0;
+  const houseU1 = STAIR_U0 + FS.stairHouse.d;
+  const houseD = FS.stairHouse.w;
+  put(b, f, 'stairHouse', (houseU0 + houseU1) / 2, houseD / 2, -HALF_PI);
+
+  // Guarda-corpo (frente para dentro do deque): bordas do prédio e divisa com o resto da laje.
+  const rail = (u: number, v: number, len: number, r: number): void => {
+    if (len > 0.3) put(b, f, 'railing', u, v, r, { size: { w: r4(len), d: t, h: FS.railing.h } });
+  };
+  rail(t / 2, D / 2, D, HALF_PI);
+  rail(W - t / 2, D / 2, D, -HALF_PI);
+  rail((t + houseU0) / 2, t / 2, houseU0 - t, 0);
+  rail((houseU1 + W - t) / 2, t / 2, W - t - houseU1, 0);
+  rail(W / 2, D - t / 2, W - 2 * t, Math.PI);
+
+  // Bar: clientes em pé ao sul do balcão, banquetas nas pontas.
+  const barU = (houseU0 + houseU1) / 2;
+  const barV = houseD + 1.4;
+  const bar = put(b, f, 'barCounter', barU, barV, 0);
+  const front = barV + FS.barCounter.d / 2;
+  for (const du of [-1.05, 1.05]) put(b, f, 'barStool', barU + du, front + 0.25, Math.PI, { attachedTo: bar.id });
+  for (const du of [-0.55, 0, 0.55]) standAt(b, f, 'rooftopBar', barU + du, front + 0.42, Math.PI, { group: 'roof-bar', furnitureId: bar.id });
+
+  // Sofás frente a frente (norte-sul) no meio do deque, sob a pérgola.
+  const au = 7.9;
+  const av = 8.6;
+  put(b, f, 'pergola', au, av, 0, { size: { w: 3.6, d: 4.2, h: FS.pergola.h } });
+  rugAt(b, f, au, av, 3.2, 2.6, C.sand);
+  put(b, f, 'coffeeTable', au, av, 0);
+  for (const [v, r] of [
+    [av - 1.6, 0],
+    [av + 1.6, Math.PI],
+  ] as const) {
+    const sofa = put(b, f, 'outdoorSofa', au, v, r, { color: C.sage });
+    const seatV = v + (r === 0 ? 0.08 : -0.08);
+    for (const du of [-0.65, 0, 0.65]) seatAt(b, f, 'rooftopSeat', au + du, seatV, r, FS.outdoorSofa.seat, { dir: r, dist: 0.55 }, { group: 'roof-lounge', furnitureId: sofa.id });
+  }
+
+  // Sofás frente a frente (leste-oeste) no canto sudeste.
+  const bu = 7.6;
+  const bv = 13.6;
+  rugAt(b, f, bu, bv, 2.6, 3.2, C.sageMist);
+  put(b, f, 'coffeeTable', bu, bv, HALF_PI);
+  for (const side of [-1, 1] as const) {
+    const r = side < 0 ? HALF_PI : -HALF_PI;
+    const u = bu + side * 1.5;
+    const sofa = put(b, f, 'outdoorSofa', u, bv, r, { color: C.gold });
+    for (const dv of [-0.65, 0, 0.65]) seatAt(b, f, 'rooftopSeat', u - side * 0.08, bv + dv, r, FS.outdoorSofa.seat, { dir: r, dist: 0.55 }, { group: 'roof-corner', furnitureId: sofa.id });
+  }
+
+  // Guarda-sol com mesa e quatro cadeiras no canto sudoeste.
+  const pu = 2.7;
+  const pv = 13.4;
+  const table = put(b, f, 'diningTable', pu, pv, 0);
+  put(b, f, 'parasol', pu, pv, 0, { color: C.sage });
+  for (const [du, side] of [
+    [-0.4, -1],
+    [0.4, -1],
+    [-0.4, 1],
+    [0.4, 1],
+  ] as const) {
+    const cv = pv + side * (FS.diningTable.d / 2 + 0.3);
+    const r = side < 0 ? 0 : Math.PI;
+    const chair = put(b, f, 'diningChair', pu + du, cv, r, { attachedTo: table.id });
+    seatAt(b, f, 'rooftopSeat', pu + du, cv, r, FS.diningChair.seat, { dir: r + Math.PI, dist: 0.55 }, { group: 'roof-parasol', furnitureId: chair.id });
+  }
+
+  // Par de conversa olhando a vista.
+  standAt(b, f, 'standTalk', 3.6, 9.6, HALF_PI, { group: 'talk-roof' });
+  standAt(b, f, 'standTalk', 4.6, 9.6, -HALF_PI, { group: 'talk-roof' });
+
+  // Floreiras junto do guarda-corpo, vasos e luzes de chão.
+  const pd = FS.planter.d / 2 + 0.2;
+  for (const [u, v, r] of [
+    [pd, houseD + 1.4, HALF_PI],
+    [W - pd, houseD + 1.4, -HALF_PI],
+    [pd, 9.2, HALF_PI],
+    [W - pd, 11.4, -HALF_PI],
+    [W / 2, D - pd, Math.PI],
+  ] as const) {
+    put(b, f, 'planter', u, v, r);
+  }
+  // Nada na faixa entre a casinha e o guarda-corpo leste: um vaso ali fechava um bolsão
+  // andável sem saída (a laje tem que ser um bloco só a partir do patamar).
+  for (const [u, v] of [
+    [0.45, houseD + 0.3],
+    [0.45, D - 0.45],
+    [W - 0.45, D - 0.45],
+    [W - 0.45, 7.0],
+  ] as const) {
+    put(b, f, 'groundLight', u, v, 0);
   }
 }
 
@@ -1055,7 +1541,9 @@ function buildGarden(b: PlanBuilder, g: GardenCtx): void {
 // ─── Paredes e janelas ───────────────────────────────────────────────────────
 
 function opening(kind: OpeningKind, t0: number, t1: number): Opening {
-  const o: Opening = { t0: r4(t0), t1: r4(t1), kind };
+  // Arredonda o início e a largura (não as duas pontas): o vão mantém a largura exata.
+  const a = r4(t0);
+  const o: Opening = { t0: a, t1: r4(a + r4(t1 - t0)), kind };
   if (kind === 'window') {
     o.sill = SILL;
     o.top = WIN_TOP;
@@ -1066,7 +1554,7 @@ function opening(kind: OpeningKind, t0: number, t1: number): Opening {
   return o;
 }
 
-function wallSpec(id: string, a: Vec2, b: Vec2, exterior: boolean, normal: Vec2, glass = false): WallSpec {
+function wallSpec(id: string, a: Vec2, b: Vec2, exterior: boolean, normal: Vec2, glass = false, level = 0): WallSpec {
   const w: WallSpec = {
     id,
     a: [r4(a[0]), r4(a[1])],
@@ -1078,6 +1566,7 @@ function wallSpec(id: string, a: Vec2, b: Vec2, exterior: boolean, normal: Vec2,
     openings: [],
   };
   if (glass) w.glass = true;
+  if (level > 0) w.level = level;
   return w;
 }
 
@@ -1094,7 +1583,7 @@ interface CorridorRoom {
 }
 
 /** Parede do corredor em trechos contíguos agrupados por "vidro". */
-function corridorWalls(prefix: string, z: number, rooms: CorridorRoom[], xStart: number, xEnd: number): WallSpec[] {
+function corridorWalls(prefix: string, z: number, rooms: CorridorRoom[], xStart: number, xEnd: number, level: number): WallSpec[] {
   const out: WallSpec[] = [];
   let i = 0;
   while (i < rooms.length) {
@@ -1102,7 +1591,7 @@ function corridorWalls(prefix: string, z: number, rooms: CorridorRoom[], xStart:
     while (j + 1 < rooms.length && rooms[j + 1].glass === rooms[i].glass) j++;
     const ax = i === 0 ? xStart : rooms[i].x0;
     const bx = j === rooms.length - 1 ? xEnd : rooms[j].x1;
-    const w = wallSpec(`${prefix}-${out.length}`, [ax, z], [bx, z], false, [0, 1], rooms[i].glass);
+    const w = wallSpec(`${prefix}-${out.length}`, [ax, z], [bx, z], false, [0, 1], rooms[i].glass, level);
     for (let k = i; k <= j; k++) w.openings.push(opening('door', rooms[k].door[0] - w.a[0], rooms[k].door[1] - w.a[0]));
     out.push(w);
     i = j + 1;
@@ -1129,6 +1618,8 @@ const TALL_TYPES = new Set<FurnitureType>([
   'nocWall',
   'acousticPanel',
   'dartboard',
+  // Lance encostado na parede norte (e o depósito sob o lance de cima).
+  'stairs',
 ]);
 
 function furnitureAabb(f: FurnitureSpec): { x0: number; x1: number; z0: number; z1: number } {
@@ -1252,11 +1743,16 @@ export interface ApproachSolver {
   find(spot: Spot, pref: ApproachPref, region: Rect): Vec2 | null;
 }
 
-/** Busca de aproximação da planta, reaproveitada pelo modo decoração (engine/decor.ts). */
-export function approachSolver(furniture: readonly FurnitureSpec[], walls: readonly WallSpec[]): ApproachSolver {
-  const blockers = toBlockers(furniture);
+/**
+ * Busca de aproximação da planta, reaproveitada pelo modo decoração (engine/decor.ts).
+ * `level` (opcional) considera só móveis e paredes daquele andar; ausente = todos os recebidos.
+ */
+export function approachSolver(furniture: readonly FurnitureSpec[], walls: readonly WallSpec[], level?: number): ApproachSolver {
+  const on = (o: { level?: number }): boolean => level === undefined || itemLevel(o) === level;
+  const blockers = toBlockers(furniture.filter(on));
+  const ws = walls.filter(on);
   const clearAmong = (near: Blocker[], region: Rect, x: number, z: number): boolean =>
-    insideInset(region, x, z, 0.02) && !near.some((bl) => hitsBlocker(bl, x, z)) && !walls.some((w) => hitsWall(w, x, z));
+    insideInset(region, x, z, 0.02) && !near.some((bl) => hitsBlocker(bl, x, z)) && !ws.some((w) => hitsWall(w, x, z));
   return {
     clear: (region, x, z) => clearAmong(blockers, region, x, z),
     find(spot, pref, region) {
@@ -1266,9 +1762,18 @@ export function approachSolver(furniture: readonly FurnitureSpec[], walls: reado
   };
 }
 
+/** Aproximação de cada spot entre os móveis e paredes do andar dele. */
 function resolveApproaches(pending: PendingSpot[], furniture: FurnitureSpec[], walls: WallSpec[]): void {
-  const solver = approachSolver(furniture, walls);
-  for (const p of pending) p.spot.approach = solver.find(p.spot, p.pref, p.region) ?? [p.spot.x, p.spot.z];
+  const solvers = new Map<number, ApproachSolver>();
+  for (const p of pending) {
+    const level = itemLevel(p.spot);
+    let solver = solvers.get(level);
+    if (!solver) {
+      solver = approachSolver(furniture, walls, level);
+      solvers.set(level, solver);
+    }
+    p.spot.approach = solver.find(p.spot, p.pref, p.region) ?? [p.spot.x, p.spot.z];
+  }
 }
 
 function findApproach(spot: Spot, pref: ApproachPref, clear: (x: number, z: number) => boolean): Vec2 | null {
@@ -1344,22 +1849,30 @@ export function buildFloorPlan(input: OfficeInput): FloorPlan {
   const supSector = supSectorId ? sectorById.get(supSectorId) : undefined;
 
   // ── Faixas ──
+  // Térreo, oeste da faixa norte: suíte do supervisor (a Diretoria de antes, mesmo lugar e tamanho)
+  // e, só se houver mais gente da supervisão, a sala da equipe logo depois. A Diretoria do CEO fica
+  // no 1º andar, logo acima da suíte.
   const north: BandRoom[] = [];
-  if (hasCeo) {
-    north.push({ kind: 'ceo', id: 'ceo', label: 'Diretoria', w: CEO_ROOM_W, assignW: CEO_ASSIGN_W, accent: C.sage, floor: 'woodDark', paint: C.sage, members: [], sups: [] });
-  }
-  if (hasCoo) {
-    north.push({
-      kind: 'coo',
-      id: 'coo',
-      label: supSector?.name ?? 'Supervisão',
-      w: cooRoomWidth(sups.length, cooMembers.length),
-      accent: supSector ? safeHex(supSector.color, C.gold) : C.gold,
-      floor: 'woodDark',
-      sectorId: supSectorId ?? undefined,
-      members: cooMembers,
-      sups,
-    });
+  const suiteOwner = firstSup && hasCoo ? firstSup : null;
+  if (suiteOwner) {
+    const supLabel = supSector?.name ?? 'Supervisão';
+    const suite: BandRoom = { kind: 'cooSuite', id: 'coo', label: supLabel, w: CEO_ROOM_W, accent: C.sage, floor: 'woodDark', paint: C.sage, members: [], sups: [suiteOwner] };
+    if (supSectorId) suite.sectorId = supSectorId;
+    north.push(suite);
+    const teamSups = sups.filter((s) => s !== suiteOwner);
+    if (teamSups.length > 0 || cooMembers.length > 0) {
+      north.push({
+        kind: 'coo',
+        id: 'coo-team',
+        label: `Equipe de ${supSector?.name ?? 'supervisão'}`,
+        w: cooRoomWidth(teamSups.length, cooMembers.length),
+        accent: supSector ? safeHex(supSector.color, C.gold) : C.gold,
+        floor: 'woodDark',
+        sectorId: supSectorId ?? undefined,
+        members: cooMembers,
+        sups: teamSups,
+      });
+    }
   }
   const sectorRooms: BandRoom[] = [...sectorById.values()]
     .filter((s) => (bySector.get(s.id)?.length ?? 0) > 0)
@@ -1396,7 +1909,9 @@ export function buildFloorPlan(input: OfficeInput): FloorPlan {
   }
 
   const reception: BandRoom = { kind: 'reception', id: 'reception', label: 'Recepção', w: RECEPTION_W, accent: C.sage, floor: 'marble', members: [], sups: [] };
-  const meeting: BandRoom = { kind: 'meeting', id: 'meeting', label: 'Reunião geral', w: MEETING_W, accent: C.sageDeep, floor: 'carpet', members: [], sups: [] };
+  // Uma cadeira por colaborador: a sala cresce com o time (assignW fixo: setores não trocam de lado).
+  const seats = meetingSeats(staff.length);
+  const meeting: BandRoom = { kind: 'meeting', id: 'meeting', label: 'Reunião geral', w: meetingRoomWidth(seats), assignW: MEETING_W, accent: C.sageDeep, floor: 'carpet', members: [], sups: [] };
   const bathroom: BandRoom = { kind: 'bathroom', id: 'bathroom', label: 'Banheiros', w: BATHROOM_W, accent: C.sageMist, floor: 'tile', members: [], sups: [] };
   const fixed = (kind: BandKind, label: string, w: number, accent: string, floor: FloorKind, paint?: string): BandRoom => {
     const r: BandRoom = { kind, id: kind, label, w, assignW: 0, accent, floor, members: [], sups: [] };
@@ -1404,21 +1919,15 @@ export function buildFloorPlan(input: OfficeInput): FloorPlan {
     return r;
   };
   // No fim das faixas, perto do lounge; assignW 0 mantém cada setor do lado do corredor de antes.
-  const northEnd = [
-    fixed('noc', 'Sala de servidores', NOC_W, C.sageBright, 'concrete', DARK_PAINT),
-    fixed('studio', 'Estúdio', STUDIO_W, C.sage, 'carpet'),
-  ];
-  const southEnd = [
-    meeting,
-    fixed('auditorium', 'Auditório', AUDITORIUM_W, C.sageDeep, 'carpet'),
-    fixed('gameRoom', 'Sala de jogos', GAME_W, C.gold, 'wood'),
-    bathroom,
-  ];
+  const northEnd = [fixed('noc', 'Sala de servidores', NOC_W, C.sageBright, 'concrete', DARK_PAINT)];
+  const southEnd = [meeting, fixed('gameRoom', 'Sala de jogos', GAME_W, C.gold, 'wood'), bathroom];
 
   const northSectors: BandRoom[] = [];
   const southSectors: BandRoom[] = [];
   const assignSum = (list: BandRoom[]): number => list.reduce((s, r) => s + (r.assignW ?? r.w), 0);
-  let wN = assignSum([...north, ...northEnd]);
+  // Distribuição dos setores como na planta de antes (Diretoria + sala do COO no térreo): nenhum
+  // setor troca de lado do corredor por causa da suíte, da Diretoria no 1º andar ou da reunião maior.
+  let wN = (hasCeo ? CEO_ASSIGN_W : 0) + (hasCoo ? cooRoomWidth(sups.length, cooMembers.length) : 0) + assignSum(northEnd);
   let wS = assignSum([reception, ...southEnd]);
   for (const r of sectorRooms) {
     if (wN <= wS + EPS) {
@@ -1444,12 +1953,16 @@ export function buildFloorPlan(input: OfficeInput): FloorPlan {
   // Igualar as faixas usa as larguras reais (a distribuição acima usou assignW).
   const realW = (list: BandRoom[]): number => list.reduce((acc, r) => acc + r.w, 0);
   const diff = r4(realW([reception, ...southSectors, ...southEnd]) - realW([...north, ...northSectors, ...northEnd]));
-  // Sobra de largura nunca infla sala de setor (cada setor fica do tamanho da equipe).
+  // Sobra de largura nunca infla sala de setor nem a suíte (largura fixa, CEO_ROOM_W).
   if (diff > EPS) {
-    const ceoRoom = north.find((r) => r.kind === 'ceo');
-    if (diff >= SECTOR_MIN_W || north.length === 0) northSectors.push(openRoom(diff));
-    else if (ceoRoom) ceoRoom.w += diff;
-    else north[north.length - 1].w += diff;
+    // Faixa norte menor: espaço colaborativo. Sem a suíte, um nicho estreito (>= OPEN_NICHE_W)
+    // serve como antes; com ela, sobra menor que uma sala vira um espaço de SECTOR_MIN_W e a
+    // recepção (faixa sul) absorve a diferença.
+    if (diff >= SECTOR_MIN_W || (north.length === 0 && diff >= OPEN_NICHE_W)) northSectors.push(openRoom(diff));
+    else {
+      northSectors.push(openRoom(SECTOR_MIN_W));
+      reception.w += SECTOR_MIN_W - diff;
+    }
   } else if (diff < -EPS) {
     if (-diff >= SECTOR_MIN_W) southSectors.push(openRoom(-diff));
     else reception.w -= diff;
@@ -1480,21 +1993,30 @@ export function buildFloorPlan(input: OfficeInput): FloorPlan {
     d: zS + SITE_MARGIN.south - siteZ,
   };
 
+  // Núcleo da escada (mundo): pista A ao sul, pista B junto da parede norte.
+  const stairX0 = r4(xL + STAIR_U0);
+  const stairX1 = r4(stairX0 + FS.stairs.d);
+  const stairZ1 = r4(zN + T_EXT / 2 + FS.stairs.w);
+  const laneA = r4(zN + T_EXT / 2 + (3 * FS.stairs.w) / 4);
+  const laneB = r4(zN + T_EXT / 2 + FS.stairs.w / 4);
+
   const b = new PlanBuilder();
   const desks: Record<string, string> = {};
   const rooms: RoomSpec[] = [];
-  const innerWalls: WallSpec[] = [];
-  const northCorr: CorridorRoom[] = [];
-  const southCorr: CorridorRoom[] = [];
+  const walls: WallSpec[] = [];
   let entry: [number, number] = [x0 + 3.0, x0 + 3.0 + ENTRY_W];
 
-  const layBand = (list: BandRoom[], isNorth: boolean): void => {
+  /** Salas de uma faixa (oeste → leste) no andar `b.level`; devolve os vãos do corredor e paredes internas. */
+  const layBand = (list: BandRoom[], isNorth: boolean): { corr: CorridorRoom[]; inner: WallSpec[] } => {
+    const corr: CorridorRoom[] = [];
+    const inner: WallSpec[] = [];
     let x = x0;
     list.forEach((r, i) => {
       const rect: Rect = { x: r4(x), z: isNorth ? zN : zCs, w: r.w, d: BAND_D };
-      const spec: RoomSpec = { id: r.id, kind: r.kind as RoomKind, label: r.label, rect, floor: r.floor, accent: r.accent };
+      const spec: RoomSpec = { id: r.id, kind: ROOM_KIND[r.kind], label: r.label, rect, floor: r.floor, accent: r.accent };
       if (r.sectorId) spec.sectorId = r.sectorId;
       if (r.paint) spec.paint = r.paint;
+      if (b.level > 0) spec.level = b.level;
       rooms.push(spec);
       const f: Frame = {
         id: r.id,
@@ -1509,7 +2031,10 @@ export function buildFloorPlan(input: OfficeInput): FloorPlan {
       let res: BandResult;
       switch (r.kind) {
         case 'ceo':
-          res = furnishCeo(b, f, `${ceoName} · CEO`, desks);
+          res = furnishSuite(b, f, { id: CEO_ID, desk: 'ceoDesk', plate: `${ceoName} · CEO` }, desks);
+          break;
+        case 'cooSuite':
+          res = furnishSuite(b, f, { id: r.sups[0].id, desk: 'cooDesk', plate: r.sups[0].name }, desks);
           break;
         case 'coo':
           res = furnishCoo(b, f, r, desks);
@@ -1518,7 +2043,7 @@ export function buildFloorPlan(input: OfficeInput): FloorPlan {
           res = furnishReception(b, f, input.companyName);
           break;
         case 'meeting':
-          res = furnishMeeting(b, f, hasCeo);
+          res = furnishMeeting(b, f, hasCeo, seats);
           break;
         case 'bathroom':
           res = furnishBathroom(b, f);
@@ -1535,18 +2060,98 @@ export function buildFloorPlan(input: OfficeInput): FloorPlan {
         case 'gameRoom':
           res = furnishGameRoom(b, f);
           break;
+        case 'reading':
+          res = furnishReading(b, f, r.label);
+          break;
+        case 'chill':
+          res = furnishChill(b, f, r.label);
+          break;
         default:
           res = furnishSector(b, f, r, desks);
       }
       if (res.entry) entry = res.entry;
-      if (res.walls) innerWalls.push(...res.walls);
-      const glass = r.kind === 'ceo' || r.kind === 'coo' || r.kind === 'meeting' || r.kind === 'noc';
-      (isNorth ? northCorr : southCorr).push({ x0: rect.x, x1: r4(rect.x + rect.w), glass, door: res.door });
+      if (res.walls) inner.push(...res.walls);
+      const glass = EXEC_KINDS.has(r.kind) || r.kind === 'meeting' || r.kind === 'noc';
+      corr.push({ x0: rect.x, x1: r4(rect.x + rect.w), glass, door: res.door });
       x += r.w;
     });
+    return { corr, inner };
   };
-  layBand(northRooms, true);
-  layBand(southRooms, false);
+
+  interface Storey {
+    extN: WallSpec;
+    extS: WallSpec;
+    extW: WallSpec;
+    extE: WallSpec;
+    list: WallSpec[];
+  }
+  /** Paredes de um andar: externas, do corredor e divisórias. Ids do térreo sem sufixo; os de cima com `-l<andar>`. */
+  const storeyWalls = (level: number, nRooms: BandRoom[], sRooms: BandRoom[], nCorr: CorridorRoom[], sCorr: CorridorRoom[], inner: WallSpec[]): Storey => {
+    const sfx = level === 0 ? '' : `-l${level}`;
+    const h = T_EXT / 2;
+    const extN = wallSpec(`ext-n${sfx}`, [x0 - h, zN], [xE + h, zN], true, [0, -1], false, level);
+    const extS = wallSpec(`ext-s${sfx}`, [x0 - h, zS], [xE + h, zS], true, [0, 1], false, level);
+    const extW = wallSpec(`ext-w${sfx}`, [x0, zN - h], [x0, zS + h], true, [-1, 0], false, level);
+    const extE = wallSpec(`ext-e${sfx}`, [xE, zN - h], [xE, zS + h], true, [1, 0], false, level);
+    const list: WallSpec[] = [extN, extS, extW, extE];
+    list.push(...corridorWalls(`corr-n${sfx}`, zCn, nCorr, x0 + T_EXT / 2, xL + T_INT / 2, level));
+    list.push(...corridorWalls(`corr-s${sfx}`, zCs, sCorr, x0 + T_EXT / 2, xL + T_INT / 2, level));
+    const dividers = (rs: BandRoom[], prefix: string, za: number, zb: number): void => {
+      let x = x0;
+      rs.forEach((r, i) => {
+        x += r.w;
+        // Vidro entre salas da diretoria vizinhas (suíte do supervisor | sala da equipe dele).
+        const next = rs[i + 1];
+        const glass = EXEC_KINDS.has(r.kind) && next !== undefined && EXEC_KINDS.has(next.kind);
+        list.push(wallSpec(`${prefix}${sfx}-${i}`, [x, za], [x, zb], false, [1, 0], glass, level));
+      });
+    };
+    dividers(nRooms, 'div-n', zN + T_EXT / 2, zCn - T_INT / 2);
+    dividers(sRooms, 'div-s', zCs + T_INT / 2, zS - T_EXT / 2);
+    list.push(...inner);
+    return { extN, extS, extW, extE, list };
+  };
+
+  /** Janelas nas paredes externas de um andar (móveis altos daquele andar tampam). */
+  const storeyWindows = (s: Storey, level: number, nCorr: CorridorRoom[], sCorr: CorridorRoom[], hasNorth: boolean, inner: WallSpec[]): void => {
+    const m = 0.7;
+    const furn = b.furniture.filter((f) => itemLevel(f) === level);
+    const cuts = inner.filter((w) => w.a[0] === w.b[0]).map((w) => w.a[0]);
+    const splitSlot = (sl: Slot): Slot[] => {
+      let out = [sl];
+      for (const x of cuts) out = out.flatMap((o) => (x > o.lo && x < o.hi ? [{ lo: o.lo, hi: x - m }, { lo: x + m, hi: o.hi }] : [o]));
+      return out.filter((o) => o.hi - o.lo > 0.5);
+    };
+    const spansX = (list: CorridorRoom[]): Slot[] => [...list.flatMap((c) => splitSlot({ lo: c.x0 + m, hi: c.x1 - m })), { lo: xL + m, hi: xE - m }];
+    addWindows(s.extN, spansX(nCorr), furn);
+    addWindows(s.extS, spansX(sCorr), furn);
+    addWindows(s.extW, [...(hasNorth ? [{ lo: zN + m, hi: zCn - m }] : []), { lo: zCs + m, hi: zS - m }], furn);
+    addWindows(s.extE, [{ lo: zN + m, hi: zS - m }], furn);
+  };
+
+  const plateSlots = (list: CorridorRoom[]): Slot[] => list.map((c) => ({ lo: c.door[0] - 0.5, hi: c.door[1] + 0.5 }));
+  const plates = (zSide: number): Slot[] =>
+    b.furniture
+      .filter((f) => f.type === 'nameplate' && itemLevel(f) === b.level && Math.abs(f.z - zSide) < 0.2)
+      .map((f) => ({ lo: f.x - FS.nameplate.w / 2 - 0.1, hi: f.x + FS.nameplate.w / 2 + 0.1 }));
+  /** Frame de uma sala da coluna leste (u a partir de xL, v a partir de `rect.z`). */
+  const columnFrame = (room: RoomSpec, uMin: number, vMin: number, vMax: number): Frame => ({
+    id: room.id,
+    rect: room.rect,
+    forward: true,
+    uMin,
+    uMax: LOUNGE_W - T_EXT / 2,
+    vMin,
+    vMax,
+    accent: room.accent,
+  });
+
+  // ── Térreo ──
+  const ground0N = layBand(northRooms, true);
+  const ground0S = layBand(southRooms, false);
+  const northCorr = ground0N.corr;
+  const southCorr = ground0S.corr;
+  const innerWalls = [...ground0N.inner, ...ground0S.inner];
 
   const corridor: RoomSpec = {
     id: 'corridor',
@@ -1560,16 +2165,7 @@ export function buildFloorPlan(input: OfficeInput): FloorPlan {
   const terrace: RoomSpec = { id: 'terrace', kind: 'terrace', label: 'Terraço', rect: terraceRect, floor: 'deck', accent: C.sageBright, outdoor: true };
   rooms.push(corridor, lounge, terrace);
 
-  furnishLounge(
-    b,
-    { id: lounge.id, rect: lounge.rect, forward: true, uMin: T_INT / 2, uMax: LOUNGE_W - T_EXT / 2, vMin: T_EXT / 2, vMax: D - T_EXT / 2, accent: lounge.accent },
-    zN,
-  );
-  const plateSlots = (list: CorridorRoom[]): Slot[] => list.map((c) => ({ lo: c.door[0] - 0.5, hi: c.door[1] + 0.5 }));
-  const plates = (zSide: number): Slot[] =>
-    b.furniture
-      .filter((f) => f.type === 'nameplate' && Math.abs(f.z - zSide) < 0.2)
-      .map((f) => ({ lo: f.x - FS.nameplate.w / 2 - 0.1, hi: f.x + FS.nameplate.w / 2 + 0.1 }));
+  furnishLounge(b, columnFrame(lounge, T_INT / 2, T_EXT / 2, D - T_EXT / 2), zN);
   furnishCorridor(b, corridor, [...plateSlots(northCorr), ...plates(zCn + 0.08)], [...plateSlots(southCorr), ...plates(zCs - 0.08)]);
   furnishTerrace(b, {
     id: terrace.id,
@@ -1584,54 +2180,97 @@ export function buildFloorPlan(input: OfficeInput): FloorPlan {
   const entryX = r4((entry[0] + entry[1]) / 2);
   buildGarden(b, { bounds, site, terrace: terraceRect, entryX });
 
-  // ── Paredes ──
-  const h = T_EXT / 2;
-  const extN = wallSpec('ext-n', [x0 - h, zN], [xE + h, zN], true, [0, -1]);
-  const extS = wallSpec('ext-s', [x0 - h, zS], [xE + h, zS], true, [0, 1]);
-  const extW = wallSpec('ext-w', [x0, zN - h], [x0, zS + h], true, [-1, 0]);
-  const extE = wallSpec('ext-e', [xE, zN - h], [xE, zS + h], true, [1, 0]);
-  extS.openings.push(opening('door', entry[0] - extS.a[0], entry[1] - extS.a[0]));
-  const doorZ = (z: number): number => z - extE.a[1];
-  extE.openings.push(opening('glass', doorZ(-3.5), doorZ(-1.5)), opening('open', doorZ(-1.5), doorZ(1.5)), opening('glass', doorZ(1.5), doorZ(3.5)));
+  // Paredes e janelas do térreo: entrada principal na recepção, terraço a leste do lounge.
+  const ground = storeyWalls(0, northRooms, southRooms, northCorr, southCorr, innerWalls);
+  ground.extS.openings.push(opening('door', entry[0] - ground.extS.a[0], entry[1] - ground.extS.a[0]));
+  const doorZ = (z: number): number => z - ground.extE.a[1];
+  ground.extE.openings.push(opening('glass', doorZ(-3.5), doorZ(-1.5)), opening('open', doorZ(-1.5), doorZ(1.5)), opening('glass', doorZ(1.5), doorZ(3.5)));
+  walls.push(...ground.list);
+  storeyWindows(ground, 0, northCorr, southCorr, northRooms.length > 0, innerWalls);
 
-  const walls: WallSpec[] = [extN, extS, extW, extE];
-  walls.push(...corridorWalls('corr-n', zCn, northCorr, x0 + T_EXT / 2, xL + T_INT / 2));
-  walls.push(...corridorWalls('corr-s', zCs, southCorr, x0 + T_EXT / 2, xL + T_INT / 2));
-  const dividers = (list: BandRoom[], prefix: string, za: number, zb: number): void => {
-    let x = x0;
-    list.forEach((r, i) => {
-      x += r.w;
-      const glass = r.kind === 'ceo' && list[i + 1]?.kind === 'coo';
-      walls.push(wallSpec(`${prefix}-${i}`, [x, za], [x, zb], false, [1, 0], glass));
-    });
+  // ── 1º andar: eventos e conteúdo ──
+  b.level = 1;
+  /**
+   * Faixa do 1º andar: `head` a oeste (Diretoria, logo acima da suíte do térreo), a sobra em até
+   * duas salas de convivência de tipos alternados e a sala fixa no fim (perto da escada).
+   */
+  const upperBand = (head: BandRoom[], fixedRoom: BandRoom, first: 'reading' | 'chill'): BandRoom[] => {
+    const rest = r4(bandW - realW(head) - fixedRoom.w);
+    if (rest < LEISURE_MIN_W) {
+      fixedRoom.w = r4(fixedRoom.w + rest);
+      return [...head, fixedRoom];
+    }
+    const k = rest > LEISURE_SPLIT_W ? 2 : 1;
+    const each = Math.floor((rest / k) * 10 + EPS) / 10;
+    const out: BandRoom[] = [];
+    for (let i = 0; i < k; i++) {
+      const kind = i % 2 === 0 ? first : first === 'reading' ? 'chill' : 'reading';
+      const reading = kind === 'reading';
+      // Id e rótulo pela posição na faixa (não por contador do andar): a sala do sul não troca
+      // de id quando a faixa norte passa a ter duas (o id é a chave da decoração salva).
+      const r: BandRoom = {
+        kind,
+        id: i === 0 ? `${kind}-1` : `${kind}-1-2`,
+        label: LEISURE_LABELS[kind][i],
+        w: i === 0 ? r4(rest - each * (k - 1)) : each,
+        assignW: 0,
+        accent: reading ? C.gold : C.sageBright,
+        floor: reading ? 'woodDark' : 'carpet',
+        members: [],
+        sups: [],
+      };
+      if (reading) r.paint = C.sageDeep;
+      out.push(r);
+    }
+    return [...head, ...out, fixedRoom];
   };
-  dividers(northRooms, 'div-n', zN + T_EXT / 2, zCn - T_INT / 2);
-  dividers(southRooms, 'div-s', zCs + T_INT / 2, zS - T_EXT / 2);
-  walls.push(...innerWalls);
+  const diretoria: BandRoom[] = hasCeo
+    ? [{ kind: 'ceo', id: 'ceo', label: 'Diretoria', w: CEO_ROOM_W, accent: C.sage, floor: 'woodDark', paint: C.sage, members: [], sups: [] }]
+    : [];
+  const north1 = upperBand(diretoria, fixed('studio', 'Estúdio', STUDIO_W, C.sage, 'carpet'), 'reading');
+  const south1 = upperBand([], fixed('auditorium', 'Auditório', AUDITORIUM_W, C.sageDeep, 'carpet'), 'chill');
+  const upperN = layBand(north1, true);
+  const upperS = layBand(south1, false);
+  const corridor1: RoomSpec = { ...corridor, id: 'corridor-1', rect: { ...corridor.rect }, level: 1 };
+  // Coluna leste: vão da escada (pé da escada, lance A e o lance B que sobe dele), patamar a leste
+  // (chegada do A, saída do B) e o lounge do andar ao sul. As salas cobrem o andar sem sobrepor.
+  const stairwell1: RoomSpec = { id: 'stairwell-1', kind: 'stairwell', label: 'Escada', rect: { x: xL, z: zN, w: r4(stairX1 - xL), d: r4(stairZ1 - zN) }, floor: 'wood', accent: C.gold, level: 1 };
+  const landing1: RoomSpec = { id: 'landing-1', kind: 'corridor', label: 'Patamar', rect: { x: stairX1, z: zN, w: r4(xE - stairX1), d: r4(stairZ1 - zN) }, floor: 'wood', accent: C.gold, level: 1 };
+  const lounge1: RoomSpec = { id: 'lounge-1', kind: 'lounge', label: 'Lounge do 1º andar', rect: { x: xL, z: stairZ1, w: LOUNGE_W, d: r4(zS - stairZ1) }, floor: 'wood', accent: C.sage, level: 1 };
+  rooms.push(corridor1, stairwell1, landing1, lounge1);
+  stairsAt(b, columnFrame(stairwell1, 0, 0, stairwell1.rect.d), 1);
+  furnishLoungeUpper(b, columnFrame(lounge1, T_INT / 2, 0, lounge1.rect.d - T_EXT / 2), r4(stairZ1 - zN));
+  furnishCorridor(b, corridor1, [...plateSlots(upperN.corr), ...plates(zCn + 0.08)], [...plateSlots(upperS.corr), ...plates(zCs - 0.08)]);
+  const upperInner = [...upperN.inner, ...upperS.inner];
+  const first = storeyWalls(1, north1, south1, upperN.corr, upperS.corr, upperInner);
+  const glassZ = (z: number): number => z - first.extE.a[1];
+  first.extE.openings.push(opening('glass', glassZ(-3.5), glassZ(-1.5)), opening('glass', glassZ(-1.5), glassZ(1.5)), opening('glass', glassZ(1.5), glassZ(3.5)));
+  walls.push(...first.list);
+  storeyWindows(first, 1, upperN.corr, upperS.corr, true, upperInner);
 
-  // ── Janelas ──
-  const m = 0.7;
-  const cuts = innerWalls.filter((w) => w.a[0] === w.b[0]).map((w) => w.a[0]);
-  const splitSlot = (sl: Slot): Slot[] => {
-    let out = [sl];
-    for (const x of cuts) out = out.flatMap((o) => (x > o.lo && x < o.hi ? [{ lo: o.lo, hi: x - m }, { lo: x + m, hi: o.hi }] : [o]));
-    return out.filter((o) => o.hi - o.lo > 0.5);
-  };
-  const spansX = (list: CorridorRoom[]): Slot[] => [...list.flatMap((c) => splitSlot({ lo: c.x0 + m, hi: c.x1 - m })), { lo: xL + m, hi: xE - m }];
-  addWindows(extN, spansX(northCorr), b.furniture);
-  addWindows(extS, spansX(southCorr), b.furniture);
-  addWindows(
-    extW,
-    [
-      ...(northRooms.length > 0 ? [{ lo: zN + m, hi: zCn - m }] : []),
-      { lo: zCs + m, hi: zS - m },
-    ],
-    b.furniture,
-  );
-  addWindows(extE, [{ lo: zN + m, hi: zS - m }], b.furniture);
+  // ── Laje: deque sobre a coluna leste (o resto da laje não é andável) ──
+  b.level = 2;
+  const rooftop: RoomSpec = { id: 'rooftop', kind: 'rooftop', label: 'Terraço da laje', rect: { x: xL, z: zN, w: LOUNGE_W, d: D }, floor: 'deck', accent: C.sageBright, outdoor: true, level: 2 };
+  rooms.push(rooftop);
+  furnishRooftop(b, { ...columnFrame(rooftop, 0, 0, D), uMax: LOUNGE_W });
+  b.level = 0;
 
-  // ── Spots: aproximação andável ──
+  // ── Spots: aproximação andável (entre móveis e paredes do próprio andar) ──
   resolveApproaches(b.pending, b.furniture, walls);
+
+  // ── Andares e escada ──
+  const levels: LevelInfo[] = [
+    { index: 0, label: 'Térreo', elevation: 0, kind: 'floor' },
+    { index: 1, label: '1º andar', elevation: LEVEL_H, kind: 'floor' },
+    { index: 2, label: 'Laje', elevation: r4(2 * LEVEL_H), kind: 'roof' },
+  ];
+  const flight = (id: string, lower: number, z: number, fromX: number, toX: number): StairLink => {
+    const dir = Math.sign(toX - fromX);
+    const bottom: Vec2 = [r4(fromX - dir * STAIR_LANDING), z];
+    const top: Vec2 = [r4(toX + dir * STAIR_LANDING), z];
+    return { id, lower, upper: lower + 1, bottom, top, path: [[bottom[0], z], [fromX, z], [toX, z], [top[0], z]] };
+  };
+  const stairs: StairLink[] = [flight('stair-0-1', 0, laneA, stairX0, stairX1), flight('stair-1-2', 1, laneB, stairX1, stairX0)];
 
   // ── Índices ──
   if (hasCeo) for (const hmn of humans) desks[hmn.id] = desks[CEO_ID];
@@ -1641,10 +2280,12 @@ export function buildFloorPlan(input: OfficeInput): FloorPlan {
   const roomBySector: Record<string, string> = {};
   for (const r of [...northRooms, ...southRooms]) if (r.kind === 'sector' && r.sectorId) roomBySector[r.sectorId] = r.id;
   if (hasCoo) {
+    // Setor do supervisor → a suíte dele; setor sem sala de outro supervisor → a sala onde ele senta.
     if (supSectorId) roomBySector[supSectorId] = 'coo';
+    const spotRoom = new Map(b.spots.map((sp) => [sp.id, sp.roomId] as const));
     for (const s of sups) {
       const sid = validSector(s.sectorId);
-      if (sid && !roomBySector[sid]) roomBySector[sid] = 'coo';
+      if (sid && !roomBySector[sid]) roomBySector[sid] = spotRoom.get(desks[s.id]) ?? 'coo';
     }
   }
 
@@ -1659,5 +2300,48 @@ export function buildFloorPlan(input: OfficeInput): FloorPlan {
     deskByAgent,
     roomBySector,
     companyName: input.companyName,
+    levels,
+    stairs,
   };
+}
+
+// ─── Andares (consultas sobre a planta) ──────────────────────────────────────
+
+const GROUND_LEVEL: LevelInfo = { index: 0, label: 'Térreo', elevation: 0, kind: 'floor' };
+
+/** Andar de um item da planta (sala, parede, móvel, spot): ausente = 0 (térreo). */
+export function itemLevel(o: { level?: number }): number {
+  return o.level ?? 0;
+}
+
+/** Andares da planta em ordem; planta sem `levels` = só o térreo. */
+export function planLevels(plan: FloorPlan): LevelInfo[] {
+  return plan.levels && plan.levels.length > 0 ? plan.levels : [GROUND_LEVEL];
+}
+
+/** Andar da sala `roomId` (0 se ela não existe, ex.: 'site' do jardim). */
+export function levelOf(plan: FloorPlan, roomId: string): number {
+  const room = plan.rooms.find((r) => r.id === roomId);
+  return room ? itemLevel(room) : 0;
+}
+
+/** Altura do piso do andar (m); andar fora de `levels` cai em level * LEVEL_H. */
+export function levelElevation(plan: FloorPlan, level: number): number {
+  return planLevels(plan).find((l) => l.index === level)?.elevation ?? level * LEVEL_H;
+}
+
+/**
+ * Lances para ir do andar `from` ao `to`, na ordem de uso: `up` = percorre o path de bottom a top.
+ * Vazio quando from === to; null quando falta lance entre dois andares do caminho.
+ */
+export function stairRoute(plan: FloorPlan, from: number, to: number): Array<{ link: StairLink; up: boolean }> | null {
+  const out: Array<{ link: StairLink; up: boolean }> = [];
+  const step = to > from ? 1 : -1;
+  for (let l = from; l !== to; l += step) {
+    const lower = step > 0 ? l : l - 1;
+    const link = (plan.stairs ?? []).find((s) => s.lower === lower && s.upper === lower + 1);
+    if (!link) return null;
+    out.push({ link, up: step > 0 });
+  }
+  return out;
 }

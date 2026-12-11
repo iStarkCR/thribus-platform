@@ -8,6 +8,7 @@ import {
   emptyDecor,
   furnitureLabel,
   isDecorEmpty,
+  levelOf,
   makeAddedSpec,
   roomAt,
   roomInfos,
@@ -21,7 +22,21 @@ import { FURNITURE_SIZES, blockingFootprint } from './furniture-sizes';
 import { T_EXT, buildFloorPlan } from './layout';
 import { NavGrid } from './nav';
 import { CEO_ID } from './types';
-import type { DecorOverrides, DecorPlacement, FloorPlan, FurnitureSpec, FurnitureType, OfficeAgent, OfficeInput, RoomSpec, Spot, Vec2, WallSpec } from './types';
+import type {
+  DecorOverrides,
+  DecorPlacement,
+  FloorPlan,
+  FurnitureSpec,
+  FurnitureType,
+  LevelInfo,
+  OfficeAgent,
+  OfficeInput,
+  RoomSpec,
+  Spot,
+  StairLink,
+  Vec2,
+  WallSpec,
+} from './types';
 
 // ─── Empresa fictícia ────────────────────────────────────────────────────────
 
@@ -145,6 +160,11 @@ function insideFootprint(f: FurnitureSpec, x: number, z: number): boolean {
   return Math.abs(lx) < f.footprint.w / 2 && Math.abs(lz) < f.footprint.d / 2;
 }
 
+/** Só o que está no andar (paredes, móveis, spots). */
+function ground<T extends { level?: number }>(list: readonly T[], level = 0): T[] {
+  return list.filter((x) => levelOf(x) === level);
+}
+
 function decor(part: Partial<DecorOverrides>): DecorOverrides {
   return { ...emptyDecor(), ...part };
 }
@@ -166,9 +186,9 @@ function inWall(walls: readonly WallSpec[], x: number, z: number): boolean {
   });
 }
 
-/** Pose de mundo com o roomId que o controller daria (sala do centro). */
+/** Pose de mundo com o roomId que o controller daria (sala do centro, no andar do móvel). */
 function posedAt(plan: FloorPlan, f: FurnitureSpec, x: number, z: number, rot: number): FurnitureSpec {
-  const r = roomAt(plan, x, z);
+  const r = roomAt(plan, x, z, levelOf(f));
   return { ...f, x, z, rot, roomId: r && r !== 'site' ? r.id : r === 'site' ? 'site' : f.roomId };
 }
 
@@ -206,9 +226,9 @@ describe('ligações da planta (layout.ts)', () => {
 
   it('cadeiras de mesa e de visita do COO presas à mesa; mesa de centro solta', () => {
     for (const f of BASE.furniture) {
-      if (f.type === 'deskChair' || (f.type === 'execChair' && f.roomId !== 'meeting')) {
+      if (f.type === 'deskChair' || f.type === 'execChair') {
         expect(f.attachedTo, f.id).toBeDefined();
-        // Mesa de trabalho, mesa da reunião privativa da Diretoria ou console da sala de servidores.
+        // Mesa de trabalho, mesa de reunião (geral ou privativa das suítes) ou console da sala de servidores.
         expect(['desk', 'ceoDesk', 'meetingTable', 'consoleDesk']).toContain(furn(BASE, f.attachedTo!).type);
       }
       if (f.type === 'coffeeTable' || f.type === 'meetingTable') expect(f.attachedTo, f.id).toBeUndefined();
@@ -624,8 +644,8 @@ describe('checkPlacement: cadeiras presas e spots ligados acompanham a pose nova
           for (const p of [...plan.furniture.filter((f) => f.attachedTo === desk.id), ...linked(plan, desk.id)]) {
             const where = `${p.id} com a mesa em (${x}, ${z}, ${rot})`;
             if (p.x < home.x || p.x > home.x + home.w || p.z < home.z || p.z > home.z + home.d) bad.push(`${where}: fora da sala`);
-            if (inWall(plan.walls, p.x, p.z)) bad.push(`${where}: na parede`);
-            const hit = plan.furniture.find((o) => o.id !== desk.id && insideFootprint(o, p.x, p.z));
+            if (inWall(ground(plan.walls), p.x, p.z)) bad.push(`${where}: na parede`);
+            const hit = ground(plan.furniture).find((o) => o.id !== desk.id && insideFootprint(o, p.x, p.z));
             if (hit) bad.push(`${where}: dentro de ${hit.id}`);
           }
         }
@@ -644,8 +664,9 @@ describe('checkPlacement: lugares dos outros móveis', () => {
   const none = new Set<string>();
 
   it('móvel bloqueante não fica em cima de cadeira, assento ou ponto de uso de outro móvel', () => {
-    const meetingChair = BASE.furniture.find((f) => f.type === 'meetingChair' && f.roomId === 'meeting')!;
-    expect(checkPlacement(BASE, spec('plantSmall', meetingChair.x, meetingChair.z), none)).toBe('Em cima de cadeira de reunião');
+    // A mesa da reunião geral só tem cadeiras executivas.
+    const meetingChair = BASE.furniture.find((f) => f.type === 'execChair' && f.roomId === 'meeting')!;
+    expect(checkPlacement(BASE, spec('plantSmall', meetingChair.x, meetingChair.z), none)).toBe('Em cima de cadeira executiva');
     const coffee = linked(BASE, 'lounge:coffeeMachine-0')[0];
     expect(checkPlacement(BASE, spec('plantSmall', coffee.x, coffee.z), none)).toBe('Em cima de cafeteira');
     const talk = BASE.spots.find((s) => s.kind === 'standTalk' && s.roomId === 'lounge')!;
@@ -665,7 +686,7 @@ describe('checkPlacement: lugares dos outros móveis', () => {
 
   it('pose aceita mantém o approach de todos os outros lugares numa célula andável', () => {
     const before = NavGrid.fromPlan(BASE);
-    const walkable = BASE.spots.filter((s) => before.isWalkable(...(s.approach ?? [s.x, s.z])));
+    const walkable = ground(BASE.spots).filter((s) => before.isWalkable(...(s.approach ?? [s.x, s.z])));
     const bad: string[] = [];
     let accepted = 0;
     for (const roomId of ['bathroom', 'sector-sec-prod', 'lounge']) {
@@ -832,7 +853,7 @@ describe('decorLock e catálogo', () => {
   });
 
   it('catálogo com rótulos PT-BR e todo tipo com nome', () => {
-    expect(DECOR_CATALOG.map((c) => c.label)).toEqual(['Escritório', 'Estar', 'Copa', 'Lazer e estúdio', 'Plantas e luz', 'Jardim']);
+    expect(DECOR_CATALOG.map((c) => c.label)).toEqual(['Escritório', 'Estar', 'Copa', 'Lazer e estúdio', 'Plantas e luz', 'Externo']);
     for (const c of DECOR_CATALOG) for (const it of c.items) expect(it.label).toBe(furnitureLabel(it.type));
     for (const t of Object.keys(FURNITURE_SIZES) as FurnitureType[]) expect(furnitureLabel(t)).not.toBe(t);
     expect(furnitureLabel('sofa')).toBe('Sofá');
@@ -954,8 +975,8 @@ describe('salas novas no modo decoração', () => {
           for (const s of spotsForFurniture(BASE, table).filter((sp) => sp.pose === 'stand')) {
             const at = `${s.id} @ ${(x - game.x).toFixed(2)},${(z - game.z).toFixed(2)} rot ${rot.toFixed(2)}`;
             expect(s.x > game.x && s.x < game.x + game.w && s.z > game.z && s.z < game.z + game.d, at).toBe(true);
-            expect(inWall(BASE.walls, s.x, s.z), at).toBe(false);
-            for (const f of BASE.furniture) expect(insideFootprint(f, s.x, s.z), `${at} em ${f.id}`).toBe(false);
+            expect(inWall(ground(BASE.walls), s.x, s.z), at).toBe(false);
+            for (const f of ground(BASE.furniture)) expect(insideFootprint(f, s.x, s.z), `${at} em ${f.id}`).toBe(false);
           }
         }
       }
@@ -982,7 +1003,7 @@ describe('salas novas no modo decoração', () => {
       const generated = linked(plan, f.id);
       const fresh = spotsForFurniture(plan, f);
       // Mesa de podcast fica de fora: os lugares gerados vêm com as cadeiras presas a ela; a do catálogo não tem assento.
-      if (!['poolTable', 'serverRack', 'arcadeCabinet', 'consoleDesk', 'auditoriumSeat', 'sofa'].includes(f.type)) continue;
+      if (!['poolTable', 'serverRack', 'arcadeCabinet', 'consoleDesk', 'auditoriumSeat', 'sofa', 'barCounter', 'outdoorSofa', 'diningChair', 'barStool'].includes(f.type)) continue;
       // Racks sem lugar e sofás fora da sala de jogos não entram na comparação.
       if (generated.length === 0) continue;
       if (f.type === 'sofa' && f.roomId !== 'gameRoom') continue;
@@ -1045,10 +1066,10 @@ describe('salas novas no modo decoração', () => {
     const plan = buildFloorPlan(prodLikeInput());
     const game = room(plan, 'gameRoom');
     const aud = room(plan, 'auditorium');
-    const seat = makeAddedSpec(plan, 'auditoriumSeat', 'user:p2', aud.rect.x + aud.rect.w - 1.0, aud.rect.z + 1.0, -Math.PI / 2);
+    const seat = makeAddedSpec(plan, 'auditoriumSeat', 'user:p2', aud.rect.x + aud.rect.w - 1.0, aud.rect.z + 1.0, -Math.PI / 2, levelOf(aud));
     expect(seat.roomId).toBe('auditorium');
     expect(spotsForFurniture(plan, seat).map((s) => [s.kind, s.group])).toEqual([['audience', 'auditorium']]);
-    const sofa = makeAddedSpec(plan, 'sofa', 'user:s2', game.rect.x + 3.5, game.rect.z + 1.5, 0);
+    const sofa = makeAddedSpec(plan, 'sofa', 'user:s2', game.rect.x + 3.5, game.rect.z + 1.5, 0, levelOf(game));
     expect(sofa.roomId).toBe('gameRoom');
     expect(spotsForFurniture(plan, sofa).map((s) => s.kind)).toEqual(['gaming', 'gaming', 'gaming']);
   });
@@ -1076,7 +1097,7 @@ describe('salas novas no modo decoração', () => {
 
   it('poltrona de auditório bloqueia: nada fica em cima dela', () => {
     const seat = of(BASE, 'auditoriumSeat')[0];
-    expect(checkPlacement(BASE, spec('plantSmall', seat.x, seat.z), none)).toBe('Ocupado por poltrona de auditório');
+    expect(checkPlacement(BASE, makeAddedSpec(BASE, 'plantSmall', 'ghost:teste', seat.x, seat.z, 0, levelOf(seat)), none)).toBe('Ocupado por poltrona de auditório');
   });
 });
 
@@ -1090,5 +1111,524 @@ describe('unreachableSpots', () => {
     const [ax, az] = printer.approach!;
     const plan = applyDecor(BASE, decor({ added: [{ id: 'user:bloqueio', ...placement(BASE, 'phoneBooth', 'corridor', ax, az, 0) }] }));
     expect(unreachableSpots(plan)).toContain(printer.id);
+  });
+});
+
+// ─── Andares (planta montada à mão) ──────────────────────────────────────────
+
+/**
+ * Prédio 13 x 8 com três andares no mesmo XZ, como a planta real: térreo com o núcleo da
+ * escada (lance A na pista sul, x 5..11.2), 1º andar com o vão sobre a pista A e o lance B na
+ * pista norte, e laje com o deque (x >= 4) cercado de guarda-corpo e a casinha da escada.
+ */
+const TOWER_LEVELS: LevelInfo[] = [
+  { index: 0, label: 'Térreo', elevation: 0, kind: 'floor' },
+  { index: 1, label: '1º andar', elevation: 3.2, kind: 'floor' },
+  { index: 2, label: 'Laje', elevation: 6.4, kind: 'roof' },
+];
+const LANCE_A: StairLink = { id: 'lance-a', lower: 0, upper: 1, bottom: [4.5, 2.04], top: [11.75, 2.04], path: [[4.5, 2.04], [5, 2.04], [11.2, 2.04], [11.75, 2.04]] };
+const LANCE_B: StairLink = { id: 'lance-b', lower: 1, upper: 2, bottom: [11.75, 0.74], top: [4.5, 0.74], path: [[11.75, 0.74], [11.2, 0.74], [5, 0.74], [4.5, 0.74]] };
+
+function towerWall(id: string, a: Vec2, b: Vec2, normal: Vec2, level: number, openings: WallSpec['openings'] = [], exterior = true): WallSpec {
+  const w: WallSpec = { id, a, b, exterior, normal, thickness: exterior ? 0.18 : 0.12, height: exterior ? 2.6 : 2.5, openings };
+  if (level) w.level = level;
+  return w;
+}
+
+function towerRoom(id: string, kind: RoomSpec['kind'], label: string, rect: RoomSpec['rect'], level: number, extra: Partial<RoomSpec> = {}): RoomSpec {
+  const r: RoomSpec = { id, kind, label, rect, floor: 'wood', accent: '#6B8F5E', ...extra };
+  if (level) r.level = level;
+  return r;
+}
+
+function towerItem(id: string, type: FurnitureType, x: number, z: number, rot: number, roomId: string, level: number, extra: Partial<FurnitureSpec> = {}): FurnitureSpec {
+  const f: FurnitureSpec = { id, type, x, z, rot, roomId, ...extra };
+  const fp = blockingFootprint(type, f.size);
+  if (fp && !f.footprint) f.footprint = fp;
+  if (level) f.level = level;
+  return f;
+}
+
+function rail(id: string, x: number, z: number, rot: number, len: number, roomId: string, level: number): FurnitureSpec {
+  return towerItem(id, 'railing', x, z, rot, roomId, level, { size: { w: len, d: 0.08, h: 1.05 } });
+}
+
+function buildTower(): FloorPlan {
+  const ext = (level: number, sfx: string, door: boolean): WallSpec[] => [
+    towerWall(`ext-n${sfx}`, [-0.09, 0], [13.09, 0], [0, -1], level),
+    towerWall(`ext-s${sfx}`, [-0.09, 8], [13.09, 8], [0, 1], level, door ? [{ t0: 2.09, t1: 3.09, kind: 'door' }] : []),
+    towerWall(`ext-w${sfx}`, [0, -0.09], [0, 8.09], [-1, 0], level),
+    towerWall(`ext-e${sfx}`, [13, -0.09], [13, 8.09], [1, 0], level),
+  ];
+  const plan: FloorPlan = {
+    bounds: { x: 0, z: 0, w: 13, d: 8 },
+    site: { x: -4, z: -4, w: 21, d: 16 },
+    rooms: [
+      towerRoom('hall', 'lounge', 'Salão', { x: 0, z: 0, w: 13, d: 8 }, 0),
+      towerRoom('yard', 'terrace', 'Terraço', { x: 13.2, z: 2, w: 3, d: 4 }, 0, { floor: 'deck', outdoor: true }),
+      towerRoom('room-1', 'lounge', 'Sala do 1º andar', { x: 0, z: 0, w: 13, d: 8 }, 1),
+      towerRoom('well-1', 'stairwell', 'Vão da escada', { x: 5, z: 1.39, w: 6.2, d: 1.3 }, 1),
+      towerRoom('deck', 'rooftop', 'Terraço da laje', { x: 4, z: 0, w: 9, d: 8 }, 2, { floor: 'deck', outdoor: true }),
+    ],
+    walls: [...ext(0, '', true), towerWall('div-0', [9.5, 5], [9.5, 8], [1, 0], 0, [], false), ...ext(1, '-1', false)],
+    furniture: [
+      // Térreo: escada inteira (lance A + fechamento sob o B), geladeira e uma estante sob o sofá do 1º andar.
+      towerItem('hall:stairs-0', 'stairs', 8.1, 1.39, Math.PI / 2, 'hall', 0, { variant: 0 }),
+      towerItem('hall:fridge-0', 'fridge', 2, 0.44, 0, 'hall', 0),
+      towerItem('hall:bookshelf-0', 'bookshelf', 2.5, 6.4, 0, 'hall', 0),
+      // 1º andar: lance B na pista norte, guarda-corpo do vão (aberto a leste, no patamar) e um sofá.
+      towerItem('room-1:stairs-0', 'stairs', 8.1, 0.74, Math.PI / 2, 'room-1', 1, { variant: 1, size: { w: 1.3, d: 6.2, h: 3.2 } }),
+      rail('well-1:railing-0', 8.1, 2.65, 0, 6.2, 'well-1', 1),
+      rail('well-1:railing-1', 5.04, 2.04, Math.PI / 2, 1.3, 'well-1', 1),
+      towerItem('room-1:sofa-0', 'sofa', 2.5, 5.5, 0, 'room-1', 1),
+      // Laje: casinha sobre o núcleo, guarda-corpo em volta do deque, sofá externo e floreira.
+      towerItem('deck:stairHouse-0', 'stairHouse', 8.1, 1.39, Math.PI / 2, 'deck', 2, { footprint: { w: 2.6, d: 6.2 } }),
+      rail('deck:railing-0', 8.5, 0.04, 0, 9, 'deck', 2),
+      rail('deck:railing-1', 12.96, 4, Math.PI / 2, 8, 'deck', 2),
+      rail('deck:railing-2', 8.5, 7.96, 0, 9, 'deck', 2),
+      rail('deck:railing-3', 4.04, 4, Math.PI / 2, 8, 'deck', 2),
+      towerItem('deck:outdoorSofa-0', 'outdoorSofa', 8.5, 6.5, Math.PI, 'deck', 2),
+      towerItem('deck:planter-0', 'planter', 12.2, 7.4, 0, 'deck', 2),
+    ],
+    spots: [],
+    entrance: [2.59, 9.5],
+    deskByAgent: {},
+    roomBySector: {},
+    companyName: 'Teste',
+    levels: TOWER_LEVELS,
+    stairs: [LANCE_A, LANCE_B],
+  };
+  for (const id of ['hall:fridge-0', 'room-1:sofa-0', 'deck:outdoorSofa-0']) plan.spots.push(...spotsForFurniture(plan, furn(plan, id)));
+  return plan;
+}
+
+const TOWER = buildTower();
+
+function towerSpec(type: FurnitureType, x: number, z: number, level: number, rot = 0, id = 'ghost:andar'): FurnitureSpec {
+  return makeAddedSpec(TOWER, type, id, x, z, rot, level);
+}
+
+describe('andares: salas e travas', () => {
+  it('roomAt olha só o andar pedido; o vão da escada vence a sala em volta; jardim só no térreo', () => {
+    expect((roomAt(TOWER, 8, 2, 0) as RoomSpec).id).toBe('hall');
+    expect((roomAt(TOWER, 8, 2, 1) as RoomSpec).id).toBe('well-1');
+    expect((roomAt(TOWER, 2, 6, 1) as RoomSpec).id).toBe('room-1');
+    expect((roomAt(TOWER, 8, 5, 2) as RoomSpec).id).toBe('deck');
+    // Laje fora do deque e jardim acima do térreo não são lugar nenhum.
+    expect(roomAt(TOWER, 2, 6, 2)).toBeNull();
+    expect(roomAt(TOWER, -2, 4, 0)).toBe('site');
+    expect(roomAt(TOWER, -2, 4, 1)).toBeNull();
+    // Sem andar: térreo (chamadas antigas).
+    expect((roomAt(TOWER, 2, 6) as RoomSpec).id).toBe('hall');
+  });
+
+  it('salas editáveis por andar, sem vão da escada', () => {
+    expect(roomInfos(TOWER).map((r) => r.id)).toEqual(['hall', 'yard', 'room-1', 'deck']);
+    expect(roomInfos(TOWER, 0).map((r) => r.id)).toEqual(['hall', 'yard']);
+    expect(roomInfos(TOWER, 1).map((r) => r.id)).toEqual(['room-1']);
+    expect(roomInfos(TOWER, 2)).toEqual([{ id: 'deck', label: 'Terraço da laje', kind: 'rooftop', paint: null, floor: 'deck', outdoor: true }]);
+  });
+
+  it('escada, casinha, guarda-corpo e o que fica no vão são fixos', () => {
+    const fixed = { movable: false, removable: false };
+    for (const id of ['hall:stairs-0', 'room-1:stairs-0', 'deck:stairHouse-0', 'well-1:railing-0']) {
+      expect(decorLock(TOWER, furn(TOWER, id)), id).toEqual({ ...fixed, reason: 'A escada é fixa' });
+    }
+    expect(decorLock(TOWER, furn(TOWER, 'deck:railing-2'))).toEqual({ ...fixed, reason: 'O guarda-corpo é fixo' });
+    expect(decorLock(TOWER, furn(TOWER, 'deck:outdoorSofa-0'))).toEqual({ movable: true, removable: true });
+    // Nem o JSON salvo tira ou move.
+    const ov = decor({
+      removed: ['hall:stairs-0', 'deck:stairHouse-0', 'deck:railing-0', 'well-1:railing-1'].map((id) => ({ id, type: furn(TOWER, id).type })),
+      moved: { 'deck:railing-1': { type: 'railing', roomId: 'deck', dx: 4, dz: 4, rot: 0 }, 'room-1:stairs-0': { type: 'stairs', roomId: 'room-1', dx: 3, dz: 5, rot: 0 } },
+    });
+    expect(JSON.stringify(applyDecor(TOWER, ov))).toBe(JSON.stringify(TOWER));
+  });
+
+  it('rótulos PT-BR dos tipos novos', () => {
+    expect(['stairs', 'stairHouse', 'railing', 'barCounter', 'parasol', 'planter'].map((t) => furnitureLabel(t as FurnitureType))).toEqual([
+      'Escada',
+      'Casinha da escada',
+      'Guarda-corpo',
+      'Balcão de bar',
+      'Guarda-sol',
+      'Floreira',
+    ]);
+    const outdoor = DECOR_CATALOG.find((c) => c.id === 'garden')!.items.map((i) => i.type);
+    expect(outdoor).toEqual(expect.arrayContaining(['parasol', 'planter', 'barCounter']));
+    // Escada, casinha e guarda-corpo não se adicionam.
+    const all = DECOR_CATALOG.flatMap((c) => c.items.map((i) => i.type));
+    for (const t of ['stairs', 'stairHouse', 'railing'] as const) expect(all).not.toContain(t);
+  });
+});
+
+describe('andares: checkPlacement', () => {
+  const none = new Set<string>();
+
+  it('nenhum móvel gerado é recusado onde está, em nenhum andar', () => {
+    let checked = 0;
+    for (const f of TOWER.furniture) {
+      if (!decorLock(TOWER, f).movable) continue;
+      expect(checkPlacement(TOWER, f, ignoreOf(TOWER, f.id)), f.id).toBeNull();
+      checked++;
+    }
+    expect(checked).toBe(5);
+  });
+
+  it('catálogo externo: guarda-sol, floreira e balcão na laje, no terraço e no jardim; dentro do prédio não', () => {
+    expect(checkPlacement(TOWER, towerSpec('parasol', 6.5, 4.5, 2), none)).toBeNull();
+    expect(checkPlacement(TOWER, towerSpec('planter', 10, 4.5, 2), none)).toBeNull();
+    expect(checkPlacement(TOWER, towerSpec('barCounter', 6, 4.5, 2), none)).toBeNull();
+    expect(checkPlacement(TOWER, towerSpec('barCounter', 14.7, 4, 0, Math.PI / 2), none)).toBeNull();
+    expect(checkPlacement(TOWER, towerSpec('parasol', -2, 4, 0), none)).toBeNull();
+    for (const level of [0, 1]) {
+      for (const type of ['parasol', 'planter', 'barCounter'] as const) {
+        expect(checkPlacement(TOWER, towerSpec(type, 2.5, 3, level), none), `${type} no andar ${level}`).toBe('Só em área externa');
+      }
+    }
+    // O resto do catálogo também vale na laje (como no terraço do jardim), menos o que é só do jardim.
+    expect(checkPlacement(TOWER, towerSpec('outdoorSofa', 8.5, 4.5, 2), none)).toBeNull();
+    expect(checkPlacement(TOWER, towerSpec('tree', 8.5, 4.5, 2), none)).toBe('Só no jardim');
+  });
+
+  it('laje fora do deque, fora do prédio e vão da escada', () => {
+    expect(checkPlacement(TOWER, towerSpec('plantSmall', 2, 4, 2), none)).toBe('Fora do deque');
+    expect(checkPlacement(TOWER, towerSpec('plantSmall', -2, 4, 1), none)).toBe('Fora do prédio');
+    expect(checkPlacement(TOWER, towerSpec('plantSmall', -20, 4, 0), none)).toBe('Fora do terreno');
+    expect(checkPlacement(TOWER, towerSpec('plantLarge', 8, 2, 1), none)).toBe('No vão da escada');
+    // Quem não bloqueia também não fica pendurado no vão; afastado dele, pode.
+    expect(checkPlacement(TOWER, towerSpec('rug', 6.5, 3.4, 1), none)).toBe('No vão da escada');
+    expect(checkPlacement(TOWER, towerSpec('rug', 6.5, 3.6, 1), none)).toBeNull();
+    // A pegada do guarda-sol não passa da borda do deque.
+    expect(checkPlacement(TOWER, towerSpec('parasol', 5, 4.5, 2), none)).toBe('Passa da borda da sala');
+  });
+
+  it('colisões só com móveis e paredes do mesmo andar', () => {
+    const fridge = furn(TOWER, 'hall:fridge-0');
+    expect(checkPlacement(TOWER, towerSpec('plantLarge', fridge.x, fridge.z, 0), none)).toBe('Ocupado por geladeira');
+    expect(checkPlacement(TOWER, towerSpec('plantLarge', fridge.x, fridge.z, 1), none)).toBeNull();
+    // Divisória só existe no térreo.
+    expect(checkPlacement(TOWER, towerSpec('bookshelf', 9.5, 6.5, 0), none)).toBe('Atravessa a parede');
+    expect(checkPlacement(TOWER, towerSpec('bookshelf', 9.5, 6.5, 1), none)).toBeNull();
+    // Escada inteira no térreo; no 1º andar só o lance B ocupa a pista norte.
+    expect(checkPlacement(TOWER, towerSpec('plantSmall', 8, 0.6, 0), none)).toBe('Ocupado por escada');
+    expect(checkPlacement(TOWER, towerSpec('plantSmall', 8, 0.6, 1), none)).toBe('Ocupado por escada');
+    expect(checkPlacement(TOWER, towerSpec('plantSmall', 8, 0.6, 2), none)).toBe('Ocupado por casinha da escada');
+    expect(checkPlacement(TOWER, towerSpec('plantSmall', 12.8, 4, 2), none)).toBe('Ocupado por guarda-corpo');
+    // Sofá e assentos do 1º andar não contam no térreo.
+    const seat = linked(TOWER, 'room-1:sofa-0')[0];
+    expect(checkPlacement(TOWER, towerSpec('plantSmall', seat.x, seat.z, 1), none)).toBe('Ocupado por sofá');
+    const [ax, az] = seat.approach!;
+    expect(checkPlacement(TOWER, towerSpec('plantSmall', ax, az, 1), none)).toBe('Bloqueia o acesso a sofá');
+    // No térreo, no mesmo XZ, quem ocupa é a estante.
+    expect(checkPlacement(TOWER, towerSpec('plantSmall', ax, az, 0), none)).toBe('Ocupado por estante');
+    expect(checkPlacement(TOWER, towerSpec('plantSmall', seat.x, seat.z, 0), none)).toBeNull();
+  });
+
+  it('patamar de cada lance fica livre no andar dele', () => {
+    expect(checkPlacement(TOWER, towerSpec('plantSmall', 4.5, 2.04, 0), none)).toBe('Bloqueia a escada');
+    expect(checkPlacement(TOWER, towerSpec('plantSmall', 11.75, 1.4, 1), none)).toBe('Bloqueia a escada');
+    expect(checkPlacement(TOWER, towerSpec('plantSmall', 4.5, 0.74, 2), none)).toBe('Bloqueia a escada');
+    // O mesmo XZ em outro andar não é patamar.
+    expect(checkPlacement(TOWER, towerSpec('plantSmall', 4.5, 2.04, 1), none)).toBeNull();
+    // Tapete não bloqueia: pode ficar no patamar.
+    expect(checkPlacement(TOWER, towerSpec('rug', 3.2, 2.04, 0), none)).toBeNull();
+  });
+
+  it('arrastar o sofá do 1º andar: não avança sobre o vão', () => {
+    const sofa = furn(TOWER, 'room-1:sofa-0');
+    const ign = ignoreOf(TOWER, sofa.id);
+    expect(checkPlacement(TOWER, posedAt(TOWER, sofa, 8, 3, Math.PI), ign)).toBe('No vão da escada');
+    expect(checkPlacement(TOWER, posedAt(TOWER, sofa, 6.5, 4.5, 0), ign)).toBeNull();
+    // posedAt procura a sala no andar do móvel.
+    expect(posedAt(TOWER, sofa, 6.5, 4.5, 0).roomId).toBe('room-1');
+  });
+
+  it('ponto de uso de item novo não fica no ar: o lado aberto do vão conta como obstáculo', () => {
+    // Bebedouro de frente para o lado aberto do vão (sem guarda-corpo, é o patamar): o ponto em pé gira para fora.
+    const cooler = towerSpec('waterCooler', 11.725, 2.04, 1, -Math.PI / 2, 'user:agua');
+    const [s] = spotsForFurniture(TOWER, cooler);
+    expect(roomAt(TOWER, s.x, s.z, 1)).toMatchObject({ id: 'room-1' });
+    expect(levelOf(s)).toBe(1);
+    // A posição em si tampa o patamar do lance A.
+    expect(checkPlacement(TOWER, cooler, none)).toBe('Bloqueia a escada');
+  });
+});
+
+describe('andares: applyDecor, spots e alcance', () => {
+  it('reaplicar a posição atual de todo móvel não muda a planta', () => {
+    const ov = emptyDecor();
+    for (const f of TOWER.furniture) {
+      if (!decorLock(TOWER, f).movable) continue;
+      ov.moved[f.id] = toPlacement(TOWER, f)!;
+    }
+    expect(ov.moved['room-1:sofa-0'].roomId).toBe('room-1');
+    expect(ov.moved['deck:planter-0'].roomId).toBe('deck');
+    expect(JSON.stringify(applyDecor(TOWER, ov))).toBe(JSON.stringify(TOWER));
+  });
+
+  it('mover no próprio andar leva os assentos junto; sala de outro andar ou vão são ignorados', () => {
+    const sofa = furn(TOWER, 'room-1:sofa-0');
+    const plan = applyDecor(TOWER, decor({ moved: { [sofa.id]: placement(TOWER, 'sofa', 'room-1', 6.5, 4.5, 0) } }));
+    const after = furn(plan, sofa.id);
+    expect([after.x, after.z, after.roomId, levelOf(after)]).toEqual([6.5, 4.5, 'room-1', 1]);
+    for (const s of linked(plan, sofa.id)) {
+      expect(levelOf(s)).toBe(1);
+      expect(s.roomId).toBe('room-1');
+    }
+    for (const roomId of ['hall', 'deck', 'well-1']) {
+      const moved = applyDecor(TOWER, decor({ moved: { [sofa.id]: placement(TOWER, 'sofa', roomId, 6.5, 4.5, 0) } }));
+      expect(JSON.stringify(moved), roomId).toBe(JSON.stringify(TOWER));
+    }
+  });
+
+  it('item adicionado herda o andar da sala; na laje os assentos viram lugar da laje', () => {
+    const ov = decor({
+      added: [
+        { id: 'user:guarda-sol', type: 'parasol', roomId: 'deck', dx: 2.5, dz: 4.5, rot: 0 },
+        { id: 'user:sofa-laje', type: 'outdoorSofa', roomId: 'deck', dx: 4.5, dz: 4.5, rot: 0 },
+        { id: 'user:bar', type: 'barCounter', roomId: 'deck', dx: 2, dz: 2.6, rot: 0 },
+        { id: 'user:bar-terreo', type: 'barCounter', roomId: 'yard', dx: 1.5, dz: 2, rot: Math.PI / 2 },
+        { id: 'user:no-vao', type: 'plantSmall', roomId: 'well-1', dx: 1, dz: 0.5, rot: 0 },
+        { id: 'user:poltrona', type: 'armchair', roomId: 'room-1', dx: 10, dz: 6, rot: 0 },
+      ],
+    });
+    const plan = applyDecor(TOWER, ov);
+    expect(plan.furniture.some((f) => f.id === 'user:no-vao')).toBe(false);
+    expect([levelOf(furn(plan, 'user:guarda-sol')), furn(plan, 'user:guarda-sol').roomId]).toEqual([2, 'deck']);
+    expect(levelOf(furn(plan, 'user:poltrona'))).toBe(1);
+    expect(levelOf(furn(plan, 'user:bar-terreo'))).toBe(0);
+    expect(furn(plan, 'user:bar-terreo').level).toBeUndefined();
+
+    const seats = linked(plan, 'user:sofa-laje');
+    expect(seats.map((s) => [s.kind, s.pose, s.group, levelOf(s)])).toEqual(Array(3).fill(['rooftopSeat', 'sit', 'user:sofa-laje', 2]));
+    const bar = linked(plan, 'user:bar');
+    expect(bar.map((s) => [s.kind, s.pose, s.group, levelOf(s)])).toEqual(Array(3).fill(['rooftopBar', 'stand', 'user:bar', 2]));
+    const counter = furn(plan, 'user:bar');
+    // Em pé do lado de fora do balcão, olhando para ele.
+    for (const s of bar) expect(Math.sin(s.rot) * (counter.x - s.x) + Math.cos(s.rot) * (counter.z - s.z)).toBeGreaterThan(0);
+    // Balcão fora da laje é só decoração; poltrona do 1º andar continua poltrona.
+    expect(linked(plan, 'user:bar-terreo')).toEqual([]);
+    expect(linked(plan, 'user:poltrona').map((s) => [s.kind, levelOf(s)])).toEqual([['armchair', 1]]);
+  });
+
+  it('sofá gerado da laje tem lugares da laje; o approach só esbarra no próprio andar', () => {
+    expect(linked(TOWER, 'deck:outdoorSofa-0').map((s) => s.kind)).toEqual(['rooftopSeat', 'rooftopSeat', 'rooftopSeat']);
+    const sofa = furn(TOWER, 'room-1:sofa-0');
+    const upstairs = spotsForFurniture(TOWER, sofa).map((s) => s.approach);
+    const noShelf: FloorPlan = { ...TOWER, furniture: TOWER.furniture.filter((f) => f.id !== 'hall:bookshelf-0') };
+    expect(spotsForFurniture(noShelf, sofa).map((s) => s.approach)).toEqual(upstairs);
+    // O mesmo sofá no térreo tem a estante na frente: o approach muda.
+    const downstairs = spotsForFurniture(TOWER, { ...sofa, level: undefined, roomId: 'hall' }).map((s) => s.approach);
+    expect(downstairs).not.toEqual(upstairs);
+  });
+
+  it('makeAddedSpec e toPlacement no andar', () => {
+    const g = towerSpec('plantSmall', 6, 5, 2, 0, 'user:p');
+    expect([g.roomId, g.level]).toEqual(['deck', 2]);
+    expect(toPlacement(TOWER, g)).toEqual({ type: 'plantSmall', roomId: 'deck', dx: 2, dz: 5, rot: 0 });
+    expect(toPlacement(TOWER, towerSpec('plantSmall', 2, 5, 2))).toBeNull();
+    const ground = towerSpec('plantSmall', 6, 5, 0);
+    expect(ground.roomId).toBe('hall');
+    expect('level' in ground).toBe(false);
+  });
+
+  it('tudo alcançável subindo pela escada; fechar o patamar do lance B isola a laje', () => {
+    expect(unreachableSpots(TOWER)).toEqual([]);
+    const blocked = applyDecor(TOWER, decor({ added: [{ id: 'user:cabine', type: 'phoneBooth', roomId: 'room-1', dx: 12.3, dz: 1.0, rot: 0 }] }));
+    const bad = unreachableSpots(blocked);
+    const deckSpots = blocked.spots.filter((s) => levelOf(s) === 2).map((s) => s.id);
+    expect(deckSpots.length).toBeGreaterThan(0);
+    expect([...bad].sort()).toEqual([...deckSpots].sort());
+  });
+});
+
+// ─── Andares na planta real ──────────────────────────────────────────────────
+
+const REAL = buildFloorPlan(prodLikeInput());
+const REAL_LEVELS = (REAL.levels?.length ?? 0) > 1;
+
+describe.skipIf(!REAL_LEVELS)('andares na planta real', () => {
+  const none = new Set<string>();
+  const kindsOn = (level: number): string[] => roomInfos(REAL, level).map((r) => r.kind);
+
+  it('salas por andar: estúdio e auditório no 1º andar, laje só com o deque, vão fora da lista', () => {
+    expect(REAL.levels!.map((l) => l.kind)).toEqual(['floor', 'floor', 'roof']);
+    expect(kindsOn(0)).not.toContain('studio');
+    expect(kindsOn(0)).not.toContain('auditorium');
+    expect(kindsOn(1)).toEqual(expect.arrayContaining(['studio', 'auditorium']));
+    for (const r of roomInfos(REAL, 1)) expect(r.id === 'studio' || r.id === 'auditorium' || r.id === 'ceo' || /-1(-\d+)?$/.test(r.id), r.id).toBe(true);
+    const roof = roomInfos(REAL, 2);
+    expect(roof.map((r) => [r.kind, r.outdoor])).toEqual([['rooftop', true]]);
+    // Cada sala editável aparece na lista de um andar só; vão e corredor em nenhuma.
+    const perLevel = REAL.levels!.flatMap((l) => roomInfos(REAL, l.index).map((r) => r.id));
+    expect([...perLevel].sort()).toEqual(roomInfos(REAL).map((r) => r.id).sort());
+    expect(roomInfos(REAL).some((r) => r.kind === 'stairwell' || r.kind === 'corridor')).toBe(false);
+  });
+
+  it('salas que mudaram: Diretoria no 1º andar, suíte do supervisor e reunião geral no térreo (lista, rótulos e travas)', () => {
+    const info = (level: number, id: string) => roomInfos(REAL, level).find((r) => r.id === id);
+    expect(info(1, 'ceo')).toEqual({ id: 'ceo', label: 'Diretoria', kind: 'ceo', paint: '#6B8F5E', floor: 'woodDark', outdoor: false });
+    expect(info(0, 'coo')).toEqual({ id: 'coo', label: 'Gestão', kind: 'coo', paint: '#6B8F5E', floor: 'woodDark', outdoor: false });
+    expect(info(0, 'ceo')).toBeUndefined();
+    expect(info(1, 'coo')).toBeUndefined();
+    // Mesmo retângulo, um em cima do outro: o piso clicado decide pelo andar em vista.
+    const r = REAL.rooms.find((x) => x.id === 'ceo')!.rect;
+    const [cx, cz] = [r.x + r.w / 2, r.z + r.d / 2];
+    expect((roomAt(REAL, cx, cz, 1) as RoomSpec).id).toBe('ceo');
+    expect((roomAt(REAL, cx, cz, 0) as RoomSpec).id).toBe('coo');
+
+    const nameOf = (id: string) => (id === CEO_ID ? 'Diretora Teste' : id === 'sup' ? 'Orion' : '?');
+    const desk = (roomId: string) => REAL.furniture.find((f) => f.roomId === roomId && f.type === 'ceoDesk')!;
+    expect(decorLock(REAL, desk('ceo'), nameOf)).toEqual({ movable: true, removable: false, reason: 'Mesa de Diretora Teste: dá para mover, não remover' });
+    expect(decorLock(REAL, desk('coo'), nameOf)).toEqual({ movable: true, removable: false, reason: 'Mesa de Orion: dá para mover, não remover' });
+    for (const roomId of ['ceo', 'coo']) {
+      for (const f of REAL.furniture.filter((x) => x.roomId === roomId && (x.type === 'execChair' || x.type === 'meetingChair'))) {
+        expect(decorLock(REAL, f).reason, f.id).toBe('Acompanha a mesa');
+      }
+      const partition = REAL.walls.find((w) => w.id === `${roomId}-partition`)!;
+      expect(levelOf(partition), roomId).toBe(roomId === 'ceo' ? 1 : 0);
+    }
+
+    // Reunião geral: telão na parede, cadeiras presas à mesa, mesa move mas não sai.
+    const inMeeting = REAL.furniture.filter((f) => f.roomId === 'meeting');
+    const tv = inMeeting.find((f) => f.type === 'tvScreen')!;
+    expect(tv.size?.w).toBeGreaterThan(5);
+    expect(decorLock(REAL, tv)).toEqual({ movable: false, removable: false, reason: 'Preso na parede' });
+    const table = inMeeting.find((f) => f.type === 'meetingTable')!;
+    expect(decorLock(REAL, table)).toEqual({ movable: true, removable: false, reason: 'Mesa da reunião geral: dá para mover, não remover' });
+    const chairs = inMeeting.filter((f) => f.type === 'execChair');
+    expect(chairs.length).toBe(REAL.spots.filter((s) => s.roomId === 'meeting' && s.kind === 'meeting').length);
+    for (const c of chairs) expect(decorLock(REAL, c).reason, c.id).toBe('Acompanha a mesa');
+    // Nem o JSON salvo remove a mesa; movida, leva cadeiras e lugares junto.
+    expect(JSON.stringify(applyDecor(REAL, decor({ removed: [{ id: table.id, type: 'meetingTable' }] })))).toBe(JSON.stringify(REAL));
+    const moved = applyDecor(REAL, decor({ moved: { [table.id]: placement(REAL, 'meetingTable', 'meeting', table.x, table.z + 0.25, table.rot) } }));
+    for (const c of chairs) expectRigid(table, furn(moved, table.id), c, furn(moved, c.id));
+    // Cadeira executiva nova na sala de reunião vira lugar de reunião; fora dela, nenhum.
+    const room0 = REAL.rooms.find((x) => x.id === 'meeting')!;
+    const added = makeAddedSpec(REAL, 'execChair', 'user:exec', room0.rect.x + 1.0, room0.rect.z + 1.0, 0);
+    expect(spotsForFurniture(REAL, added).map((s) => [s.kind, s.group])).toEqual([['meeting', 'meeting']]);
+    expect(spotsForFurniture(REAL, makeAddedSpec(REAL, 'execChair', 'user:exec2', cx, cz, 0, 1))).toEqual([]);
+  });
+
+  it('escada, casinha e guarda-corpo travados; nada entra no vão da escada', () => {
+    const fixed = REAL.furniture.filter((f) => f.type === 'stairs' || f.type === 'stairHouse' || f.type === 'railing');
+    expect(fixed.some((f) => f.type === 'stairs')).toBe(true);
+    expect(fixed.some((f) => f.type === 'stairHouse')).toBe(true);
+    for (const f of fixed) expect(decorLock(REAL, f), f.id).toMatchObject({ movable: false, removable: false });
+    const wells = REAL.rooms.filter((r) => r.kind === 'stairwell');
+    expect(wells.length).toBeGreaterThan(0);
+    let tried = 0;
+    for (const w of wells) {
+      for (let x = w.rect.x + 0.25; x < w.rect.x + w.rect.w; x += 0.5) {
+        for (let z = w.rect.z + 0.25; z < w.rect.z + w.rect.d; z += 0.5) {
+          for (const type of ['plantSmall', 'rug', 'sofa', 'armchair'] as const) {
+            expect(checkPlacement(REAL, makeAddedSpec(REAL, type, 'user:vao', x, z, 0, levelOf(w)), none), `${type} em (${x}, ${z})`).toBe('No vão da escada');
+            tried++;
+          }
+        }
+      }
+    }
+    expect(tried).toBeGreaterThan(8);
+  });
+
+  it('patamar de cada lance fica livre', () => {
+    for (const s of REAL.stairs ?? []) {
+      for (const [level, [x, z]] of [[s.lower, s.bottom], [s.upper, s.top]] as const) {
+        expect(['Bloqueia a escada', 'Bloqueia a porta'], `${s.id} no andar ${level}`).toContain(checkPlacement(REAL, makeAddedSpec(REAL, 'plantSmall', 'user:patamar', x, z, 0, level), none));
+      }
+    }
+  });
+
+  it('catálogo externo na laje: guarda-sol, floreira e balcão cabem no deque e ficam alcançáveis', () => {
+    const deck = REAL.rooms.find((r) => r.kind === 'rooftop')!;
+    const level = levelOf(deck);
+    const placed: Array<DecorOverrides['added'][number]> = [];
+    let taken: FloorPlan = REAL;
+    for (const type of ['parasol', 'planter', 'barCounter'] as const) {
+      let found: FurnitureSpec | null = null;
+      for (let x = deck.rect.x + 0.5; x < deck.rect.x + deck.rect.w && !found; x += 0.25) {
+        for (let z = deck.rect.z + 0.5; z < deck.rect.z + deck.rect.d && !found; z += 0.25) {
+          for (const rot of [0, Math.PI / 2]) {
+            const g = makeAddedSpec(taken, type, `user:${type}`, x, z, rot, level);
+            if (checkPlacement(taken, g, none) === null) {
+              found = g;
+              break;
+            }
+          }
+        }
+      }
+      expect(found, type).not.toBeNull();
+      placed.push({ id: found!.id, ...toPlacement(taken, found!)! });
+      taken = applyDecor(REAL, decor({ added: placed }));
+    }
+    for (const a of placed) {
+      const f = furn(taken, a.id);
+      expect([f.roomId, levelOf(f)], a.id).toEqual([deck.id, level]);
+    }
+    expect(linked(taken, 'user:barCounter').map((s) => [s.kind, levelOf(s)])).toEqual(Array(3).fill(['rooftopBar', level]));
+    expect(unreachableSpots(taken)).toEqual([]);
+    // Dentro do prédio, não.
+    const lounge1 = REAL.rooms.find((r) => r.kind === 'lounge' && levelOf(r) === 1)!;
+    const c = makeAddedSpec(REAL, 'parasol', 'user:dentro', lounge1.rect.x + lounge1.rect.w / 2, lounge1.rect.z + lounge1.rect.d - 2, 0, 1);
+    expect(checkPlacement(REAL, c, none)).toBe('Só em área externa');
+  });
+
+  it('móveis gerados de todos os andares: válidos onde estão e no andar da própria sala', () => {
+    const roomLevel = new Map(REAL.rooms.map((r) => [r.id, levelOf(r)]));
+    for (const f of REAL.furniture) {
+      if (f.roomId !== 'site') expect(levelOf(f), f.id).toBe(roomLevel.get(f.roomId));
+      if (decorLock(REAL, f).movable) expect(checkPlacement(REAL, f, ignoreOf(REAL, f.id)), f.id).toBeNull();
+    }
+  });
+
+  /** A planta com o móvel na pose, sem validação (para conferir o que a recusa evita). */
+  const forced = (plan: FloorPlan, f: FurnitureSpec): FloorPlan => ({ ...plan, furniture: [...plan.furniture.filter((x) => x.id !== f.id), f] });
+
+  it('laje: balcão que fecha o bolsão entre a casinha e o guarda-corpo é recusado; mais ao sul passa', () => {
+    const deck = REAL.rooms.find((r) => r.kind === 'rooftop')!;
+    const top = (REAL.stairs ?? []).find((s) => s.upper === levelOf(deck))!.top;
+    // Logo ao sul do patamar, de guarda-corpo a casinha: quem sobe não sai mais do bolsão.
+    const seal = makeAddedSpec(REAL, 'barCounter', 'user:bar', deck.rect.x + 1.5, top[1] + 1.0, 0, levelOf(deck));
+    expect(checkPlacement(REAL, seal, none)).toBe('Fecha o caminho da escada');
+    expect(unreachableSpots(forced(REAL, seal)).length).toBeGreaterThan(0);
+    // Mais ao sul, na mesma faixa junto ao guarda-corpo oeste, há onde ele caiba sem fechar nada.
+    let ok: FurnitureSpec | null = null;
+    for (let z = top[1] + 2; z < deck.rect.z + deck.rect.d - 0.5 && !ok; z += 0.25) {
+      const f = makeAddedSpec(REAL, 'barCounter', 'user:bar', deck.rect.x + 1.5, z, 0, levelOf(deck));
+      if (checkPlacement(REAL, f, none) === null) ok = f;
+    }
+    expect(ok).not.toBeNull();
+    expect(unreachableSpots(forced(REAL, ok!))).toEqual([]);
+  });
+
+  it('recusa "Fecha o caminho da escada" só quando fecharia de fato (1º andar e térreo, varredura)', () => {
+    const cases: Array<{ level: number; roomId: string; type: FurnitureType }> = [
+      { level: 1, roomId: 'lounge-1', type: 'sofa' },
+      { level: 0, roomId: 'lounge', type: 'bookshelf' },
+    ];
+    let refused = 0;
+    for (const { level, roomId, type } of cases) {
+      const r = REAL.rooms.find((x) => x.id === roomId && levelOf(x) === level)!;
+      expect(r, roomId).toBeDefined();
+      let accepted = 0;
+      let cut = 0;
+      for (let x = r.rect.x + 0.5; x < r.rect.x + r.rect.w; x += 0.5) {
+        for (let z = r.rect.z + 0.5; z < r.rect.z + r.rect.d; z += 0.5) {
+          for (const rot of [0, Math.PI / 2]) {
+            const f = makeAddedSpec(REAL, type, `user:${type}`, x, z, rot, level);
+            const why = checkPlacement(REAL, f, none);
+            if (why === 'Fecha o caminho da escada') {
+              refused++;
+              // Forçado, deixaria lugar de cima (ou do próprio andar) sem caminho.
+              if (cut++ % 4 === 0) expect(unreachableSpots(forced(REAL, f)).length, `${type} em (${x}, ${z}) rot ${rot}`).toBeGreaterThan(0);
+            } else if (why === null && accepted++ % 100 === 0) {
+              expect(unreachableSpots(forced(REAL, f)), `${type} em (${x}, ${z}) rot ${rot}`).toEqual([]);
+            }
+          }
+        }
+      }
+      expect(accepted, roomId).toBeGreaterThan(0);
+    }
+    expect(refused).toBeGreaterThan(0);
   });
 });

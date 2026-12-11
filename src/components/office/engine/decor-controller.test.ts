@@ -5,7 +5,7 @@ import { applyDecor, emptyDecor } from './decor';
 import { createDecorController, type DecorController, type DecorSceneRef } from './decor-controller';
 import { buildFloorPlan } from './layout';
 import { hashString } from './palette';
-import type { DecorOverrides, DecorSelection, DecorState, FloorPlan, FurnitureSpec, OfficeAgent, OfficeInput, RoomSpec } from './types';
+import type { DecorOverrides, DecorRoomInfo, DecorSelection, DecorState, FloorPlan, FurnitureSpec, OfficeAgent, OfficeInput, RoomSpec } from './types';
 import { copyId, lookId } from './world';
 
 // ─── Empresa fictícia ────────────────────────────────────────────────────────
@@ -73,7 +73,10 @@ interface Harness {
   };
   /** Id que o pick devolve (o móvel "sob o cursor"). */
   under: { id: string | null };
+  /** Cena ligada: o teste troca level/elevation como o engine faz ao mudar de andar. */
+  scene: DecorSceneRef;
   sel: () => DecorSelection | null | undefined;
+  room: () => DecorRoomInfo | null | undefined;
   state: () => DecorState | undefined;
   fire(type: string, over?: Partial<FakeEvent>): FakeEvent;
 }
@@ -87,7 +90,13 @@ function cameraOver(x: number, z: number): THREE.PerspectiveCamera {
   return cam;
 }
 
-function harness(initial: DecorOverrides = emptyDecor(), camera = cameraOver(0, 0)): Harness {
+interface SceneOpts {
+  base?: FloorPlan;
+  level?: number;
+  elevation?: number;
+}
+
+function harness(initial: DecorOverrides = emptyDecor(), camera = cameraOver(0, 0), opts: SceneOpts = {}): Harness {
   const handlers = new Map<string, Array<(e: unknown) => void>>();
   const container = {
     addEventListener: (type: string, h: (e: unknown) => void) => {
@@ -115,6 +124,7 @@ function harness(initial: DecorOverrides = emptyDecor(), camera = cameraOver(0, 
   };
   const world = { items, restyleRooms: vi.fn(() => true) } as unknown as WorldHandles;
   let sel: DecorSelection | null | undefined;
+  let room: DecorRoomInfo | null | undefined;
   let state: DecorState | undefined;
   const ctl = createDecorController(
     {
@@ -125,6 +135,9 @@ function harness(initial: DecorOverrides = emptyDecor(), camera = cameraOver(0, 
         onDecorSelect: (s) => {
           sel = s;
         },
+        onDecorRoom: (r) => {
+          room = r;
+        },
         onDecorState: (s) => {
           state = s;
         },
@@ -134,13 +147,16 @@ function harness(initial: DecorOverrides = emptyDecor(), camera = cameraOver(0, 
     },
     initial,
   );
-  const scene: DecorSceneRef = { basePlan: BASE, plan: applyDecor(BASE, initial), world };
+  const base = opts.base ?? BASE;
+  const scene: DecorSceneRef = { basePlan: base, plan: applyDecor(base, initial), world, level: opts.level ?? 0, elevation: opts.elevation ?? 0 };
   ctl.bind(scene);
   return {
     ctl,
     items,
     under,
+    scene,
     sel: () => sel,
+    room: () => room,
     state: () => state,
     fire(type, over = {}) {
       const e: FakeEvent = {
@@ -175,8 +191,8 @@ function click(h: Harness, id: string | null): void {
 
 let live: Harness[] = [];
 
-function make(initial?: DecorOverrides, camera?: THREE.PerspectiveCamera): Harness {
-  const h = harness(initial, camera);
+function make(initial?: DecorOverrides, camera?: THREE.PerspectiveCamera, opts?: SceneOpts): Harness {
+  const h = harness(initial, camera, opts);
   live.push(h);
   return h;
 }
@@ -306,7 +322,7 @@ describe('decor-controller: duplicar', () => {
 
   it('cópia de item que não bloqueia não pula a parede para a sala vizinha', () => {
     // Duas salas lado a lado (parede vertical comum, faixas de z sobrepostas).
-    const rooms = BASE.rooms.filter((r) => r.kind !== 'corridor' && !r.outdoor);
+    const rooms = BASE.rooms.filter((r) => r.kind !== 'corridor' && !r.outdoor && (r.level ?? 0) === 0);
     let pair: [RoomSpec, RoomSpec] | null = null;
     for (const a of rooms) {
       for (const b of rooms) {
@@ -354,6 +370,148 @@ describe('decor-controller: posicionar do catálogo', () => {
     expect(h.items.remove).toHaveBeenCalledWith(ghost.id);
     expect(h.ctl.session.added.map((a) => a.id)).toEqual([ghost.id]);
     expect(h.ctl.session.added[0].variant).toBe(ghost.variant);
+  });
+});
+
+// ─── Andares ─────────────────────────────────────────────────────────────────
+
+/** Térreo e 1º andar com um sofá cada no mesmo XZ, vão da escada no 1º e deque na laje. */
+function tower(): FloorPlan {
+  const rect = { x: 0, z: 0, w: 10, d: 8 };
+  const room = (id: string, kind: RoomSpec['kind'], label: string, r: RoomSpec['rect'], level: number, extra: Partial<RoomSpec> = {}): RoomSpec => ({
+    id,
+    kind,
+    label,
+    rect: r,
+    floor: 'wood',
+    accent: '#6B8F5E',
+    ...(level ? { level } : {}),
+    ...extra,
+  });
+  const sofa = (id: string, roomId: string, level: number): FurnitureSpec => ({ id, type: 'sofa', x: 5, z: 5, rot: 0, roomId, footprint: { w: 2, d: 0.85 }, ...(level ? { level } : {}) });
+  return {
+    bounds: rect,
+    site: { x: -4, z: -4, w: 18, d: 16 },
+    rooms: [
+      room('hall', 'lounge', 'Salão', rect, 0),
+      room('room-1', 'lounge', 'Sala do 1º andar', rect, 1),
+      room('well-1', 'stairwell', 'Vão da escada', { x: 1, z: 1, w: 3, d: 1.2 }, 1),
+      room('deck', 'rooftop', 'Terraço da laje', { x: 4, z: 0, w: 6, d: 8 }, 2, { floor: 'deck', outdoor: true }),
+    ],
+    walls: [],
+    furniture: [sofa('hall:sofa-0', 'hall', 0), sofa('room-1:sofa-0', 'room-1', 1)],
+    spots: [],
+    entrance: [5, 9],
+    deskByAgent: {},
+    roomBySector: {},
+    companyName: 'Teste',
+    levels: [
+      { index: 0, label: 'Térreo', elevation: 0, kind: 'floor' },
+      { index: 1, label: '1º andar', elevation: 3.2, kind: 'floor' },
+      { index: 2, label: 'Laje', elevation: 6.4, kind: 'roof' },
+    ],
+    stairs: [],
+  };
+}
+
+const TOWER = tower();
+const FLOOR_1 = { base: TOWER, level: 1, elevation: 3.2 };
+
+/** Engine trocando o andar em vista (DecorSceneRef) e o frame seguinte. */
+function viewLevel(h: Harness, level: number): void {
+  h.scene.level = level;
+  h.scene.elevation = TOWER.levels![level].elevation;
+  h.ctl.update();
+}
+
+describe('decor-controller: andares', () => {
+  it('só o andar em vista é editável: móvel de outro andar não seleciona; o clique escolhe a sala do andar', () => {
+    const h = make(emptyDecor(), cameraOver(5, 5), FLOOR_1);
+    click(h, 'hall:sofa-0');
+    expect(h.sel() ?? null).toBeNull();
+    expect(h.room()?.id).toBe('room-1');
+    click(h, 'room-1:sofa-0');
+    expect(h.sel()).toMatchObject({ id: 'room-1:sofa-0', roomLabel: 'Sala do 1º andar' });
+  });
+
+  it('posicionar usa o piso do andar em vista (plano y = elevação) e grava na sala dele', () => {
+    // Câmera oblíqua: o centro da tela cai em (5, 5) no térreo e mais perto dela no 1º andar.
+    const cam = new THREE.PerspectiveCamera(50, W / H, 0.1, 500);
+    cam.position.set(5, 30, 25);
+    cam.lookAt(5, 0, 5);
+    cam.updateMatrixWorld();
+    const h = make(emptyDecor(), cam, FLOOR_1);
+    h.ctl.startPlacing('plantSmall');
+    const ghost = h.items.add.mock.calls[0][0] as FurnitureSpec;
+    expect([ghost.x, ghost.z, ghost.level, ghost.roomId]).toEqual([5, 7.25, 1, 'room-1']);
+    h.fire('pointerdown');
+    h.fire('pointerup');
+    h.fire('click');
+    expect(h.ctl.session.added).toEqual([expect.objectContaining({ id: ghost.id, type: 'plantSmall', roomId: 'room-1', dx: 5, dz: 7.25 })]);
+  });
+
+  it('arrastar no 1º andar grava a pose na sala do andar', () => {
+    const h = make(emptyDecor(), cameraOver(5, 5), FLOOR_1);
+    h.under.id = 'room-1:sofa-0';
+    h.fire('pointerdown');
+    h.fire('pointermove', { clientX: W / 2 + 60 });
+    h.fire('pointerup', { clientX: W / 2 + 60 });
+    const moved = h.ctl.session.moved['room-1:sofa-0'];
+    expect(moved).toMatchObject({ type: 'sofa', roomId: 'room-1' });
+    expect(moved.dx).toBeGreaterThan(5);
+    expect(h.ctl.session.moved['hall:sofa-0']).toBeUndefined();
+  });
+
+  it('trocar de andar no meio do arraste cancela; a seleção de outro andar cai', () => {
+    const h = make(emptyDecor(), cameraOver(5, 5), FLOOR_1);
+    h.under.id = 'room-1:sofa-0';
+    h.fire('pointerdown');
+    h.fire('pointermove', { clientX: W / 2 + 60 });
+    expect(h.items.setGhost).toHaveBeenLastCalledWith('room-1:sofa-0', true);
+    viewLevel(h, 0);
+    expect(h.items.setGhost).toHaveBeenLastCalledWith('room-1:sofa-0', false);
+    expect(h.sel() ?? null).toBeNull();
+    h.fire('pointerup', { clientX: W / 2 + 80 });
+    expect(h.ctl.session).toEqual(emptyDecor());
+  });
+
+  it('posicionando, o fantasma recomeça no andar novo (guarda-sol: só na laje)', () => {
+    const h = make(emptyDecor(), cameraOver(7, 4), { base: TOWER, level: 2, elevation: 6.4 });
+    h.ctl.startPlacing('parasol');
+    const ghost = h.items.add.mock.calls[0][0] as FurnitureSpec;
+    expect([ghost.level, ghost.roomId]).toEqual([2, 'deck']);
+    expect(h.state()?.invalid).toBeNull();
+    viewLevel(h, 1);
+    expect(h.items.remove).toHaveBeenCalledWith(ghost.id);
+    // O update seguinte põe o fantasma de volta, agora no 1º andar.
+    h.ctl.update();
+    const calls = h.items.add.mock.calls;
+    const again = calls[calls.length - 1][0] as FurnitureSpec;
+    expect([again.id, again.level, again.roomId]).toEqual([ghost.id, 1, 'room-1']);
+    expect(h.state()?.invalid).toBe('Só em área externa');
+    viewLevel(h, 2);
+    h.ctl.update();
+    h.fire('pointerdown');
+    h.fire('pointerup');
+    h.fire('click');
+    expect(h.ctl.session.added.map((a) => [a.type, a.roomId])).toEqual([['parasol', 'deck']]);
+  });
+
+  it('salas: lista e estilo só do andar em vista; estilo vazio só seleciona', () => {
+    const h = make(emptyDecor(), cameraOver(5, 5), FLOOR_1);
+    expect(h.ctl.rooms().map((r) => r.id)).toEqual(['room-1']);
+    h.ctl.setRoomStyle('hall', { floor: 'tile' });
+    expect(h.ctl.session.rooms).toEqual({});
+    h.ctl.setRoomStyle('well-1', { floor: 'tile' });
+    expect(h.ctl.session.rooms).toEqual({});
+    h.ctl.setRoomStyle('room-1', {});
+    expect(h.room()?.id).toBe('room-1');
+    expect(h.state()?.canUndo).toBe(false);
+    h.ctl.setRoomStyle('room-1', { floor: 'tile' });
+    expect(h.ctl.session.rooms).toEqual({ 'room-1': { floor: 'tile' } });
+    viewLevel(h, 2);
+    expect(h.room() ?? null).toBeNull();
+    expect(h.ctl.rooms().map((r) => r.id)).toEqual(['deck']);
   });
 });
 

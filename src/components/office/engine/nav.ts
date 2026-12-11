@@ -1,13 +1,15 @@
 /**
- * Grade de navegação do Escritório 3D (módulo puro, sem three).
+ * Grade de navegação do Escritório 3D (módulo puro, sem three). Uma grade por andar.
  *
- * - Grade uniforme sobre `plan.site`; célula (c, r) tem centro em
- *   (originX + (c + 0.5) * cell, originZ + (r + 0.5) * cell). Linha 0 = norte (z mínimo).
- * - Bloqueio testado no CENTRO da célula: fora do site, faixa das paredes
- *   (espessura/2 + folga) exceto vãos de porta/aberto, pegadas de móveis (+ folga).
+ * - Térreo (level 0): grade uniforme sobre `plan.site` (jardim andável). Andares de cima: grade
+ *   sobre `plan.bounds`, andável só dentro das salas daquele andar que não são vão de escada
+ *   ('stairwell'). Célula (c, r) tem centro em (originX + (c + 0.5) * cell, originZ + (r + 0.5) * cell).
+ *   Linha 0 = norte (z mínimo).
+ * - Bloqueio testado no CENTRO da célula: fora da área, faixa das paredes do andar
+ *   (espessura/2 + folga) exceto vãos de porta/aberto, pegadas dos móveis do andar (+ folga).
  * - A* 8 direções sem cortar quina + suavização por linha de visada.
  */
-import type { FloorPlan, FurnitureSpec, NavGridInfo, NavLike, Vec2, WallSpec } from './types';
+import type { FloorPlan, FurnitureSpec, NavGridInfo, NavLike, Rect, Vec2, WallSpec } from './types';
 
 const WALL_CLEARANCE = 0.16;
 /** Recuo nas bordas do vão da porta para o personagem não raspar no batente. */
@@ -80,6 +82,14 @@ function stampWall(blocked: Uint8Array, info: NavGridInfo, wall: WallSpec): void
   }
 }
 
+/** Marca com `value` as células cujo centro cai no retângulo (bordas inclusas). */
+function stampRect(blocked: Uint8Array, info: NavGridInfo, rect: Rect, value: 0 | 1): void {
+  const { cell, originX, originZ, cols, rows } = info;
+  const [c0, c1] = centerRange(rect.x, rect.x + rect.w, originX, cell, cols);
+  const [r0, r1] = centerRange(rect.z, rect.z + rect.d, originZ, cell, rows);
+  for (let r = r0; r <= r1; r++) blocked.fill(value, r * cols + c0, r * cols + c1 + 1);
+}
+
 function stampFurniture(blocked: Uint8Array, info: NavGridInfo, f: FurnitureSpec): void {
   if (!f.footprint) return;
   const hw = f.footprint.w / 2 + FURNITURE_CLEARANCE;
@@ -129,6 +139,11 @@ export class NavGrid implements NavLike {
   /** LRU (ordem de inserção do Map) por par de células → caminho bruto do A* (null = sem caminho). */
   private readonly cache = new Map<number, Int32Array | null>();
 
+  /** lostWith: alcance sem o móvel (por célula de partida) e cópia da grade para carimbar o móvel. */
+  private baseReach: Uint8Array | null = null;
+  private baseReachKey = '';
+  private scratch: Uint8Array | null = null;
+
   private constructor(info: NavGridInfo, blocked: Uint8Array) {
     this.info = info;
     this.blocked = blocked;
@@ -147,25 +162,38 @@ export class NavGrid implements NavLike {
     this.heapPos = new Int32Array(this.size);
   }
 
-  static fromPlan(plan: FloorPlan, cell = 0.25): NavGrid {
-    const { site } = plan;
-    const cols = Math.max(1, Math.ceil(site.w / cell - 1e-9));
-    const rows = Math.max(1, Math.ceil(site.d / cell - 1e-9));
-    const info: NavGridInfo = { cell, originX: site.x, originZ: site.z, cols, rows };
+  /**
+   * Grade do andar `level` (índice em plan.levels; 0 = térreo). Só paredes e móveis daquele andar
+   * entram; planta sem andares = térreo de sempre.
+   */
+  static fromPlan(plan: FloorPlan, cell = 0.25, level = 0): NavGrid {
+    const area = level === 0 ? plan.site : plan.bounds;
+    const cols = Math.max(1, Math.ceil(area.w / cell - 1e-9));
+    const rows = Math.max(1, Math.ceil(area.d / cell - 1e-9));
+    const info: NavGridInfo = { cell, originX: area.x, originZ: area.z, cols, rows };
     const blocked = new Uint8Array(cols * rows);
+    const onLevel = (o: { level?: number }): boolean => (o.level ?? 0) === level;
 
-    // A última coluna/linha pode passar da borda do site quando a medida não é múltipla da célula.
-    const maxX = site.x + site.w;
-    const maxZ = site.z + site.d;
-    for (let r = 0; r < rows; r++) {
-      const cz = site.z + (r + 0.5) * cell;
-      for (let c = 0; c < cols; c++) {
-        const cx = site.x + (c + 0.5) * cell;
-        if (cx > maxX || cz > maxZ) blocked[r * cols + c] = 1;
+    if (level === 0) {
+      // A última coluna/linha pode passar da borda do site quando a medida não é múltipla da célula.
+      const maxX = area.x + area.w;
+      const maxZ = area.z + area.d;
+      for (let r = 0; r < rows; r++) {
+        const cz = area.z + (r + 0.5) * cell;
+        for (let c = 0; c < cols; c++) {
+          const cx = area.x + (c + 0.5) * cell;
+          if (cx > maxX || cz > maxZ) blocked[r * cols + c] = 1;
+        }
       }
+    } else {
+      // Andar de cima: piso só nas salas; o vão da escada fica de fora (mesmo encostado numa sala).
+      blocked.fill(1);
+      const rooms = plan.rooms.filter(onLevel);
+      for (const r of rooms) if (r.kind !== 'stairwell') stampRect(blocked, info, r.rect, 0);
+      for (const r of rooms) if (r.kind === 'stairwell') stampRect(blocked, info, r.rect, 1);
     }
-    for (const w of plan.walls) stampWall(blocked, info, w);
-    for (const f of plan.furniture) stampFurniture(blocked, info, f);
+    for (const w of plan.walls) if (onLevel(w)) stampWall(blocked, info, w);
+    for (const f of plan.furniture) if (onLevel(f)) stampFurniture(blocked, info, f);
     return new NavGrid(info, blocked);
   }
 
@@ -262,6 +290,40 @@ export class NavGrid implements NavLike {
     return lines.join('\n');
   }
 
+  /** Uma grade por andar da planta (índice = andar); planta sem `levels` = só o térreo. */
+  static forLevels(plan: FloorPlan, cell = 0.25): NavGrid[] {
+    const count = plan.levels && plan.levels.length > 0 ? Math.max(...plan.levels.map((l) => l.index)) + 1 : 1;
+    return Array.from({ length: count }, (_, level) => NavGrid.fromPlan(plan, cell, level));
+  }
+
+  /**
+   * Decoração: dos `targets` alcançáveis a partir de `from` nesta grade, os que deixam de ser
+   * com o móvel `f` a mais (índices em `targets`). Pontas encaixadas como no findPath; a
+   * conectividade é a do A* (8 direções sem cortar quina = 4-vizinhança). Sem alocação por
+   * chamada além do resultado: o alcance sem o móvel fica guardado por `from`.
+   */
+  lostWith(f: FurnitureSpec, from: Vec2, targets: readonly Vec2[]): number[] {
+    const src = this.snapCell(from);
+    if (src < 0 || targets.length === 0) return [];
+    const key = `${src}`;
+    if (this.baseReachKey !== key || !this.baseReach) {
+      this.baseReach ??= new Uint8Array(this.size);
+      const gen = this.flood(src, this.blocked);
+      for (let i = 0; i < this.size; i++) this.baseReach[i] = this.seen[i] === gen ? 1 : 0;
+      this.baseReachKey = key;
+    }
+    this.scratch ??= new Uint8Array(this.size);
+    this.scratch.set(this.blocked);
+    stampFurniture(this.scratch, this.info, f);
+    const gen = this.scratch[src] ? -1 : this.flood(src, this.scratch);
+    const lost: number[] = [];
+    for (let k = 0; k < targets.length; k++) {
+      const i = this.snapCell(targets[k]);
+      if (i >= 0 && this.baseReach[i] && (gen < 0 || this.seen[i] !== gen)) lost.push(k);
+    }
+    return lost;
+  }
+
   // ─── Internos ──────────────────────────────────────────────────────────────
 
   /** Índice da célula andável que contém (x, z); -1 se fora da grade ou bloqueada. */
@@ -276,6 +338,47 @@ export class NavGrid implements NavLike {
 
   private free(c: number, r: number): boolean {
     return c >= 0 && c < this.cols && r >= 0 && r < this.rows && this.blocked[r * this.cols + c] === 0;
+  }
+
+  /** Célula andável do ponto, ou a mais próxima (como as pontas do findPath); -1 se nenhuma. */
+  private snapCell(p: Vec2): number {
+    const i = this.cellAt(p[0], p[1]);
+    if (i >= 0) return i;
+    const q = this.nearestWalkable(p);
+    return this.cellAt(q[0], q[1]);
+  }
+
+  /** Marca em `seen` (com a geração devolvida) as células livres em `grid` ligadas a `start` (4-vizinhança). */
+  private flood(start: number, grid: Uint8Array): number {
+    const { cols, rows, seen } = this;
+    const gen = this.nextGen();
+    const queue = this.heap;
+    let head = 0;
+    let tail = 0;
+    seen[start] = gen;
+    queue[tail++] = start;
+    while (head < tail) {
+      const i = queue[head++];
+      const c = i % cols;
+      const r = (i / cols) | 0;
+      if (c > 0 && grid[i - 1] === 0 && seen[i - 1] !== gen) {
+        seen[i - 1] = gen;
+        queue[tail++] = i - 1;
+      }
+      if (c < cols - 1 && grid[i + 1] === 0 && seen[i + 1] !== gen) {
+        seen[i + 1] = gen;
+        queue[tail++] = i + 1;
+      }
+      if (r > 0 && grid[i - cols] === 0 && seen[i - cols] !== gen) {
+        seen[i - cols] = gen;
+        queue[tail++] = i - cols;
+      }
+      if (r < rows - 1 && grid[i + cols] === 0 && seen[i + cols] !== gen) {
+        seen[i + cols] = gen;
+        queue[tail++] = i + cols;
+      }
+    }
+    return gen;
   }
 
   private centerX(i: number): number {

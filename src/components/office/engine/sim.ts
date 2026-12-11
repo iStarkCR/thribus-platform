@@ -10,8 +10,14 @@
  *
  * Determinismo: todo sorteio passa por mulberry32 (seed + hash do id) e o relógio
  * é interno (soma dos dt), então o mesmo seed reproduz a mesma cena.
+ *
+ * Andares: uma NavLike por andar (índice = level). Ir a um spot de outro andar é um
+ * único passo 'go' em pernas: caminho até o patamar do lance certo no andar atual,
+ * lance de escada (anda pelo `path` do StairLink, altura interpolada, troca de andar na
+ * metade) e caminho no andar seguinte. Escolhas pesam o desvio pela escada (travelCost).
  */
-import { CEO_ID } from './types';
+import { LEVEL_H } from './furniture-sizes';
+import { CEO_ID, MEETING_HEAD_GROUP } from './types';
 import type {
   ActivityKind,
   AgentPose,
@@ -35,13 +41,14 @@ import type {
   SoloPlace,
   Spot,
   SpotKind,
+  StairLink,
   Vec2,
 } from './types';
-import type { MaintenanceDialogue } from './dialogue';
+import type { MaintenanceDialogue, RooftopDialogue } from './dialogue';
 
 export interface SimOptions {
   seed: number;
-  dialogue: DialogueApi & MaintenanceDialogue;
+  dialogue: DialogueApi & MaintenanceDialogue & RooftopDialogue;
   /** Id do CEO humano. Default: primeiro agente com `human: true`; senão CEO_ID. */
   ceoId?: string | null;
   /** Supervisor que recebe escalonamentos e leva o resumo ao CEO. Default: primeiro `isSupervisor` não humano. */
@@ -98,7 +105,10 @@ const PLAYER_SEAT_KINDS: readonly SpotKind[] = [
   'gaming',
   'studioSeat',
   'nocSeat',
+  'rooftopSeat',
 ];
+/** Lugares de mesa de trabalho (com dono). */
+const DESK_KINDS: readonly SpotKind[] = ['desk', 'ceoDesk', 'cooDesk'];
 const MATCH_GATHER_TIMEOUT = 45;
 /** Videogame em andamento só aceita quem chega se ainda faltar isto (s). */
 const GAME_JOIN_MIN_LEFT = 25;
@@ -110,10 +120,37 @@ const INCIDENT_CHECK = 2;
 const INFRA_RE = /infra|sre|devops|argos|plataforma|opera[cç]|seguran|heimdall/i;
 const STUDIO_RE = /market|conte[uú]do|social|m[ií]dia|copy|design|criativ/i;
 
+// Andares e escada.
+/** Velocidade no lance (m/s em planta) de quem anda a 1.2 m/s no piso; escala com o passo de cada um. */
+const STAIR_SPEED = 0.45;
+const STAIR_REF_SPEED = 1.2;
+/** Mão de cada sentido no lance: sobe por um lado, desce pelo outro (não se atravessam). */
+const STAIR_LANE = 0.2;
+/** Dois no mesmo sentido não começam o lance juntos: o segundo espera no patamar. */
+const STAIR_STAGGER = 1.1;
+/** Custo de escolha: cada metro de lance vale isto em metros de piso, mais um pedágio por andar. */
+const STAIR_COST_PER_M = 2.6;
+const LEVEL_PENALTY = 5;
+/** Encontro em outro andar: tempo de reunir = estimativa de viagem × folga + margem. */
+const GATHER_SLACK = 1.25;
+const GATHER_MARGIN = 10;
+/** Avatar no patamar empurrando para dentro do lance (alinhamento mínimo) sobe/desce sozinho. */
+const STEER_STAIR_DIST = 0.6;
+const STEER_STAIR_ALIGN = 0.55;
+/** Laje: chance de o descanso/conversa de quem está livre ser lá em cima (só há rng extra se existir laje). */
+const ROOFTOP_REST_ODDS = 0.18;
+const ROOFTOP_SOCIAL_ODDS = 0.22;
+/** Descanso no(s) outro(s) andar(es) com área de estar (leitura, descompressão). */
+const UPPER_REST_ODDS = 0.2;
+const HANGOUT_MAX = 4;
+const HANGOUT_JOIN_MIN_LEFT = 30;
+
 const SOFA_KINDS: readonly SpotKind[] = ['sofa', 'armchair', 'beanbag'];
 const MUG_SEAT_KINDS: readonly SpotKind[] = ['sofa', 'armchair', 'beanbag', 'counter'];
 const CHAT_SEAT_KINDS: readonly SpotKind[] = ['sofa', 'armchair', 'beanbag', 'outdoorSeat', 'counter'];
+const ROOFTOP_KINDS: readonly SpotKind[] = ['rooftopSeat', 'rooftopBar'];
 const EMPTY_SPOTS: readonly Spot[] = [];
+const BOTH_WAYS: readonly boolean[] = [true, false];
 
 // ─── Tipos internos ──────────────────────────────────────────────────────────
 
@@ -138,10 +175,14 @@ type PlanKind =
   | 'arcade'
   | 'studio'
   | 'server'
-  | 'monitor';
+  | 'monitor'
+  | 'hangout';
 type NeedKey = 'energy' | 'social' | 'comfort';
-/** record = gravação solo no estúdio; podcast = dois sentados alternando falas. */
-type MatchKind = 'pool' | 'game' | 'record' | 'podcast';
+/**
+ * record = gravação solo no estúdio; podcast = dois sentados alternando falas;
+ * hangout = conversa em grupo (2–4) num conjunto de assentos/balcão da laje.
+ */
+type MatchKind = 'pool' | 'game' | 'record' | 'podcast' | 'hangout';
 type ErrandKind = 'delegate' | 'summon' | 'handoff' | 'escalate' | 'report';
 /** wait = alvo ocupado (em reunião): fica na fila sem gastar tentativa. */
 type ErrandResult = 'ok' | 'retry' | 'drop' | 'wait';
@@ -154,6 +195,8 @@ interface Step {
   pick: ((a: Actor) => Spot | null) | null;
   /** go: destino livre (sem spot). */
   point: Vec2 | null;
+  /** go com point: andar do destino (null = o andar em que estiver ao calcular o caminho). */
+  level: number | null;
   /** go com point: yaw ao chegar. */
   face: number | null;
   dur: number;
@@ -182,6 +225,43 @@ interface Trans {
   into: Spot | null;
 }
 
+/** Lance de escada já precomputado: as duas mãos (subir/descer) e o custo de escolha. */
+interface StairInfo {
+  link: StairLink;
+  /** Comprimento do `path` em planta. */
+  len: number;
+  /** Custo em metros de piso equivalentes (lance + pedágio do andar). */
+  cost: number;
+  /** Mão de subida (bottom → top) e de descida (top → bottom), pontas no patamar exato. */
+  up: Lane;
+  down: Lane;
+}
+
+/** Mão de um sentido: pontos em planta e, em cada um, a fração já subida/descida (0 → 1). */
+interface Lane {
+  pts: Vec2[];
+  rise: number[];
+}
+
+/** Travessia de um lance em curso (ninguém para no meio: só termina no outro patamar). */
+interface StairRun {
+  info: StairInfo;
+  up: boolean;
+  pts: Vec2[];
+  /** Fração da altura em cada ponto de `pts` (patamares planos, degraus lineares). */
+  rise: number[];
+  /** Distância acumulada até cada ponto de `pts`. */
+  cum: number[];
+  total: number;
+  d: number;
+  seg: number;
+  speed: number;
+  fromLevel: number;
+  toLevel: number;
+  fromY: number;
+  toY: number;
+}
+
 interface Convo {
   a: Actor;
   b: Actor;
@@ -191,6 +271,8 @@ interface Convo {
   idx: number;
   nextAt: number;
   createdAt: number;
+  /** Tempo máximo para os dois chegarem (maior quando um vem de outro andar). */
+  gather: number;
   started: boolean;
   ended: boolean;
   seated: boolean;
@@ -204,9 +286,11 @@ interface Match {
   kind: MatchKind;
   people: Actor[];
   seats: Map<string, Spot>;
-  /** Videogame: assentos do conjunto (quem chega depois senta num livre). */
+  /** Videogame/laje: assentos do conjunto (quem chega depois senta num livre). */
   group: readonly Spot[];
   createdAt: number;
+  /** Tempo máximo para reunir (maior quando alguém vem de outro andar). */
+  gather: number;
   started: boolean;
   ended: boolean;
   dur: number;
@@ -216,6 +300,9 @@ interface Match {
   turnAt: number;
   idx: number;
   nextAt: number;
+  /** Laje: conversa em curso entre dois do grupo (troca de dupla a cada assunto). */
+  lines: DialogueLine[];
+  talkers: [Actor, Actor] | null;
 }
 
 interface Meeting {
@@ -228,6 +315,8 @@ interface Meeting {
   people: Actor[];
   seats: Map<string, Spot>;
   createdAt: number;
+  /** Tempo máximo para reunir antes de começar mesmo sem todos (maior com gente de outro andar). */
+  gather: number;
   started: boolean;
   ended: boolean;
   endAt: number;
@@ -245,6 +334,8 @@ interface Errand {
 interface VisitTarget {
   spot: Spot | null;
   point: Vec2 | null;
+  /** Andar do ponto (o da mesa visitada). */
+  level: number;
   face: number | null;
 }
 
@@ -277,6 +368,14 @@ interface Actor {
   x: number;
   z: number;
   y: number;
+  /** Andar atual (na escada troca na metade do lance). */
+  level: number;
+  /** Altura absoluta do piso sob os pés. */
+  floorY: number;
+  /** Lance em curso: enquanto existir, o plano não anda (ninguém para em cima da escada). */
+  stair: StairRun | null;
+  /** O caminho atual termina no patamar deste lance (próxima perna = subir/descer). */
+  stairNext: { info: StairInfo; up: boolean } | null;
   yaw: number;
   targetYaw: number;
   speed: number;
@@ -390,12 +489,62 @@ function listPhrase(items: readonly string[], max: number): string {
   return `${items.slice(0, max - 1).join(', ')} e mais ${n - (max - 1)}`;
 }
 
+function pathLength(pts: readonly Vec2[]): number {
+  let len = 0;
+  for (let i = 1; i < pts.length; i++) len += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+  return len;
+}
+
+/**
+ * Fração da altura em cada vértice do path, no sentido da travessia. Com 4+ pontos o primeiro
+ * e o último trechos são patamares planos (o lance vai de path[1] a path[n-2], como os degraus
+ * desenhados); com 2–3 pontos a altura sobe ao longo do path inteiro.
+ */
+function riseProfile(pts: readonly Vec2[]): number[] {
+  const n = pts.length;
+  const cum = [0];
+  for (let i = 1; i < n; i++) cum.push(cum[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+  const s0 = n >= 4 ? cum[1] : 0;
+  const s1 = n >= 4 ? cum[n - 2] : cum[n - 1];
+  const span = s1 - s0;
+  return cum.map((s) => (span > 1e-6 ? Math.min(1, Math.max(0, (s - s0) / span)) : s > s0 ? 1 : 0));
+}
+
+/**
+ * Mão de um sentido do lance: pontas no patamar exato (continuidade com o piso), miolo
+ * deslocado `off` para a direita de quem anda. Direita no plano XZ (Y para cima) = (-dz, dx).
+ */
+function laneOf(pts: readonly Vec2[], off: number): Lane {
+  const prof = riseProfile(pts);
+  const out: Vec2[] = [[pts[0][0], pts[0][1]]];
+  const rise: number[] = [0];
+  for (let i = 0; i + 1 < pts.length; i++) {
+    const [ax, az] = pts[i];
+    const [bx, bz] = pts[i + 1];
+    const len = Math.hypot(bx - ax, bz - az);
+    if (len < 1e-6) continue;
+    const ux = (bx - ax) / len;
+    const uz = (bz - az) / len;
+    const nx = -uz * off;
+    const nz = ux * off;
+    const e = Math.min(0.35, len * 0.25);
+    const k = e / len;
+    out.push([ax + ux * e + nx, az + uz * e + nz], [bx - ux * e + nx, bz - uz * e + nz]);
+    rise.push(prof[i] + (prof[i + 1] - prof[i]) * k, prof[i + 1] - (prof[i + 1] - prof[i]) * k);
+  }
+  const last = pts[pts.length - 1];
+  out.push([last[0], last[1]]);
+  rise.push(1);
+  return { pts: out, rise };
+}
+
 function makeStep(k: Step['k'], o: Partial<Step>): Step {
   return {
     k,
     spot: null,
     pick: null,
     point: null,
+    level: null,
     face: null,
     dur: 0,
     anim: null,
@@ -417,8 +566,8 @@ function goPick(pick: (a: Actor) => Spot | null, label: string, activity: Activi
   return makeStep('go', { pick, label, activity });
 }
 
-function goPoint(point: Vec2, face: number | null, label: string, activity: ActivityKind): Step {
-  return makeStep('go', { point, face, label, activity });
+function goPoint(point: Vec2, face: number | null, label: string, activity: ActivityKind, level: number | null = null): Step {
+  return makeStep('go', { point, face, label, activity, level });
 }
 
 function stay(dur: number, anim: AnimState | null, label: string, activity: ActivityKind, rest = false): Step {
@@ -437,8 +586,9 @@ function act(fn: (a: Actor) => void): Step {
 
 export class OfficeSim {
   private readonly fp: FloorPlan;
-  private readonly nav: NavLike;
-  private readonly dialogue: DialogueApi & MaintenanceDialogue;
+  /** Índice = andar. Um só = térreo (andares sem nav não são alcançáveis). */
+  private readonly navs: NavLike[];
+  private readonly dialogue: DialogueApi & MaintenanceDialogue & RooftopDialogue;
   private readonly seed: number;
   private readonly rng: Rng;
   private readonly actors: Actor[] = [];
@@ -446,6 +596,14 @@ export class OfficeSim {
   private readonly spotById = new Map<string, Spot>();
   private readonly spotsByKind = new Map<SpotKind, Spot[]>();
   private readonly roomKind = new Map<string, RoomKind>();
+  private readonly roomLevel = new Map<string, number>();
+  /** Elevação do piso de cada andar navegável. */
+  private readonly elev: number[] = [];
+  private readonly stairs: StairInfo[] = [];
+  /** Último início de lance por `id:sentido` (escalonamento no patamar). */
+  private readonly stairStartAt = new Map<string, number>();
+  /** Andares alcançáveis a partir do térreo (com nav e ligados por escada). */
+  private readonly reach = new Set<number>([0]);
   private readonly occ = new Map<string, Actor>();
   private readonly ownedDesks = new Set<string>();
   private readonly talkPairs: Array<[Spot, Spot]>;
@@ -453,11 +611,16 @@ export class OfficeSim {
   private readonly podcastPairs: Array<[Spot, Spot]>;
   private readonly gameGroups: Spot[][] = [];
   private readonly seatGroups: Spot[][] = [];
+  /** Conjuntos de assentos/balcão da laje (conversa em grupo). */
+  private readonly hangoutGroups: Spot[][] = [];
   private readonly convos: Convo[] = [];
   private readonly matches: Match[] = [];
   private readonly hasLeisure: boolean;
   private readonly hasStudio: boolean;
   private readonly hasServers: boolean;
+  private readonly hasRooftop: boolean;
+  /** Andares (além do atual de cada um) com área de estar: destino de descanso de vez em quando. */
+  private readonly restLevels: number[];
   /** Nomes dos sistemas com incidente (setIncidents, sem os em manutenção); vazio = nada fora do normal ou sem dados. */
   private incidents: string[] = [];
   private incidentLabel = '';
@@ -488,16 +651,26 @@ export class OfficeSim {
   private pathBudget = PATHS_PER_UPDATE;
   private nextReportAt: number;
 
-  constructor(plan: FloorPlan, nav: NavLike, agents: OfficeAgent[], sectors: OfficeSector[], opts: SimOptions) {
+  constructor(plan: FloorPlan, nav: NavLike | NavLike[], agents: OfficeAgent[], sectors: OfficeSector[], opts: SimOptions) {
     this.fp = plan;
-    this.nav = nav;
+    this.navs = Array.isArray(nav) ? nav.slice() : [nav];
+    if (this.navs.length === 0) throw new Error('OfficeSim: nav vazio');
     this.dialogue = opts.dialogue;
     this.seed = (Number.isFinite(opts.seed) ? Math.floor(opts.seed) : 0) >>> 0;
     this.rng = mulberry32((this.seed ^ 0x9e3779b9) >>> 0);
 
-    for (const r of plan.rooms) this.roomKind.set(r.id, r.kind);
+    for (let i = 0; i < this.navs.length; i++) {
+      this.elev.push(plan.levels?.find((l) => l.index === i)?.elevation ?? i * LEVEL_H);
+    }
+    for (const r of plan.rooms) {
+      this.roomKind.set(r.id, r.kind);
+      this.roomLevel.set(r.id, r.level ?? 0);
+    }
+    this.buildStairs();
     for (const s of plan.spots) {
       this.spotById.set(s.id, s);
+      // Spot de andar sem nav (ou inalcançável) não entra nas escolhas.
+      if (!this.reachable(this.spotLevel(s))) continue;
       const list = this.spotsByKind.get(s.kind);
       if (list) list.push(s);
       else this.spotsByKind.set(s.kind, [s]);
@@ -510,10 +683,15 @@ export class OfficeSim {
     this.podcastPairs = this.buildPairs('studioSeat', 3);
     this.buildSeatGroups();
     this.buildGameGroups();
+    this.buildHangoutGroups();
     const has = (k: SpotKind) => (this.spotsByKind.get(k)?.length ?? 0) > 0;
     this.hasLeisure = this.poolPairs.length > 0 || this.gameGroups.length > 0 || has('arcade');
     this.hasStudio = this.podcastPairs.length > 0 || has('studioStage');
     this.hasServers = has('rack') || has('nocSeat');
+    this.hasRooftop = has('rooftopSeat') || has('rooftopBar');
+    const restLevels = new Set<number>();
+    for (const k of SOFA_KINDS) for (const s of this.spotsByKind.get(k) ?? EMPTY_SPOTS) restLevels.add(this.spotLevel(s));
+    this.restLevels = [...restLevels].sort((p, q) => p - q);
     this.nextTrainingAt = has('stage') && has('audience') ? -1 : Infinity;
 
     const sectorName = new Map(sectors.map((s) => [s.id, s.name] as const));
@@ -591,8 +769,7 @@ export class OfficeSim {
       if (a.away) {
         a.away = false;
         const e = this.fp.entrance;
-        a.x = e[0];
-        a.z = e[1];
+        this.placeAt(a, e[0], e[1], 0);
         a.y = 0;
         a.seated = false;
         a.visible = true;
@@ -709,24 +886,40 @@ export class OfficeSim {
     }
   }
 
-  /** Clique no chão: anda até lá (ou senta no assento livre mais próximo do clique). */
-  commandMove(agentId: string, x: number, z: number, seatX = x, seatZ = z): boolean {
+  /**
+   * Clique no chão: anda até lá (ou senta no assento livre mais próximo do clique).
+   * `level` = andar do clique (o andar em vista); ausente = o andar atual do avatar. Em
+   * outro andar o avatar vai pela escada. false = sem avatar controlado, fora do escritório,
+   * coordenada inválida ou andar inexistente/inalcançável.
+   */
+  commandMove(agentId: string, x: number, z: number, seatX = x, seatZ = z, level?: number): boolean {
     const a = this.byId.get(agentId);
     if (!a || !a.controlled || !this.inOffice(a) || !Number.isFinite(x) || !Number.isFinite(z)) return false;
-    const seat = this.seatNear(a, seatX, seatZ) ?? this.seatNear(a, x, z);
+    const lv = level ?? a.level;
+    if (!Number.isInteger(lv) || !this.reachable(lv)) return false;
+    const sx = Number.isFinite(seatX) ? seatX : x;
+    const sz = Number.isFinite(seatZ) ? seatZ : z;
+    const seat = this.seatNear(a, sx, sz, lv) ?? this.seatNear(a, x, z, lv);
+    const p = this.navAt(lv).nearestWalkable([x, z]);
+    // Ponto fora do bloco andável do andar (bolsão fechado por móveis): recusa em vez de
+    // deixar o fallback de caminho teletransportar o avatar para lá.
+    if (!seat && !this.connectedOnLevel(lv, p)) return false;
     this.interrupt(a);
     a.steering = false;
+    // No lance, o andar "atual" já é o de chegada.
+    const cur = a.stair ? a.stair.toLevel : a.level;
+    const other = lv !== cur;
     if (seat) {
       this.claim(a, seat);
       const atDesk = seat === a.desk;
       this.setPlan(a, 'player', [
-        goSpot(seat, atDesk ? 'Indo para a mesa' : 'Indo sentar', 'walking'),
+        goSpot(seat, other ? this.levelGoLabel(cur, lv) : atDesk ? 'Indo para a mesa' : 'Indo sentar', 'walking'),
         atDesk ? makeStep('stay', { dur: Infinity, desk: true }) : stay(Infinity, null, 'Sentado', 'resting'),
       ]);
       return true;
     }
-    const p = this.nav.nearestWalkable([x, z]);
-    this.setPlan(a, 'player', [goPoint(p, null, 'Andando pelo escritório', 'walking'), this.playerIdle(a)]);
+    const label = other ? this.levelGoLabel(cur, lv) : 'Andando pelo escritório';
+    this.setPlan(a, 'player', [goPoint(p, null, label, 'walking', lv), stay(Infinity, null, 'Explorando o escritório', 'resting')]);
     return true;
   }
 
@@ -757,6 +950,7 @@ export class OfficeSim {
       people: [],
       seats: new Map(),
       createdAt: this.t,
+      gather: ALL_HANDS_GATHER_TIMEOUT,
       started: false,
       ended: false,
       endAt: Infinity,
@@ -803,7 +997,17 @@ export class OfficeSim {
     for (let k = 0; k < n; k++) {
       const a = this.actors[(start + k) % n];
       this.updateNeeds(a, step);
-      if (a.controlled && (a.steerX !== 0 || a.steerZ !== 0)) this.steerTick(a, step);
+      // No lance o plano espera: a travessia sempre termina no outro patamar.
+      if (a.stair) {
+        // O plano espera o lance, mas o rótulo já é o do próximo destino (ex.: reunião geral
+        // chamada no meio da escada).
+        const next = a.stepInit ? undefined : a.plan[a.si];
+        if (next && next.k === 'go') {
+          a.label = next.label;
+          a.activity = next.activity;
+        }
+        this.advanceStair(a, step);
+      } else if (a.controlled && (a.steerX !== 0 || a.steerZ !== 0)) this.steerTick(a, step);
       else {
         if (a.steering) {
           a.steering = false;
@@ -858,6 +1062,13 @@ export class OfficeSim {
     return { reserved, at };
   }
 
+  /** Inspeção para testes: id do lance que cada um está atravessando (null = no piso). */
+  debugStairs(): Record<string, string | null> {
+    const out: Record<string, string | null> = {};
+    for (const a of this.actors) out[a.id] = a.stair ? a.stair.info.link.id : null;
+    return out;
+  }
+
   // ─── Construção ────────────────────────────────────────────────────────────
 
   private createActor(ag: OfficeAgent, idx: number, sectorName: string): Actor {
@@ -888,6 +1099,8 @@ export class OfficeSim {
       activityLabel: '',
       indicator: 'idle',
       speed: 0,
+      level: 0,
+      floorY: 0,
     };
     const a: Actor = {
       id: ag.id,
@@ -915,6 +1128,10 @@ export class OfficeSim {
       x: 0,
       z: 0,
       y: 0,
+      level: 0,
+      floorY: this.elevOf(0),
+      stair: null,
+      stairNext: null,
       yaw: 0,
       targetYaw: 0,
       speed: 0,
@@ -997,20 +1214,292 @@ export class OfficeSim {
       this.occ.set(desk.id, a);
       a.atSpot = desk;
       a.seated = desk.pose === 'sit';
-      a.x = desk.x;
-      a.z = desk.z;
+      this.placeAt(a, desk.x, desk.z, this.spotLevel(desk));
       a.y = a.seated ? desk.seatY ?? DEFAULT_SEAT_Y : 0;
       a.yaw = desk.rot;
       a.targetYaw = desk.rot;
       this.setPlan(a, 'desk', [goSpot(desk, 'Na mesa', 'working'), makeStep('stay', { dur: range(rng, 1, 5), desk: true })]);
     } else {
       const b = this.fp.bounds;
-      const p = this.nav.nearestWalkable([b.x + b.w / 2, b.z + b.d / 2]);
+      const p = this.navAt(0).nearestWalkable([b.x + b.w / 2, b.z + b.d / 2]);
       a.x = p[0];
       a.z = p[1];
       this.setPlan(a, 'idle', [stay(range(rng, 2, 6), 'idle', 'Circulando', 'resting')]);
     }
     return a;
+  }
+
+  // ─── Andares e escada ──────────────────────────────────────────────────────
+
+  private navAt(level: number): NavLike {
+    return this.navs[level] ?? this.navs[0];
+  }
+
+  private navOf(a: Actor): NavLike {
+    return this.navAt(a.level);
+  }
+
+  private elevOf(level: number): number {
+    return this.elev[level] ?? level * LEVEL_H;
+  }
+
+  /** Andar de um spot: o próprio, senão o da sala (spots gerados pela sim não têm `level`). */
+  private spotLevel(s: Spot): number {
+    return s.level ?? this.roomLevel.get(s.roomId) ?? 0;
+  }
+
+  /**
+   * p alcança um patamar de escada do andar (todo andar com escada é um bloco só a partir do
+   * patamar). Sem escada no andar (planta de um andar só) não há como checar: aceita.
+   */
+  private connectedOnLevel(level: number, p: Vec2): boolean {
+    const nav = this.navAt(level);
+    for (const link of this.fp.stairs ?? []) {
+      const land = link.lower === level ? link.bottom : link.upper === level ? link.top : null;
+      if (!land) continue;
+      const from = nav.nearestWalkable(land);
+      if (Math.hypot(from[0] - p[0], from[1] - p[1]) < 1e-6) return true;
+      return nav.findPath(from, p) !== null;
+    }
+    return true;
+  }
+
+  /** Andar com nav e ligado ao térreo por escada (o térreo sempre). */
+  private reachable(level: number): boolean {
+    return this.reach.has(level);
+  }
+
+  /** Coloca no piso de um andar (sem animação: só para reaparecer/destravar). */
+  private placeAt(a: Actor, x: number, z: number, level: number): void {
+    a.x = x;
+    a.z = z;
+    a.level = level;
+    a.floorY = this.elevOf(level);
+    a.stair = null;
+    a.stairNext = null;
+  }
+
+  /** Lances entre andares com nav; alcance a partir do térreo. */
+  private buildStairs(): void {
+    const nLevels = this.navs.length;
+    for (const link of this.fp.stairs ?? []) {
+      const ok =
+        Number.isInteger(link.lower) &&
+        Number.isInteger(link.upper) &&
+        link.lower >= 0 &&
+        link.upper < nLevels &&
+        link.lower < link.upper &&
+        link.path.length >= 2;
+      if (!ok) continue;
+      const path = link.path;
+      const len = pathLength(path);
+      if (len < 1e-3) continue;
+      const rev = path.slice().reverse();
+      this.stairs.push({
+        link,
+        len,
+        cost: len * STAIR_COST_PER_M + LEVEL_PENALTY,
+        up: laneOf(path, STAIR_LANE),
+        down: laneOf(rev, STAIR_LANE),
+      });
+    }
+    // Andares alcançáveis: BFS a partir do térreo pelos lances válidos.
+    for (let changed = true; changed; ) {
+      changed = false;
+      for (const s of this.stairs) {
+        const { lower, upper } = s.link;
+        if (this.reach.has(lower) && !this.reach.has(upper)) {
+          this.reach.add(upper);
+          changed = true;
+        } else if (this.reach.has(upper) && !this.reach.has(lower)) {
+          this.reach.add(lower);
+          changed = true;
+        }
+      }
+    }
+  }
+
+  /**
+   * Próximo lance para ir de (x, z) no andar `from` em direção ao andar `to`, escolhido pelo
+   * patamar mais perto somado à distância da saída até o destino. null = sem ligação.
+   */
+  private nextStair(from: number, x: number, z: number, to: number, tx: number, tz: number): StairInfo | null {
+    const up = to > from;
+    let best: StairInfo | null = null;
+    let bd = Infinity;
+    for (const s of this.stairs) {
+      const l = s.link;
+      if (up ? (l.lower !== from || l.upper > to) : (l.upper !== from || l.lower < to)) continue;
+      const e = up ? l.bottom : l.top;
+      const o = up ? l.top : l.bottom;
+      const d = Math.hypot(e[0] - x, e[1] - z) + Math.hypot(tx - o[0], tz - o[1]);
+      if (d < bd) {
+        bd = d;
+        best = s;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Custo (metros de piso equivalentes) de ir de (fx, fz) no andar `from` até (tx, tz) no
+   * andar `to`. No mesmo andar é a distância reta (igual à de antes dos andares); entre
+   * andares soma o caminho até cada patamar e o custo dos lances. Infinity = inalcançável.
+   */
+  private travelCost(from: number, fx: number, fz: number, to: number, tx: number, tz: number): number {
+    if (from === to) return Math.hypot(tx - fx, tz - fz);
+    if (!this.reachable(to)) return Infinity;
+    let cost = 0;
+    let x = fx;
+    let z = fz;
+    let l = from;
+    for (let guard = 0; l !== to && guard < 8; guard++) {
+      const s = this.nextStair(l, x, z, to, tx, tz);
+      if (!s) return Infinity;
+      const up = to > l;
+      const e = up ? s.link.bottom : s.link.top;
+      const o = up ? s.link.top : s.link.bottom;
+      cost += Math.hypot(e[0] - x, e[1] - z) + s.cost;
+      x = o[0];
+      z = o[1];
+      l = up ? s.link.upper : s.link.lower;
+    }
+    if (l !== to) return Infinity;
+    return cost + Math.hypot(tx - x, tz - z);
+  }
+
+  private travelTo(a: Actor, s: Spot): number {
+    return this.travelCost(a.level, a.x, a.z, this.spotLevel(s), s.x, s.z);
+  }
+
+  /** Quanto o desvio pela escada acrescenta (0 no mesmo andar): penalidade de pares/encontros. */
+  private levelExtra(a: Actor, x: number, z: number, level: number): number {
+    if (level === a.level) return 0;
+    return this.travelCost(a.level, a.x, a.z, level, x, z) - Math.hypot(x - a.x, z - a.z);
+  }
+
+  /**
+   * Tempo para reunir quem vem de outro andar: estimativa da viagem com folga. No mesmo
+   * andar fica o `base` de sempre (o comportamento de um andar só não muda).
+   */
+  private gatherFor(base: number, members: ReadonlyArray<readonly [Actor, Spot]>): number {
+    let g = base;
+    for (const [p, s] of members) {
+      if (this.spotLevel(s) === p.level) continue;
+      const eta = this.travelTo(p, s) / p.walkSpeed;
+      if (Number.isFinite(eta)) g = Math.max(g, eta * GATHER_SLACK + GATHER_MARGIN);
+    }
+    return g;
+  }
+
+  /** "Subindo para o 1º andar", "Descendo para o térreo", "Subindo para a laje". */
+  private levelGoLabel(from: number, to: number): string {
+    return `${to > from ? 'Subindo' : 'Descendo'} para ${this.levelPhrase(to)}`;
+  }
+
+  private levelPhrase(level: number): string {
+    const info = this.fp.levels?.find((l) => l.index === level);
+    if (info?.kind === 'roof') return 'a laje';
+    if (level === 0) return 'o térreo';
+    const label = info?.label.trim();
+    return label ? `o ${label.charAt(0).toLowerCase()}${label.slice(1)}` : `o ${level}º andar`;
+  }
+
+  /** Começa o lance do fim do caminho atual (espera no patamar se alguém acabou de começar no mesmo sentido). */
+  private startStair(a: Actor, info: StairInfo, up: boolean, stagger: boolean): boolean {
+    const key = `${info.link.id}:${up ? 'u' : 'd'}`;
+    const lane = up ? info.up : info.down;
+    if (stagger && this.t - (this.stairStartAt.get(key) ?? -Infinity) < STAIR_STAGGER) {
+      a.speed = 0;
+      a.targetYaw = Math.atan2(lane.pts[1][0] - lane.pts[0][0], lane.pts[1][1] - lane.pts[0][1]);
+      return false;
+    }
+    this.stairStartAt.set(key, this.t);
+    const pts: Vec2[] = [];
+    const rise: number[] = [];
+    const first = lane.pts[0];
+    if (Math.hypot(first[0] - a.x, first[1] - a.z) > 1e-3) {
+      pts.push([a.x, a.z]);
+      rise.push(0);
+    }
+    for (const p of lane.pts) pts.push(p);
+    for (const h of lane.rise) rise.push(h);
+    const cum = new Array<number>(pts.length);
+    cum[0] = 0;
+    for (let i = 1; i < pts.length; i++) cum[i] = cum[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+    const fromLevel = up ? info.link.lower : info.link.upper;
+    const toLevel = up ? info.link.upper : info.link.lower;
+    a.stair = {
+      info,
+      up,
+      pts,
+      rise,
+      cum,
+      total: cum[pts.length - 1],
+      d: 0,
+      seg: 0,
+      speed: STAIR_SPEED * ((a.controlled ? PLAYER_SPEED : a.walkSpeed) / STAIR_REF_SPEED),
+      fromLevel,
+      toLevel,
+      fromY: this.elevOf(fromLevel),
+      toY: this.elevOf(toLevel),
+    };
+    a.stairNext = null;
+    a.path = null;
+    a.speed = a.stair.speed;
+    return true;
+  }
+
+  /** Anda no lance; troca de andar na metade da altura e termina no patamar de cima/baixo. */
+  private advanceStair(a: Actor, dt: number): void {
+    const r = a.stair;
+    if (!r) return;
+    r.d = Math.min(r.total, r.d + r.speed * dt);
+    while (r.seg < r.pts.length - 2 && r.cum[r.seg + 1] <= r.d) r.seg++;
+    const p = r.pts[r.seg];
+    const q = r.pts[r.seg + 1];
+    const segLen = r.cum[r.seg + 1] - r.cum[r.seg];
+    const k = segLen > 1e-9 ? Math.min(1, (r.d - r.cum[r.seg]) / segLen) : 1;
+    a.x = p[0] + (q[0] - p[0]) * k;
+    a.z = p[1] + (q[1] - p[1]) * k;
+    if (segLen > 1e-9) a.targetYaw = Math.atan2(q[0] - p[0], q[1] - p[1]);
+    // Altura pelos degraus (patamares planos nas pontas), não pela fração do caminho.
+    const f = r.rise[r.seg] + (r.rise[r.seg + 1] - r.rise[r.seg]) * k;
+    a.floorY = r.fromY + (r.toY - r.fromY) * f;
+    a.level = f >= 0.5 ? r.toLevel : r.fromLevel;
+    a.y = 0;
+    a.speed = r.speed;
+    if (r.d < r.total) return;
+    const end = r.pts[r.pts.length - 1];
+    a.x = end[0];
+    a.z = end[1];
+    a.level = r.toLevel;
+    a.floorY = r.toY;
+    a.stair = null;
+    a.speed = 0;
+    // A perna seguinte (outro lance ou o destino) é calculada pelo passo 'go' em curso.
+    a.path = null;
+  }
+
+  /** Avatar no patamar empurrando para dentro do lance: sobe/desce sozinho. */
+  private steerIntoStair(a: Actor): boolean {
+    for (const s of this.stairs) {
+      for (const up of BOTH_WAYS) {
+        const l = s.link;
+        if ((up ? l.lower : l.upper) !== a.level) continue;
+        // Direção de entrada pelo eixo do lance (a mão começa em diagonal por causa do desvio lateral).
+        const path = l.path;
+        const e = up ? path[0] : path[path.length - 1];
+        const n = up ? path[1] : path[path.length - 2];
+        if (Math.hypot(e[0] - a.x, e[1] - a.z) > STEER_STAIR_DIST) continue;
+        const dx = n[0] - e[0];
+        const dz = n[1] - e[1];
+        const len = Math.hypot(dx, dz);
+        if (len < 1e-6 || (a.steerX * dx + a.steerZ * dz) / len < STEER_STAIR_ALIGN) continue;
+        return this.startStair(a, s, up, false);
+      }
+    }
+    return false;
   }
 
   private resolveDesk(ag: OfficeAgent): Spot | null {
@@ -1204,7 +1693,7 @@ export class OfficeSim {
       return false;
     }
     if (a.atSpot) {
-      if (a.atSpot.approach && !this.nav.isWalkable(a.x, a.z)) a.exitVia = a.atSpot.approach;
+      if (a.atSpot.approach && !this.navOf(a).isWalkable(a.x, a.z)) a.exitVia = a.atSpot.approach;
       this.release(a.atSpot, a);
       a.atSpot = null;
     }
@@ -1222,6 +1711,7 @@ export class OfficeSim {
       if (a.repaths < 1) {
         a.repaths++;
         a.path = null;
+        a.stairNext = null;
         a.noProg = 0;
         a.bestRem = Infinity;
         return false;
@@ -1230,6 +1720,12 @@ export class OfficeSim {
       return false;
     }
     a.speed = 0;
+    const next = a.stairNext;
+    if (next) {
+      // Perna até o patamar concluída: o lance começa (ou espera o escalonamento no patamar).
+      this.startStair(a, next.info, next.up, true);
+      return false;
+    }
     a.path = null;
     if (spot) {
       if (spot.pose === 'sit') {
@@ -1247,22 +1743,46 @@ export class OfficeSim {
 
   private computePath(a: Actor, s: Step): void {
     const spot = s.spot;
-    const dest: Vec2 = spot ? spot.approach ?? [spot.x, spot.z] : (s.point as Vec2);
+    let dest: Vec2 = spot ? spot.approach ?? [spot.x, spot.z] : (s.point as Vec2);
+    const destLevel = spot ? this.spotLevel(spot) : s.level ?? a.level;
+    a.stairNext = null;
+    // Outro andar: esta perna vai só até o patamar do próximo lance.
+    let stairEntry: Vec2 | null = null;
+    if (destLevel !== a.level) {
+      const info = this.nextStair(a.level, a.x, a.z, destLevel, dest[0], dest[1]);
+      if (info) {
+        const up = destLevel > a.level;
+        stairEntry = up ? info.link.bottom : info.link.top;
+        dest = stairEntry;
+        a.stairNext = { info, up };
+      } else {
+        // Sem lance até lá (dado inconsistente): reaparece no andar do destino e segue dali.
+        const p = this.navAt(destLevel).nearestWalkable([a.x, a.z]);
+        this.placeAt(a, p[0], p[1], destLevel);
+        a.exitVia = null;
+      }
+    }
+    const nav = this.navOf(a);
     // De dentro do móvel o snap do findPath cairia do lado errado da divisória: sai pela frente.
     const via = a.exitVia;
     a.exitVia = null;
-    const found = this.nav.findPath(via ?? [a.x, a.z], dest);
+    const found = nav.findPath(via ?? [a.x, a.z], dest);
     let path: Vec2[];
     if (found) path = via ? [via, ...found] : found.slice();
     else {
-      const p = this.nav.nearestWalkable(dest);
+      const p = nav.nearestWalkable(dest);
       a.x = p[0];
       a.z = p[1];
       path = [];
     }
-    // Spot em pé termina exatamente no (x, z) dele — o nav pode ter "encaixado" o destino
-    // numa célula vizinha. Sem approach, só completa se o encaixe foi curto (não atravessa parede).
-    if (spot && spot.pose === 'stand') {
+    // O lance começa exatamente no patamar (continuidade da pose com a mão da escada).
+    if (stairEntry) {
+      const last = path.length > 0 ? path[path.length - 1] : ([a.x, a.z] as Vec2);
+      const gap = Math.hypot(stairEntry[0] - last[0], stairEntry[1] - last[1]);
+      if (gap > 1e-3 && gap < 0.8) path.push([stairEntry[0], stairEntry[1]]);
+    } else if (spot && spot.pose === 'stand') {
+      // Spot em pé termina exatamente no (x, z) dele — o nav pode ter "encaixado" o destino
+      // numa célula vizinha. Sem approach, só completa se o encaixe foi curto (não atravessa parede).
       const last = path.length > 0 ? path[path.length - 1] : ([a.x, a.z] as Vec2);
       const gap = Math.hypot(spot.x - last[0], spot.z - last[1]);
       if (gap > 1e-3 && (spot.approach || gap < 0.8)) path.push([spot.x, spot.z]);
@@ -1331,8 +1851,10 @@ export class OfficeSim {
    * validada pelo findPath pode passar rente a parede/móvel.
    */
   private separate(a: Actor, dirX: number, dirZ: number, dt: number, target: Vec2): void {
+    const nav = this.navOf(a);
     for (const b of this.actors) {
-      if (b === a || !b.visible || b.speed <= 0) continue;
+      // Outro andar (mesmo XZ) ou no lance: não empurra.
+      if (b === a || !b.visible || b.speed <= 0 || b.level !== a.level || b.stair) continue;
       const ox = b.x - a.x;
       const oz = b.z - a.z;
       const d2 = ox * ox + oz * oz;
@@ -1345,7 +1867,7 @@ export class OfficeSim {
       const push = SEPARATION_PUSH * dt * (1 - d / SEPARATION_DIST) * Math.sign(side);
       const nx = a.x - px * push;
       const nz = a.z - pz * push;
-      if (this.nav.isWalkable(nx, nz) && this.nav.lineClear([nx, nz], target)) {
+      if (nav.isWalkable(nx, nz) && nav.lineClear([nx, nz], target)) {
         a.x = nx;
         a.z = nz;
       }
@@ -1409,12 +1931,12 @@ export class OfficeSim {
       : stay(Infinity, null, a.seated ? 'Sentado' : 'Explorando o escritório', 'resting');
   }
 
-  private seatNear(a: Actor, x: number, z: number): Spot | null {
+  private seatNear(a: Actor, x: number, z: number, level: number): Spot | null {
     let best: Spot | null = null;
     let bd = SEAT_PICK_DIST;
     for (const k of PLAYER_SEAT_KINDS) {
       for (const s of this.spotsByKind.get(k) ?? EMPTY_SPOTS) {
-        if (s.pose !== 'sit' || !this.canUse(s, a)) continue;
+        if (s.pose !== 'sit' || !this.canUse(s, a) || this.spotLevel(s) !== level) continue;
         const d = Math.hypot(s.x - x, s.z - z);
         if (d < bd) {
           bd = d;
@@ -1448,19 +1970,22 @@ export class OfficeSim {
       this.release(a.atSpot, a);
       a.atSpot = null;
     }
+    const nav = this.navOf(a);
     const step = PLAYER_SPEED * dt;
     const nx = a.x + a.steerX * step;
     const nz = a.z + a.steerZ * step;
-    const stuck = !this.nav.isWalkable(a.x, a.z);
+    const stuck = !nav.isWalkable(a.x, a.z);
     let moved = false;
-    if (stuck || this.nav.isWalkable(nx, nz)) {
+    if (stuck || nav.isWalkable(nx, nz)) {
       a.x = nx;
       a.z = nz;
       moved = true;
-    } else if (this.nav.isWalkable(nx, a.z)) {
+    } else if (this.steerIntoStair(a)) {
+      return;
+    } else if (nav.isWalkable(nx, a.z)) {
       a.x = nx;
       moved = true;
-    } else if (this.nav.isWalkable(a.x, nz)) {
+    } else if (nav.isWalkable(a.x, nz)) {
       a.z = nz;
       moved = true;
     }
@@ -1468,10 +1993,10 @@ export class OfficeSim {
     a.speed = moved ? PLAYER_SPEED : 0;
   }
 
-  /** Supervisor (ou quem recebe visita) volta para a mesa e espera lá. */
-  private callToDesk(a: Actor): void {
+  /** Supervisor (ou quem recebe visita) volta para a mesa e espera lá (`hold` s; mais se a visita vem de outro andar). */
+  private callToDesk(a: Actor, hold = HOLD_DESK): void {
     if (!a.desk || a.human || !this.inOffice(a)) return;
-    a.holdDeskUntil = Math.max(a.holdDeskUntil, this.t + HOLD_DESK);
+    a.holdDeskUntil = Math.max(a.holdDeskUntil, this.t + hold);
     if (this.arrived(a, a.desk)) return;
     if (this.isFree(a)) {
       this.interrupt(a);
@@ -1481,6 +2006,11 @@ export class OfficeSim {
 
   private atDesk(a: Actor): boolean {
     return !!a.desk && this.arrived(a, a.desk);
+  }
+
+  /** Quanto segurar a mesa esperando `visitor` chegar até `to` (só cresce quando ele vem de outro andar). */
+  private holdFor(visitor: Actor, to: Spot | null): number {
+    return to ? this.gatherFor(HOLD_DESK, [[visitor, to]]) : HOLD_DESK;
   }
 
   // ─── Reserva de spots ──────────────────────────────────────────────────────
@@ -1503,13 +2033,14 @@ export class OfficeSim {
     if (this.occ.get(s.id) === a) this.occ.delete(s.id);
   }
 
+  /** Spot livre mais "perto" (custo de viagem: trocar de andar pesa o desvio pela escada) + sorteio. */
   private findSpot(a: Actor, kinds: readonly SpotKind[], jitter: number, filter?: (s: Spot) => boolean): Spot | null {
     let best: Spot | null = null;
     let bestScore = Infinity;
     for (const k of kinds) {
       for (const s of this.spotsByKind.get(k) ?? EMPTY_SPOTS) {
         if (!this.canUse(s, a) || (filter && !filter(s))) continue;
-        const score = Math.hypot(s.x - a.x, s.z - a.z) + a.rng() * jitter;
+        const score = this.travelTo(a, s) + a.rng() * jitter;
         if (score < bestScore) {
           bestScore = score;
           best = s;
@@ -1551,14 +2082,17 @@ export class OfficeSim {
     if (a.held === 'phone' || a.held === 'papers' || a.held === 'cue' || a.held === 'controller') a.held = null;
     // Parou no trecho que entra/sai do móvel (cabine): o próximo caminho começa pela ponta andável dele.
     const path = a.path;
-    if (path && !this.nav.isWalkable(a.x, a.z)) {
+    const nav = this.navOf(a);
+    if (path && !a.stair && !nav.isWalkable(a.x, a.z)) {
       const next = path[a.pi];
       const prev = a.pi > 0 ? path[a.pi - 1] : undefined;
-      if (next && this.nav.isWalkable(next[0], next[1])) a.exitVia = next;
-      else if (prev && this.nav.isWalkable(prev[0], prev[1])) a.exitVia = prev;
+      if (next && nav.isWalkable(next[0], next[1])) a.exitVia = next;
+      else if (prev && nav.isWalkable(prev[0], prev[1])) a.exitVia = prev;
     }
     a.path = null;
-    a.speed = 0;
+    a.stairNext = null;
+    // No lance continua andando até o patamar (a.stair segue); parado no piso, zera.
+    if (!a.stair) a.speed = 0;
     if (!a.away) a.visible = true;
     a.overrideAnim = null;
     this.setPlan(a, 'idle', []);
@@ -1569,17 +2103,16 @@ export class OfficeSim {
     this.interrupt(a);
     if (a.status === 'offline') {
       // Travou saindo: some direto pela entrada em vez de voltar para a mesa.
-      const p = this.nav.nearestWalkable(this.fp.entrance);
-      a.x = p[0];
-      a.z = p[1];
+      const p = this.navAt(0).nearestWalkable(this.fp.entrance);
+      this.placeAt(a, p[0], p[1], 0);
       a.exitVia = null;
       this.planLeave(a);
       return;
     }
     if (kind === 'desk' && a.desk && a.atSpot !== a.desk) {
-      const p = this.nav.nearestWalkable(a.desk.approach ?? [a.desk.x, a.desk.z]);
-      a.x = p[0];
-      a.z = p[1];
+      const lv = this.spotLevel(a.desk);
+      const p = this.navAt(lv).nearestWalkable(a.desk.approach ?? [a.desk.x, a.desk.z]);
+      this.placeAt(a, p[0], p[1], lv);
       a.exitVia = null;
     }
     this.planDesk(a);
@@ -1587,7 +2120,7 @@ export class OfficeSim {
 
   private shortenBreak(a: Actor): void {
     const k = a.planKind;
-    if (k === 'pool' || k === 'game' || k === 'arcade') {
+    if (k === 'pool' || k === 'game' || k === 'arcade' || k === 'hangout') {
       // Lazer para na hora; a sinuca sem o parceiro acaba para o outro também.
       this.interrupt(a);
       a.returnToDesk = true;
@@ -1677,6 +2210,7 @@ export class OfficeSim {
     if (need === 'social') {
       if (m !== 'none') return this.planWater(a) || this.planCoffee(a);
       if (this.hasLeisure && this.tryLeisure(a, true)) return true;
+      if (this.hasRooftop && a.rng() < ROOFTOP_SOCIAL_ODDS && this.tryHangout(a)) return true;
       if (this.tryChat(a)) return true;
       if (a.rng() < 0.5 && this.planCoffee(a)) return true;
       return this.planRestAny(a);
@@ -1722,6 +2256,11 @@ export class OfficeSim {
   }
 
   private planRestAny(a: Actor): boolean {
+    // Andares: só quem está livre sobe à laje ou vai descansar em outro andar (sorteio extra só se existirem).
+    if (a.mode === 'none') {
+      if (this.hasRooftop && a.rng() < ROOFTOP_REST_ODDS && this.planRest(a, 'rooftop')) return true;
+      if (this.restLevels.length > 1 && a.rng() < UPPER_REST_ODDS && this.planRestElsewhere(a)) return true;
+    }
     const standby = a.status === 'standby';
     const r = a.rng();
     const order: Array<'sofa' | 'window' | 'terrace'> =
@@ -1736,14 +2275,56 @@ export class OfficeSim {
     return a.status === 'standby' ? 1.4 : 1;
   }
 
-  private planRest(a: Actor, place: 'sofa' | 'window' | 'terrace' | 'mug'): boolean {
+  /** Descanso num sofá/poltrona/pufe de outro andar (leitura, descompressão), de vez em quando. */
+  private planRestElsewhere(a: Actor): boolean {
+    const others = this.restLevels.filter((l) => l !== a.level);
+    if (others.length === 0) return false;
+    const level = others[Math.min(others.length - 1, Math.floor(a.rng() * others.length))];
+    return this.planRest(a, 'sofa', level);
+  }
+
+  private planRest(a: Actor, place: 'sofa' | 'window' | 'terrace' | 'mug' | 'rooftop', level?: number): boolean {
     const kinds: readonly SpotKind[] =
-      place === 'sofa' ? SOFA_KINDS : place === 'mug' ? MUG_SEAT_KINDS : place === 'window' ? ['window'] : ['outdoorSeat'];
-    const spot = this.findSpot(a, kinds, 6);
+      place === 'sofa'
+        ? SOFA_KINDS
+        : place === 'mug'
+          ? MUG_SEAT_KINDS
+          : place === 'window'
+            ? ['window']
+            : place === 'rooftop'
+              ? ROOFTOP_KINDS
+              : ['outdoorSeat'];
+    const spot = this.findSpot(a, kinds, place === 'rooftop' ? 4 : 6, level === undefined ? undefined : (s) => this.spotLevel(s) === level);
     if (!spot) return false;
     this.claim(a, spot);
     const scale = this.restScale(a);
     const mug = a.held === 'mug';
+    const spotLevel = this.spotLevel(spot);
+    const climb = spotLevel !== a.level ? this.levelGoLabel(a.level, spotLevel) : null;
+    if (place === 'rooftop') {
+      const bar = spot.kind === 'rooftopBar';
+      // Chegar lá em cima custa escada: fica mais que num sofá do térreo.
+      const dur = range(a.rng, 60, 140) * scale;
+      this.setPlan(a, 'rest', [
+        goSpot(spot, climb ?? 'Indo descansar', 'walking'),
+        act((x) => {
+          if (bar && x.held === null) {
+            // Balcão do bar: bebida na mão, gole de vez em quando (anim 'drink').
+            x.held = 'mug';
+            x.mugUntil = this.t + dur + 20;
+            x.nextSip = this.t + range(x.rng, 1, 3);
+            x.energy = Math.max(0, x.energy - 0.3);
+          }
+          if (x.rng() < 0.45 && this.t >= x.bubbleUntil) {
+            const line = this.dialogue.rooftopLine(x.rng);
+            if (line) this.speak(x, line, 'think', 2800);
+          }
+          if (spot.pose === 'sit') this.maybeSeatTalk(x, spot);
+        }),
+        stay(dur, null, bar ? 'No bar da laje' : 'Na laje', 'resting', true),
+      ]);
+      return true;
+    }
     let label: string;
     let goLabel: string;
     let solo: SoloPlace;
@@ -1776,7 +2357,7 @@ export class OfficeSim {
       } else if (r < 0.5) anim = 'stretch';
     }
     this.setPlan(a, 'rest', [
-      goSpot(spot, goLabel, activity),
+      goSpot(spot, climb ?? goLabel, climb ? 'walking' : activity),
       act((x) => {
         if (phone && x.held === null) x.held = 'phone';
         if (x.rng() < 0.35 && this.t >= x.bubbleUntil) {
@@ -1907,7 +2488,7 @@ export class OfficeSim {
 
   private planLeave(a: Actor): void {
     this.setPlan(a, 'leave', [
-      goPoint(this.fp.entrance, null, 'Saindo do escritório', 'walking'),
+      goPoint(this.fp.entrance, null, 'Saindo do escritório', 'walking', 0),
       act((x) => {
         if (x.atSpot) this.release(x.atSpot, x);
         x.atSpot = null;
@@ -1984,7 +2565,8 @@ export class OfficeSim {
     let bestScore = -Infinity;
     for (const b of this.actors) {
       if (!ok(b)) continue;
-      const d = Math.hypot(b.x - a.x, b.z - a.z);
+      const d = this.travelCost(a.level, a.x, a.z, b.level, b.x, b.z);
+      if (!Number.isFinite(d)) continue;
       const score = (b.sectorId && b.sectorId === a.sectorId ? 1.5 : 0) - d * 0.08 + b.social + a.rng() * 0.6;
       if (score > bestScore) {
         bestScore = score;
@@ -2007,6 +2589,10 @@ export class OfficeSim {
     this.claim(a, place.sa);
     this.claim(b, place.sb);
     const c = this.openConvo(a, b, place.sa, place.sb, lines, place.seated);
+    c.gather = this.gatherFor(CONVO_GATHER_TIMEOUT, [
+      [a, place.sa],
+      [b, place.sb],
+    ]);
     this.setPlan(a, 'chat', this.chatSteps(c, place.sa, b));
     this.setPlan(b, 'chat', this.chatSteps(c, place.sb, a));
     return true;
@@ -2029,7 +2615,7 @@ export class OfficeSim {
     let bestScore = Infinity;
     for (const [p, q] of this.talkPairs) {
       if (!this.canUse(p, a) || !this.canUse(q, b) || !this.canUse(p, b) || !this.canUse(q, a)) continue;
-      const score = Math.hypot((p.x + q.x) / 2 - mx, (p.z + q.z) / 2 - mz) + a.rng() * 4;
+      const score = Math.hypot((p.x + q.x) / 2 - mx, (p.z + q.z) / 2 - mz) + this.pairExtra(a, b, p, q) + a.rng() * 4;
       if (score < bestScore) {
         bestScore = score;
         best = this.assignPair(a, p, q, false);
@@ -2052,7 +2638,7 @@ export class OfficeSim {
         }
       }
       if (!p || !q) continue;
-      const score = Math.hypot((p.x + q.x) / 2 - mx, (p.z + q.z) / 2 - mz) + 2 + a.rng() * 4;
+      const score = Math.hypot((p.x + q.x) / 2 - mx, (p.z + q.z) / 2 - mz) + 2 + this.pairExtra(a, b, p, q) + a.rng() * 4;
       if (score < bestScore) {
         bestScore = score;
         best = this.assignPair(a, p, q, true);
@@ -2061,9 +2647,17 @@ export class OfficeSim {
     return best;
   }
 
+  /** Desvio pela escada para os dois chegarem ao par (0 quando todos estão no mesmo andar). */
+  private pairExtra(a: Actor, b: Actor, p: Spot, q: Spot): number {
+    const lp = this.spotLevel(p);
+    const lq = this.spotLevel(q);
+    if (lp === a.level && lq === a.level && lp === b.level) return 0;
+    return Math.min(this.levelExtra(a, p.x, p.z, lp) + this.levelExtra(b, q.x, q.z, lq), this.levelExtra(a, q.x, q.z, lq) + this.levelExtra(b, p.x, p.z, lp));
+  }
+
   private assignPair(a: Actor, p: Spot, q: Spot, seated: boolean): { sa: Spot; sb: Spot; seated: boolean } {
-    const dp = Math.hypot(p.x - a.x, p.z - a.z);
-    const dq = Math.hypot(q.x - a.x, q.z - a.z);
+    const dp = this.travelTo(a, p);
+    const dq = this.travelTo(a, q);
     return dp <= dq ? { sa: p, sb: q, seated } : { sa: q, sb: p, seated };
   }
 
@@ -2094,6 +2688,7 @@ export class OfficeSim {
       idx: 0,
       nextAt: 0,
       createdAt: this.t,
+      gather: CONVO_GATHER_TIMEOUT,
       started: false,
       ended: false,
       seated,
@@ -2123,7 +2718,7 @@ export class OfficeSim {
             c.a.overrideUntil = t + 1.0;
           }
           this.feed('chat', `${c.a.name} e ${c.b.name} batendo papo ${this.placePhrase(c.spotA, c.seated)}`, [c.a.id, c.b.id]);
-        } else if (t - c.createdAt > CONVO_GATHER_TIMEOUT) {
+        } else if (t - c.createdAt > c.gather) {
           this.endConvo(c);
           continue;
         } else continue;
@@ -2158,6 +2753,7 @@ export class OfficeSim {
   private placePhrase(s: Spot, seated: boolean): string {
     const kind = this.roomKind.get(s.roomId);
     if (kind === 'terrace') return 'na varanda';
+    if (kind === 'rooftop') return 'na laje';
     if (kind === 'lounge') return seated ? 'no lounge' : 'no café';
     if (kind === 'reception') return 'na recepção';
     if (kind === 'gameRoom') return 'na sala de jogos';
@@ -2173,7 +2769,7 @@ export class OfficeSim {
     let bd = Infinity;
     for (const [p, q] of pairs) {
       if (!this.canUse(p, a) || !this.canUse(q, b) || !this.canUse(p, b) || !this.canUse(q, a)) continue;
-      const d = Math.hypot((p.x + q.x) / 2 - a.x, (p.z + q.z) / 2 - a.z);
+      const d = Math.hypot((p.x + q.x) / 2 - a.x, (p.z + q.z) / 2 - a.z) + this.pairExtra(a, b, p, q);
       if (d < bd) {
         bd = d;
         const r = this.assignPair(a, p, q, false);
@@ -2188,7 +2784,7 @@ export class OfficeSim {
     let bd = Infinity;
     for (const s of spots) {
       if (!this.canUse(s, a) || (skip && skip.has(s))) continue;
-      const d = Math.hypot(s.x - a.x, s.z - a.z);
+      const d = this.travelTo(a, s);
       if (d < bd) {
         bd = d;
         best = s;
@@ -2205,6 +2801,7 @@ export class OfficeSim {
       seats: new Map(),
       group,
       createdAt: this.t,
+      gather: this.gatherFor(MATCH_GATHER_TIMEOUT, members),
       started: false,
       ended: false,
       dur,
@@ -2213,6 +2810,8 @@ export class OfficeSim {
       turnAt: 0,
       idx: 0,
       nextAt: 0,
+      lines: [],
+      talkers: null,
     };
     for (const [p, s] of members) this.joinMatch(g, p, s);
     this.matches.push(g);
@@ -2232,7 +2831,7 @@ export class OfficeSim {
       act((x) => {
         if (held && x.match === g) x.held = held;
       }),
-      waitUntil((x) => x.match !== g, MATCH_GATHER_TIMEOUT + g.dur + 30, label, activity),
+      waitUntil((x) => x.match !== g, g.gather + g.dur + 30, label, activity),
       act((x) => {
         if (x.match === g) this.leaveMatch(x);
         if (x.held === 'cue' || x.held === 'controller') x.held = null;
@@ -2255,7 +2854,7 @@ export class OfficeSim {
     const i = g.people.indexOf(a);
     if (i >= 0) g.people.splice(i, 1);
     g.seats.delete(a.id);
-    const needsTwo = g.kind === 'pool' || g.kind === 'podcast';
+    const needsTwo = g.kind === 'pool' || g.kind === 'podcast' || g.kind === 'hangout';
     if (g.people.length === 0 || (needsTwo && g.people.length < 2)) this.endMatch(g);
     else if (g.turn >= g.people.length) g.turn = 0;
   }
@@ -2372,17 +2971,142 @@ export class OfficeSim {
     return true;
   }
 
+  // ─── Laje (conversa em grupo) ──────────────────────────────────────────────
+
+  /** Rodas da laje: pelo `group` do layout; spots sem grupo se juntam por vizinhança (≤ 2.2 m). */
+  private buildHangoutGroups(): void {
+    const groups = new Map<string, Spot[]>();
+    const loose: Spot[][] = [];
+    for (const k of ROOFTOP_KINDS) {
+      for (const s of this.spotsByKind.get(k) ?? EMPTY_SPOTS) {
+        if (s.group) {
+          const g = groups.get(s.group);
+          if (g) g.push(s);
+          else groups.set(s.group, [s]);
+          continue;
+        }
+        const near = loose.find((g) => g[0].kind === s.kind && g.some((o) => Math.hypot(o.x - s.x, o.z - s.z) <= 2.2));
+        if (near) near.push(s);
+        else loose.push([s]);
+      }
+    }
+    for (const g of [...groups.values(), ...loose]) if (g.length >= 2) this.hangoutGroups.push(g);
+  }
+
+  /**
+   * Conversa em grupo na laje: entra numa roda em andamento com lugar livre ou abre outra
+   * num conjunto de assentos/balcão com 1–3 colegas livres (2–4 no total).
+   */
+  private tryHangout(a: Actor): boolean {
+    if (this.hangoutGroups.length === 0 || !this.present(a)) return false;
+    for (const g of this.matches) {
+      if (g.kind !== 'hangout' || g.people.length >= HANGOUT_MAX || (g.started && g.endAt - this.t < HANGOUT_JOIN_MIN_LEFT)) continue;
+      const seat = this.nearestFree(a, g.group);
+      if (!seat) continue;
+      this.joinMatch(g, a, seat);
+      this.setPlan(a, 'hangout', this.hangoutSteps(g, a, seat));
+      return true;
+    }
+    let grp: Spot[] | null = null;
+    let free: Spot[] = [];
+    let best = Infinity;
+    for (const cand of this.hangoutGroups) {
+      if (this.matches.some((g) => g.group === cand)) continue;
+      const f = cand.filter((s) => this.canUse(s, a));
+      if (f.length < 2) continue;
+      const score = this.travelTo(a, f[0]) + a.rng() * 6;
+      if (score < best) {
+        best = score;
+        grp = cand;
+        free = f;
+      }
+    }
+    if (!grp) return false;
+    const want = Math.min(HANGOUT_MAX, free.length, 2 + Math.floor(a.rng() * 3));
+    const first = this.nearestFree(a, free);
+    if (!first) return false;
+    const members: Array<[Actor, Spot]> = [[a, first]];
+    const taken = new Set<Spot>([first]);
+    while (members.length < want) {
+      const b = this.bestPartner(a, (x) => this.canChat(x, a) && !members.some((m) => m[0] === x));
+      const seat = b ? this.nearestFree(b, free, taken) : null;
+      if (!b || !seat) break;
+      members.push([b, seat]);
+      taken.add(seat);
+    }
+    if (members.length < 2) return false;
+    for (let k = 1; k < members.length; k++) this.interrupt(members[k][0]);
+    const g = this.openMatch('hangout', members, range(a.rng, 70, 140), grp);
+    for (const [p, s] of members) this.setPlan(p, 'hangout', this.hangoutSteps(g, p, s));
+    return true;
+  }
+
+  /** Rótulo com quem já está na roda quando a pessoa entra (como nas outras partidas). */
+  private hangoutSteps(g: Match, p: Actor, seat: Spot): Step[] {
+    const lv = this.spotLevel(seat);
+    const bar = seat.kind === 'rooftopBar';
+    const others = g.people.filter((o) => o !== p).map((o) => o.name);
+    const label = others.length > 0 ? `Na laje com ${listPhrase(others, 2)}` : 'Na laje';
+    return [
+      goSpot(seat, lv !== p.level ? this.levelGoLabel(p.level, lv) : 'Indo conversar', 'walking'),
+      act((x) => {
+        if (bar && x.match === g && x.held === null) {
+          // Balcão do bar: bebida na mão, gole de vez em quando.
+          x.held = 'mug';
+          x.mugUntil = this.t + g.dur + 40;
+          x.nextSip = this.t + range(x.rng, 2, 5);
+        }
+      }),
+      waitUntil((x) => x.match !== g, g.gather + g.dur + 30, label, 'chatting'),
+      act((x) => {
+        if (x.match === g) this.leaveMatch(x);
+        if (!g.started) return;
+        x.social = Math.min(x.social, 0.05);
+        x.comfort = Math.min(x.comfort, 0.3);
+      }),
+    ];
+  }
+
+  /** Uma dupla do grupo conversa um assunto inteiro; acabou, troca a dupla (os outros ouvem). */
+  private hangoutLine(g: Match): void {
+    const t = this.t;
+    const here = g.people.filter((p) => this.arrived(p, g.seats.get(p.id)));
+    const pair = g.talkers;
+    const valid = pair && here.includes(pair[0]) && here.includes(pair[1]);
+    if (!valid || g.idx >= g.lines.length) {
+      if (here.length < 2) {
+        g.nextAt = t + 1;
+        return;
+      }
+      const i = g.turn % here.length;
+      const j = (i + 1 + Math.floor(this.rng() * (here.length - 1))) % here.length;
+      g.turn++;
+      g.talkers = [here[i], here[j]];
+      g.lines = this.dialogue.rooftopTalk(here[i].persona, here[j].persona, this.rng);
+      g.idx = 0;
+      if (pair) {
+        // Pausa curta entre um assunto e outro (o primeiro já começa).
+        g.nextAt = t + range(this.rng, 2, 4);
+        return;
+      }
+    }
+    const talkers = g.talkers as [Actor, Actor];
+    const line = g.lines[g.idx++];
+    if (line) this.speak(talkers[line.speaker], line.text, 'chat', CHAT_MS);
+    g.nextAt = t + range(this.rng, 2.8, 3.6);
+  }
+
   private updateMatches(): void {
     const t = this.t;
     for (let i = this.matches.length - 1; i >= 0; i--) {
       const g = this.matches[i];
       if (!g.started) {
-        // Videogame começa com o primeiro que sentar; os outros entram jogando.
+        // Videogame começa com o primeiro que sentar e a laje com os dois primeiros; os outros entram depois.
         let arrivedN = 0;
         for (const p of g.people) if (this.arrived(p, g.seats.get(p.id))) arrivedN++;
-        const ready = g.kind === 'game' ? arrivedN > 0 : arrivedN === g.people.length;
+        const ready = g.kind === 'game' ? arrivedN > 0 : g.kind === 'hangout' ? arrivedN >= 2 : arrivedN === g.people.length;
         if (!ready) {
-          if (t - g.createdAt > MATCH_GATHER_TIMEOUT) this.endMatch(g);
+          if (t - g.createdAt > g.gather) this.endMatch(g);
           continue;
         }
         g.started = true;
@@ -2410,6 +3134,10 @@ export class OfficeSim {
   private matchLine(g: Match): void {
     const t = this.t;
     const n = g.people.length;
+    if (g.kind === 'hangout') {
+      this.hangoutLine(g);
+      return;
+    }
     if (g.kind === 'podcast') {
       const p = g.people[g.idx++ % n];
       this.speak(p, this.dialogue.studioLine(p.rng), 'chat', CHAT_MS);
@@ -2435,6 +3163,7 @@ export class OfficeSim {
     if (g.kind === 'pool') this.feed('break', `${listPhrase(names, 2)} jogando sinuca`, ids);
     else if (g.kind === 'game') this.feed('break', `${listPhrase(names, 3)} no videogame`, ids);
     else if (g.kind === 'podcast') this.feed('meeting', `${listPhrase(names, 2)} gravando podcast no estúdio`, ids);
+    else if (g.kind === 'hangout') this.feed('chat', `${listPhrase(names, 3)} conversando na laje`, ids);
     else this.feed('started', `${names[0]} gravando no estúdio`, ids);
   }
 
@@ -2592,6 +3321,7 @@ export class OfficeSim {
       people: [],
       seats: new Map(),
       createdAt: this.t,
+      gather: TRAINING_GATHER_TIMEOUT,
       started: false,
       ended: false,
       endAt: Infinity,
@@ -2608,12 +3338,13 @@ export class OfficeSim {
   private joinTraining(p: Actor, m: Meeting, seat: Spot, host: boolean): void {
     this.interrupt(p);
     this.claim(p, seat);
+    this.extendGather(m, TRAINING_GATHER_TIMEOUT, p, seat);
     p.meeting = m;
     m.people.push(p);
     m.seats.set(p.id, seat);
     this.setPlan(p, 'meeting', [
       goSpot(seat, host ? 'Indo para o auditório' : 'Indo para o treinamento', 'meeting'),
-      waitUntil(() => m.ended, TRAINING_TIME + TRAINING_GATHER_TIMEOUT + 60, host ? 'Conduzindo o treinamento' : 'No treinamento', 'meeting'),
+      this.waitMeeting(m, TRAINING_TIME, host ? 'Conduzindo o treinamento' : 'No treinamento'),
       act((x) => {
         x.returnToDesk = true;
       }),
@@ -2644,9 +3375,11 @@ export class OfficeSim {
     const hostSpot = lead ? hostSpots[0] ?? null : null;
     let chairs = (this.spotsByKind.get('meeting') ?? EMPTY_SPOTS).filter((s) => inRoom(s) && !s.agentId && !this.occ.has(s.id));
     if (chairs.length === 0) chairs = (this.spotsByKind.get('meeting') ?? EMPTY_SPOTS).filter((s) => !s.agentId && !this.occ.has(s.id));
-    if (hostSpot) {
-      const hx = hostSpot.x;
-      const hz = hostSpot.z;
+    // Reunião pequena ocupa os lugares mais perto da cabeceira (a do CEO); sem cabeceira, os do anfitrião.
+    const ref = this.meetingHead() ?? hostSpot;
+    if (ref) {
+      const hx = ref.x;
+      const hz = ref.z;
       chairs = chairs.slice().sort((p, q) => Math.hypot(p.x - hx, p.z - hz) - Math.hypot(q.x - hx, q.z - hz));
     }
 
@@ -2668,6 +3401,7 @@ export class OfficeSim {
       people: [],
       seats: new Map(),
       createdAt: this.t,
+      gather: this.gatherFor(MEETING_GATHER_TIMEOUT, assigned),
       started: false,
       ended: false,
       endAt: Infinity,
@@ -2684,7 +3418,7 @@ export class OfficeSim {
       m.seats.set(p.id, seat);
       this.setPlan(p, 'meeting', [
         goSpot(seat, 'Indo para a reunião', 'meeting'),
-        waitUntil(() => m.ended, MEETING_TIME + MEETING_GATHER_TIMEOUT + 60, `Em reunião: ${title}`, 'meeting'),
+        this.waitMeeting(m, MEETING_TIME, `Em reunião: ${title}`),
         act((x) => {
           x.returnToDesk = true;
         }),
@@ -2693,37 +3427,65 @@ export class OfficeSim {
   }
 
   /**
-   * Põe alguém na reunião geral: anfitrião no spot de apresentação, os demais nas
-   * cadeiras livres da sala e, acabando as cadeiras, em pé ao redor da mesa.
+   * Põe alguém na reunião geral, sempre sentado enquanto houver cadeira: a reservada (cabeceira do
+   * CEO) primeiro; anfitrião sem cadeira própria fica na cabeceira livre; os demais nas cadeiras
+   * livres mais perto da cabeceira. Acabando as cadeiras, o anfitrião apresenta em pé ao lado do
+   * telão e o resto fica em pé ao redor da mesa.
    */
   private joinAllHands(p: Actor, m: Meeting, asHost: boolean): void {
     const roomId = this.meetingRoomId;
     if (!roomId) return;
     const free = (s: Spot) => s.roomId === roomId && this.canUse(s, p);
     let seat: Spot | null = null;
-    // Cadeira reservada (cabeceira do CEO) vem primeiro; anfitrião sem cadeira própria fica no spot de apresentação.
     seat = (this.spotsByKind.get('meeting') ?? EMPTY_SPOTS).find((s) => s.agentId === p.id && free(s)) ?? null;
+    const head = this.meetingHead();
+    if (!seat && asHost && head && free(head)) seat = head;
+    if (!seat) seat = this.findSpotNear(p, 'meeting', head ?? this.meetingCenter(), free);
     if (!seat && asHost) seat = (this.spotsByKind.get('meetingHost') ?? EMPTY_SPOTS).find(free) ?? null;
-    if (!seat) seat = this.findSpotNear(p, 'meeting', this.meetingCenter(), free);
     if (!seat) seat = this.standingSpot(p);
     if (!seat) return;
     this.interrupt(p);
     p.errands.length = Math.min(p.errands.length, MAX_ERRANDS);
     this.claim(p, seat);
+    if (!m.started) this.extendGather(m, ALL_HANDS_GATHER_TIMEOUT, p, seat);
     p.meeting = m;
     if (asHost) m.host = p;
     m.people.push(p);
     m.seats.set(p.id, seat);
     this.setPlan(p, 'meeting', [
       goSpot(seat, 'Indo para a reunião geral', 'meeting'),
-      waitUntil(() => m.ended, ALL_HANDS_MAX + ALL_HANDS_GATHER_TIMEOUT + 60, 'Na reunião geral', 'meeting'),
+      this.waitMeeting(m, ALL_HANDS_MAX, 'Na reunião geral'),
       act((x) => {
         x.returnToDesk = true;
       }),
     ]);
   }
 
+  /**
+   * Fica na reunião até ela acabar. Salvaguarda: prazo contado da criação com o tempo de
+   * reunir atual (cresce com quem vem de outro andar), sempre depois do fim normal.
+   */
+  private waitMeeting(m: Meeting, length: number, label: string): Step {
+    return waitUntil(() => m.ended || this.t - m.createdAt > m.gather + length + 60, Infinity, label, 'meeting');
+  }
+
+  /** Quem entra vindo de outro andar ganha tempo para chegar antes de a reunião começar sem ele. */
+  private extendGather(m: Meeting, base: number, p: Actor, seat: Spot): void {
+    if (this.spotLevel(seat) === p.level) return;
+    m.gather = Math.max(m.gather, this.t - m.createdAt + this.gatherFor(base, [[p, seat]]));
+  }
+
   private meetingCenterCache: Vec2 | null = null;
+  private meetingHeadCache: Spot | null | undefined = undefined;
+
+  /** Lugar da cabeceira da mesa de reunião (o do CEO): "perto da cabeceira" mede a partir dele. */
+  private meetingHead(): Spot | null {
+    if (this.meetingHeadCache === undefined) {
+      const inRoom = (this.spotsByKind.get('meeting') ?? EMPTY_SPOTS).filter((s) => s.roomId === this.meetingRoomId);
+      this.meetingHeadCache = inRoom.find((s) => s.group === MEETING_HEAD_GROUP) ?? inRoom.find((s) => s.agentId !== undefined && this.isCeo(s.agentId)) ?? null;
+    }
+    return this.meetingHeadCache;
+  }
 
   private meetingCenter(): { x: number; z: number } {
     if (!this.meetingCenterCache) {
@@ -2742,6 +3504,7 @@ export class OfficeSim {
       const r = this.fp.rooms.find((x) => x.id === this.meetingRoomId);
       if (r) {
         const c = this.meetingCenter();
+        const nav = this.navAt(r.level ?? 0);
         const taken: Vec2[] = (this.spotsByKind.get('meeting') ?? EMPTY_SPOTS)
           .concat(this.spotsByKind.get('meetingHost') ?? EMPTY_SPOTS)
           .filter((s) => s.roomId === r.id)
@@ -2749,7 +3512,7 @@ export class OfficeSim {
         const cands: Vec2[] = [];
         for (let x = r.rect.x + 0.55; x <= r.rect.x + r.rect.w - 0.55; x += 0.6) {
           for (let z = r.rect.z + 0.55; z <= r.rect.z + r.rect.d - 0.55; z += 0.6) {
-            if (this.nav.isWalkable(x, z)) cands.push([x, z]);
+            if (nav.isWalkable(x, z)) cands.push([x, z]);
           }
         }
         cands.sort((u, v) => Math.hypot(u[0] - c.x, u[1] - c.z) - Math.hypot(v[0] - c.x, v[1] - c.z));
@@ -2785,8 +3548,7 @@ export class OfficeSim {
           break;
         }
       }
-      const gather = m.allHands ? ALL_HANDS_GATHER_TIMEOUT : m.training ? TRAINING_GATHER_TIMEOUT : MEETING_GATHER_TIMEOUT;
-      if (!ready && t - m.createdAt < gather) return;
+      if (!ready && t - m.createdAt < m.gather) return;
       m.started = true;
       m.endAt = t + (m.allHands ? ALL_HANDS_MAX : m.training ? TRAINING_TIME : MEETING_TIME);
       m.nextAt = t + 0.8;
@@ -2868,7 +3630,7 @@ export class OfficeSim {
     if (fromA && !fromA.human && fromA !== toA && (fromA.isSupervisor || fromA === this.supervisor)) {
       // Quem recebe a demanda vai até a sala do supervisor (ele espera na mesa).
       if (this.inOffice(fromA) && this.inOffice(toA) && this.hasOfficeVisitor(fromA) && toA.errands.length < MAX_ERRANDS) {
-        this.callToDesk(fromA);
+        this.callToDesk(fromA, this.holdFor(toA, fromA.desk));
         this.addErrand(toA, { kind: 'summon', to: fromA.id, title, tries: 0 });
         return;
       }
@@ -2930,6 +3692,7 @@ export class OfficeSim {
       k === 'pool' ||
       k === 'game' ||
       k === 'arcade' ||
+      k === 'hangout' ||
       k === 'server' ||
       k === 'monitor'
     );
@@ -2966,7 +3729,7 @@ export class OfficeSim {
       const spot = this.officeVisitor(a, sup);
       if (!spot) return 'retry';
       this.claim(a, spot);
-      this.callToDesk(sup);
+      this.callToDesk(sup, this.holdFor(a, spot));
       let talked = false;
       this.setPlan(a, 'errand', [
         goSpot(spot, `Indo até ${sup.name}`, 'delegating'),
@@ -2996,7 +3759,7 @@ export class OfficeSim {
     if (e.kind === 'delegate' || e.kind === 'handoff') {
       const toSup = e.kind === 'handoff' && target.isSupervisor && !target.human;
       if (toSup && target.meeting) return 'wait';
-      if (toSup) this.callToDesk(target);
+      if (toSup) this.callToDesk(target, this.holdFor(a, target.desk));
       const v = this.visitTarget(a, target.desk, 'side', null);
       if (!v) return 'drop';
       const handoff = e.kind === 'handoff';
@@ -3052,13 +3815,13 @@ export class OfficeSim {
         const spot = this.findSpotNear(a, 'visitor', sup.desk ?? sup, (s) => this.cooRoomIds.has(s.roomId));
         if (!spot) return 'retry';
         this.claim(a, spot);
-        v = { spot, point: null, face: null };
+        v = { spot, point: null, level: this.spotLevel(spot), face: null };
       } else {
         v = this.visitTarget(a, sup.desk, 'front', null);
       }
       if (!v) return 'drop';
       const visit = v;
-      this.callToDesk(sup);
+      this.callToDesk(sup, this.holdFor(a, visit.spot ?? sup.desk));
       this.setPlan(a, 'errand', [
         this.visitGo(visit, `Indo até ${sup.name}`, 'escalating'),
         waitUntil(() => this.atDesk(sup), VISIT_WAIT, `Esperando ${sup.name}`, 'escalating'),
@@ -3123,12 +3886,30 @@ export class OfficeSim {
   private officeVisitor(a: Actor, sup: Actor): Spot | null {
     const desk = sup.desk;
     if (!desk) return null;
-    return this.findSpotNear(a, 'visitor', desk, (s) => s.roomId === desk.roomId && Math.hypot(s.x - desk.x, s.z - desk.z) < 3.5);
+    return this.deskVisitor(a, desk, desk.roomId);
+  }
+
+  private deskCount: Map<string, number> | null = null;
+
+  /**
+   * Lugar de visita de uma mesa: o mais perto dela na sala `roomId` (a até 3,5 m, para não usar a
+   * cadeira de visita de outra mesa). Numa sala de uma mesa só (suíte da Diretoria e do supervisor)
+   * todo lugar de visita é dela: lotado o da frente da mesa, a visita usa a mesa de reunião privativa.
+   */
+  private deskVisitor(a: Actor, desk: Spot, roomId: string): Spot | null {
+    const near = this.findSpotNear(a, 'visitor', desk, (s) => s.roomId === roomId && Math.hypot(s.x - desk.x, s.z - desk.z) < 3.5);
+    if (near || roomId !== desk.roomId) return near;
+    if (!this.deskCount) {
+      this.deskCount = new Map();
+      for (const k of DESK_KINDS) for (const s of this.spotsByKind.get(k) ?? EMPTY_SPOTS) this.deskCount.set(s.roomId, (this.deskCount.get(s.roomId) ?? 0) + 1);
+    }
+    if (this.deskCount.get(roomId) !== 1) return null;
+    return this.findSpotNear(a, 'visitor', desk, (s) => s.roomId === roomId);
   }
 
   private visitGo(v: VisitTarget, label: string, activity: ActivityKind): Step {
     if (v.spot) return goSpot(v.spot, label, activity);
-    return goPoint(v.point as Vec2, v.face, label, activity);
+    return goPoint(v.point as Vec2, v.face, label, activity, v.level);
   }
 
   private findSpotNear(a: Actor, kind: SpotKind, near: { x: number; z: number }, filter: (s: Spot) => boolean): Spot | null {
@@ -3153,8 +3934,10 @@ export class OfficeSim {
   private visitTarget(a: Actor, desk: Spot | null, mode: 'side' | 'front', roomId: string | null): VisitTarget | null {
     if (!desk) return null;
     const room = roomId ?? desk.roomId;
-    const visitor = this.findSpotNear(a, 'visitor', desk, (s) => s.roomId === room && Math.hypot(s.x - desk.x, s.z - desk.z) < 3.5);
-    if (visitor && this.claim(a, visitor)) return { spot: visitor, point: null, face: null };
+    const visitor = this.deskVisitor(a, desk, room);
+    const level = this.spotLevel(desk);
+    if (visitor && this.claim(a, visitor)) return { spot: visitor, point: null, level, face: null };
+    const nav = this.navAt(level);
     const fx = Math.sin(desk.rot);
     const fz = Math.cos(desk.rot);
     const rx = Math.cos(desk.rot);
@@ -3173,13 +3956,13 @@ export class OfficeSim {
           ];
     let point: Vec2 | null = null;
     for (const c of cands) {
-      if (this.nav.isWalkable(c[0], c[1])) {
+      if (nav.isWalkable(c[0], c[1])) {
         point = c;
         break;
       }
     }
-    if (!point) point = this.nav.nearestWalkable(cands[0]);
-    return { spot: null, point, face: Math.atan2(desk.x - point[0], desk.z - point[1]) };
+    if (!point) point = nav.nearestWalkable(cands[0]);
+    return { spot: null, point, level, face: Math.atan2(desk.x - point[0], desk.z - point[1]) };
   }
 
   private updateReports(): void {
@@ -3238,6 +4021,11 @@ export class OfficeSim {
       if (g.kind === 'pool') return g.people[g.turn] === a ? 'aim' : t < a.speakUntil ? 'standTalk' : 'idle';
       if (g.kind === 'game') return 'game';
       if (g.kind === 'record') return 'present';
+      if (g.kind === 'hangout') {
+        if (t < a.speakUntil) return a.seated ? 'sitTalk' : 'standTalk';
+        if (a.held === 'mug' && this.sipping(a)) return 'drink';
+        return a.seated ? 'sit' : 'idle';
+      }
       return t < a.speakUntil ? 'sitTalk' : 'sit';
     }
     if (t < a.speakUntil) return a.seated ? 'sitTalk' : 'standTalk';
@@ -3272,6 +4060,8 @@ export class OfficeSim {
     p.held = a.visible ? a.held : null;
     p.visible = a.visible;
     p.speed = a.speed;
+    p.level = a.level;
+    p.floorY = a.floorY;
     if (a.away || a.status === 'offline') {
       p.activity = 'away';
       p.activityLabel = a.away ? 'Fora do escritório' : a.label;

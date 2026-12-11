@@ -72,7 +72,10 @@ export type RoomKind =
   | 'noc'
   | 'studio'
   | 'auditorium'
-  | 'gameRoom';
+  | 'gameRoom'
+  // Prédio com andares: vão da escada no andar de cima (sem piso, com guarda-corpo) e deque da laje.
+  | 'stairwell'
+  | 'rooftop';
 
 export type FloorKind = 'wood' | 'woodDark' | 'tile' | 'carpet' | 'concrete' | 'deck' | 'marble';
 
@@ -89,6 +92,8 @@ export interface RoomSpec {
   paint?: string;
   sectorId?: string;
   outdoor?: boolean;
+  /** Andar (índice em FloorPlan.levels). Ausente = 0 (térreo). */
+  level?: number;
 }
 
 export type OpeningKind = 'door' | 'window' | 'glass' | 'open';
@@ -120,6 +125,8 @@ export interface WallSpec {
   openings: Opening[];
   /** Interna de vidro (sala de reunião, diretoria): painel envidraçado acima de 1.0 m. */
   glass?: boolean;
+  /** Andar. Ausente = 0 (térreo). */
+  level?: number;
 }
 
 export type FurnitureType =
@@ -183,7 +190,14 @@ export type FurnitureType =
   | 'arcadeCabinet'
   | 'consoleStand'
   | 'dartboard'
-  | 'microwave';
+  | 'microwave'
+  // Andares: escada (lance em U), casinha da escada na laje e mobília da laje.
+  | 'stairs'
+  | 'stairHouse'
+  | 'railing'
+  | 'barCounter'
+  | 'parasol'
+  | 'planter';
 
 export interface FurnitureSpec {
   id: string;
@@ -211,6 +225,8 @@ export interface FurnitureSpec {
    * quando ela é removida (cadeira → mesa, cadeiras de visita → mesa do supervisor).
    */
   attachedTo?: string;
+  /** Andar; sempre igual ao da sala (roomId). Ausente = 0 (térreo). */
+  level?: number;
 }
 
 export type SpotKind =
@@ -243,7 +259,10 @@ export type SpotKind =
   | 'stage'
   | 'pool'
   | 'gaming'
-  | 'arcade';
+  | 'arcade'
+  // Laje.
+  | 'rooftopSeat'
+  | 'rooftopBar';
 
 export type SpotPose = 'sit' | 'stand';
 
@@ -270,6 +289,36 @@ export interface Spot {
   approach?: Vec2;
   /** Móvel dono do spot: move/gira/some junto no modo decoração. Ausente = spot solto (janela, papo em pé). */
   furnitureId?: string;
+  /** Andar; sempre igual ao da sala (roomId). Ausente = 0 (térreo). */
+  level?: number;
+}
+
+/** Um andar do prédio. Todos compartilham o mesmo sistema XZ (empilhados); só muda a altura. */
+export interface LevelInfo {
+  index: number;
+  /** "Térreo", "1º andar", "Laje". */
+  label: string;
+  /** Altura do piso (m). Térreo 0; cada andar soma LEVEL_H. */
+  elevation: number;
+  /** 'roof' = laje (área externa no topo do prédio). */
+  kind: 'floor' | 'roof';
+}
+
+/**
+ * Um lance de escada entre dois andares vizinhos. `path` vai do patamar de baixo (andar
+ * `lower`) ao de cima (andar `upper`), em planta. Com 4+ pontos, o primeiro e o último trechos
+ * são patamares planos (bottom → início dos degraus, fim dos degraus → top) e a altura sobe de
+ * forma linear entre path[1] e path[n-2]; com 2–3 pontos, sobe ao longo do path inteiro.
+ * `bottom`/`top` são pontos andáveis na NavGrid do respectivo andar.
+ */
+export interface StairLink {
+  id: string;
+  lower: number;
+  upper: number;
+  bottom: Vec2;
+  top: Vec2;
+  /** Pontos em planta do lance, de bottom a top (inclui os dois). */
+  path: Vec2[];
 }
 
 export interface FloorPlan {
@@ -288,6 +337,10 @@ export interface FloorPlan {
   /** sectorId → roomId. */
   roomBySector: Record<string, string>;
   companyName: string;
+  /** Andares, do térreo à laje. Ausente = só o térreo. */
+  levels?: LevelInfo[];
+  /** Lances de escada entre andares vizinhos. */
+  stairs?: StairLink[];
 }
 
 // ─── Navegação ───────────────────────────────────────────────────────────────
@@ -401,6 +454,10 @@ export interface AgentPose {
   indicator: IndicatorState;
   /** Velocidade atual (m/s) — controla a cadência do passo. */
   speed: number;
+  /** Andar em que está (na escada: o de destino a partir da metade do lance). Ausente = 0. */
+  level?: number;
+  /** Altura absoluta do piso sob os pés (m): elevação do andar, ou intermediária na escada. Ausente = 0. */
+  floorY?: number;
 }
 
 export type BubbleKind = 'chat' | 'work' | 'think';
@@ -418,6 +475,12 @@ export type SimEvent =
 
 /** Id sintético do CEO humano (não existe em `agents`). */
 export const CEO_ID = '__ceo__';
+
+/**
+ * Grupo do lugar da cabeceira da mesa da reunião geral (o do CEO, à esquerda na vista padrão);
+ * os outros lugares da mesa são do grupo 'meeting'. A simulação ocupa primeiro os mais perto dele.
+ */
+export const MEETING_HEAD_GROUP = 'meeting-head';
 
 /** Subconjunto de `Demand` (src/services/demands.ts) usado pelo escritório. */
 export interface DemandLike {
@@ -604,4 +667,6 @@ export interface OfficeEngineCallbacks {
   onDecorRoom?: (room: DecorRoomInfo | null) => void;
   /** Modo decoração: estado (dirty, undo/redo, posicionando, inválido). */
   onDecorState?: (state: DecorState) => void;
+  /** Andar em vista mudou (seletor, seguir alguém, foco em sala de outro andar). */
+  onLevelChange?: (level: number) => void;
 }

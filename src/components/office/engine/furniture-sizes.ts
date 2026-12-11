@@ -23,6 +23,8 @@ export interface FurnitureSize {
 export const SEAT_Y = 0.32;
 export const DESK_H = 0.64;
 export const COUNTER_H = 0.92;
+/** Altura entre pisos de andares vizinhos (pé-direito 3.0 + laje 0.2). */
+export const LEVEL_H = 3.2;
 
 export const FURNITURE_SIZES: Record<FurnitureType, FurnitureSize> = {
   desk: { w: 1.2, d: 0.65, h: DESK_H, blocks: true },
@@ -92,7 +94,34 @@ export const FURNITURE_SIZES: Record<FurnitureType, FurnitureSize> = {
   dartboard: { w: 0.5, d: 0.06, h: 0.5, wall: true, mount: 1.15, blocks: false },
   // Copa: vai em cima da bancada (base em COUNTER_H).
   microwave: { w: 0.5, d: 0.38, h: 0.3, mount: COUNTER_H, blocks: false },
+  // Andares. Escada em U: dois lances lado a lado (w) e patamar no fundo; d = comprimento em planta.
+  stairs: { w: 2.6, d: 6.2, h: LEVEL_H, blocks: true },
+  stairHouse: { w: 3.2, d: 6.8, h: 2.6, blocks: true },
+  railing: { w: 2.0, d: 0.08, h: 1.05, blocks: true },
+  barCounter: { w: 2.4, d: 0.7, h: 1.05, blocks: true },
+  parasol: { w: 2.4, d: 2.4, h: 2.4, blocks: false },
+  planter: { w: 1.2, d: 0.5, h: 0.55, blocks: true },
 };
+
+/** Topo máximo de uma TV de parede: 0,1 m abaixo da parede interna (2,5 m). */
+export const TV_TOP_MAX = 2.4;
+
+/**
+ * Telão: TV com `size.h` maior que a padrão. Fica numa estrutura que desce até o piso e continua
+ * à vista quando a parede dela está no corte (o world não a esconde junto com a parede).
+ */
+export function isVideoWall(spec: { type: FurnitureType; size?: { h?: number } }): boolean {
+  return spec.type === 'tvScreen' && (spec.size?.h ?? 0) > FURNITURE_SIZES.tvScreen.h + 0.1;
+}
+
+/**
+ * Altura da base da TV de altura `h`: a padrão fica na altura de sempre (`mount`); o telão fica
+ * com o topo em TV_TOP_MAX (mais alto que a cadeira na frente dele).
+ */
+export function tvMount(h: number): number {
+  const base = FURNITURE_SIZES.tvScreen.mount ?? 0.85;
+  return h > FURNITURE_SIZES.tvScreen.h + 0.1 ? Math.max(0.1, TV_TOP_MAX - h) : base;
+}
 
 /** Pegada que bloqueia a navegação. Árvore bloqueia só o tronco. */
 export function blockingFootprint(type: FurnitureType, size?: { w: number; d: number }): { w: number; d: number } | undefined {

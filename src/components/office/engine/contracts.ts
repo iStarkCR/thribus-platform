@@ -25,6 +25,7 @@ import type {
   TimeOfDayMode,
   Vec2,
   WallMode,
+  LevelInfo,
 } from './types';
 
 // ─── textures.ts ─────────────────────────────────────────────────────────────
@@ -47,8 +48,11 @@ export interface TextureKit {
   nameplate(text: string, sub: string | undefined, accent: string): THREE.Texture;
   /** Quadro branco com rabiscos/diagramas determinísticos. 16:9 */
   whiteboard(seed: number): THREE.Texture;
-  /** Tela da TV da sala de reunião: logo + título. 16:9. Mesma instância por título. */
-  tvScreen(title: string): THREE.Texture;
+  /**
+   * Tela da TV da sala de reunião: logo + título. 16:9; `aspect` (largura/altura) > 16:9 desenha
+   * o mesmo conteúdo numa tela mais larga (telão), sem esticar. Mesma instância por (título, proporção).
+   */
+  tvScreen(title: string, aspect?: number): THREE.Texture;
   /**
    * Conteúdo de monitor em tira vertical repetível (wrapT = RepeatWrapping) para
    * rolar via offset.y. Proporção 1:2 (a tela mostra metade da altura por vez).
@@ -131,6 +135,11 @@ export interface WorldHandles {
   setNight(n: number): void;
   update(dt: number, time: number): void;
   /** Telhado sobre o prédio (vista de cima "fechada"); desce/sobe animado. */
+  /**
+   * Andar em vista: mostra os andares <= level (os de baixo como casca do prédio, sem
+   * personagens) e esconde os de cima. Com a laje em vista, o prédio fica inteiro.
+   */
+  setActiveLevel(level: number): void;
   setRoof(on: boolean): void;
   /** Presente só com WorldBuildOptions.editable. */
   items: WorldItems | null;
@@ -254,6 +263,10 @@ export interface OfficeEngineApi {
   callAllHands(): boolean;
   endAllHands(): void;
   /** Telhado sobre o prédio (paredes ficam inteiras enquanto ele estiver visível). */
+  /** Troca o andar em vista (0 = térreo). Ignora índice inexistente. */
+  setLevel(level: number): void;
+  getLevel(): number;
+  getLevels(): LevelInfo[];
   setRoof(on: boolean): void;
   /** Overrides salvos da empresa atual: aplicados em todo build (reconstrói se mudaram). */
   setDecorOverrides(ov: DecorOverrides | null): void;

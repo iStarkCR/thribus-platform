@@ -79,35 +79,39 @@ Prédio retangular com corredor leste-oeste no meio:
 ```
             (norte / fundo)
  +---------+--------+--------+--------+-------------+
- | Diretor.| Setor  | Setor  | Setor  |             |
- | CEO|COO |  A     |  C     |  E     |   Lounge    |   +---------+
- +----+----+--------+--------+--------+   & Café    |   | Terraço |
+ | Suíte do| Setor  | Setor  | Setor  |             |
+ | supervi.|  A     |  C     |  E     |   Lounge    |   +---------+
+ +---------+--------+--------+--------+   & Café    |   | Terraço |
  | corredor ===============================  aberto  |===| (deck)  |
- +---------+--------+--------+--------+-------------+   +---------+
- |Recepção | Setor  | Setor  | Reunião| Banh.|      |
- | (entr.) |  B     |  D     |  geral |      |      |
- +---------+--------+--------+--------+------+------+
+ +---------+--------+--------+------------+---------+   +---------+
+ |Recepção | Setor  | Setor  |  Reunião   | Banh.|  |
+ | (entr.) |  B     |  D     |  geral     |      |  |
+ +---------+--------+--------+------------+------+--+
             (sul / frente)  ← entrada principal na recepção
 ```
 
-- Faixa norte: Diretoria (oeste; sala do CEO + sala do COO/supervisores, divisórias de
-  vidro) e depois salas de setor. Faixa sul: Recepção (oeste, porta principal na
-  parede externa sul), salas de setor, Sala de Reunião geral, Banheiros.
+- Faixa norte: suíte do supervisor (oeste; a antiga Diretoria, com divisória de vidro) e, se
+  houver mais gente da supervisão, a sala da equipe dele; depois salas de setor. A Diretoria
+  do CEO fica no 1º andar, logo acima da suíte (ver "Suítes executivas"). Faixa sul: Recepção
+  (oeste, porta principal na parede externa sul), salas de setor, Sala de Reunião geral (cresce
+  com o time), Banheiros.
 - Ala leste: Lounge & Café ocupando toda a profundidade (norte + corredor + sul),
   aberto para o corredor, com portas de vidro para o Terraço (deck externo a leste).
 - Setores distribuídos pelo `sortOrder`, cada um na faixa com menor largura
-  acumulada. Ao final as faixas são igualadas esticando a última sala da faixa menor.
+  acumulada (com as larguras "de distribuição" da planta antiga: nenhum setor troca de lado).
+  Ao final as faixas são igualadas com espaço colaborativo ou recepção (ver "Suítes executivas").
 - Largura da sala de setor: `max(5.0, ceil(n/2) * 2.1 + 2.0)` onde n = colaboradores.
   Mesas em "ilhas" de 2 frente a frente (mesa + cadeira + monitor por colaborador);
   sala de 1 pessoa ganha estante, poltrona e planta grande.
-- Setor do supervisor (Gestão) não ganha sala própria: supervisores ficam na sala
-  do COO na Diretoria (mesa executiva + 2 cadeiras de visita). Não supervisores da
-  Gestão ganham mesas na própria Diretoria. Colaboradores sem setor → sala "Equipe geral".
-- CEO (humano, `ceoName`) tem sala própria na Diretoria com mesa executiva, estante,
-  sofá, planta e placa com o nome.
-- Cada sala tem porta para o corredor. Reunião e Diretoria têm divisória de vidro
+- Setor do supervisor (Gestão) não ganha sala própria: o primeiro supervisor fica na suíte
+  'coo'; outros supervisores e os não supervisores da Gestão, na sala da equipe ('coo-team').
+  Colaboradores sem setor → sala "Equipe geral".
+- CEO (humano, `ceoName`) tem a Diretoria no 1º andar com mesa executiva, estante,
+  sofá, reunião privativa e placa com o nome.
+- Cada sala tem porta para o corredor. Reunião e suítes têm divisória de vidro
   (`glass: true`) voltada ao corredor. Janelas nas paredes externas de todas as salas.
-- Reunião: mesa longa (até 10 cadeiras), TV com a logo, quadro branco.
+- Reunião geral: mesa longa com uma cadeira executiva por colaborador, cabeceira do CEO, telão
+  na parede oposta e quadro branco (ver "Suítes executivas e reunião geral").
 - Lounge & Café: bancada com máquina de café, geladeira, filtro de água, banquetas,
   2 conjuntos de sofá + mesa de centro + tapete, pufes, plantas, luminárias.
 - Banheiros: 2 cabines + bancada de pias.
@@ -152,8 +156,8 @@ Pura (sem three). `new OfficeSim(plan, nav, agents, { seed })`, `setWork`, `push
 - Banheiro: entra na cabine (some ~20–40 s), lava as mãos na pia, sai.
 - Conversa paralela: pareia dois ociosos em spots `standTalk` (ou sofás vizinhos), linhas alternadas de `dialogue.ts` a cada ~3 s.
 - Eventos reais: `delegation` do supervisor (o colaborador vai até a sala dele e senta na cadeira de visita; o supervisor espera na mesa e a conversa só acontece com ele presente — se estiver em reunião, o recado espera; se não aparecer, a pessoa volta e tenta depois), `delegation` do CEO (pacote + aceite), `handoff` (leva papéis até o colega; se for para o supervisor, mesma regra da visita), `kickoff` (reunião na sala geral com apresentação), `done` (comemora), `started` (pensamento).
-- CEO humano: fica na própria sala; o supervisor visita de tempos em tempos com resumo real ("o time concluiu N demandas hoje").
-- Reunião geral (`callAllHands`/`endAllHands`): todos os presentes vão para a sala de reunião (CEO na cabeceira, cadeiras livres e, acabando, em pé ao redor da mesa); quem volta do banheiro ou chega depois entra também. Termina pelo botão ou sozinha após 15 min.
+- CEO humano: fica na Diretoria (1º andar); o supervisor sobe de tempos em tempos com resumo real ("o time concluiu N demandas hoje").
+- Reunião geral (`callAllHands`/`endAllHands`): todos os presentes vão para a sala de reunião do térreo (o CEO desce e senta na cabeceira da esquerda; os outros nas cadeiras livres mais perto dela; só acabando as cadeiras alguém fica em pé ao redor da mesa); quem volta do banheiro ou chega depois entra também. Termina pelo botão ou sozinha após 15 min.
 - Avatar controlado (`setControlled`, `commandMove`, `steer`): o CEO para de decidir sozinho; clique no chão anda, clique perto de assento livre senta, WASD/setas movem relativo à câmera (desliza em parede). Soltar devolve o controle à simulação.
 - Reserva de spots (1 ocupante), separação leve entre personagens, RNG determinístico (mulberry32).
 
@@ -173,7 +177,7 @@ reunião, relatório ao CEO). Sem emojis, sem nomes de clientes reais.
   uma geometria mesclada — o mundo estático inteiro vira poucas malhas (poucas draw calls).
 - `textures.ts`: texturas de canvas (pisos, grama, logo, placas, quadro, TV, telas de monitor).
 - `furniture.ts`: construtores de móveis via `GeoBuilder` + objetos especiais (vidro, telas).
-- `world.ts`: piso, paredes com vãos (corte animado por grupo de orientação), pintura por sala (`RoomSpec.paint`: lambri escuro + filete ouro + cor da sala; a Diretoria é verde Thribus), móveis, jardim, luzes, rótulos de sala e telhado opcional (laje, placas solares, condensadoras, jardineiras e o Δ; desce/sobe animado, paredes ficam inteiras e rótulos somem enquanto ele aparece).
+- `world.ts`: piso, paredes com vãos (corte animado por grupo de orientação), pintura por sala (`RoomSpec.paint`: lambri escuro + filete ouro + cor da sala; as suítes da Diretoria e do supervisor são verde Thribus; faixa no piso na cor da sala, inclusive nas salas `coo`), móveis, jardim, luzes, rótulos de sala e telhado opcional (laje, placas solares, condensadoras, jardineiras e o Δ; desce/sobe animado, paredes ficam inteiras e rótulos somem enquanto ele aparece).
 - `character.ts`: personagem low-poly com vertex colors (corpo + 2 braços + 2 coxas + 2 canelas), animação procedural, marcador Δ flutuante (logo Thribus) colorido pelo estado, sombra-blob, hitbox para clique.
 - `camera.ts`: câmera estilo simulador — giro em passos de 90° (Q/E), arrastar move, botão direito gira, scroll aproxima, pinça no toque.
 - `engine.ts`: renderer, loop (pausa fora da tela/aba oculta), luz por hora do dia (fuso BR), balões/rotulos via CSS2DRenderer, pacotes de mensagem em arco, picking, foco/seguir.
@@ -186,9 +190,9 @@ limitado por qualidade, loop pausado quando fora da tela.
 
 - `OfficeView.tsx`: monta o engine, HUD (empresa + contadores, barra de ferramentas,
   legenda de setores, feed de atividade real, dica de controles), tela cheia via portal.
-  Botões: controlar meu avatar (Esc solta), reunião geral (liga/encerra), ver com telhado
-  e modo decoração (ver abaixo). Também consulta o status real dos sistemas para o telão
-  da sala de servidores (ver "Salas novas").
+  Botões: seletor de andar (ver "Andares"), controlar meu avatar (Esc solta), reunião geral
+  (liga/encerra), ver a laje (telhado) e modo decoração (ver abaixo). Também consulta o
+  status real dos sistemas para o telão da sala de servidores (ver "Salas novas").
 - Avatar do CEO: visual fixo (`CEO_LOOK` em `character.ts`); mesa própria com ultrawide curvo, Mac mini, teclado e mouse (`ceoDesk` com `agentId === CEO_ID`).
 - `OfficeInspector.tsx`: painel do colaborador selecionado (status, atividade ao vivo,
   números, demandas em andamento/aguardando/erro, ações: Conversar, Abrir no chat, Configurar, Seguir).
@@ -201,8 +205,9 @@ Estilo "modo compra" de simulador de vida: o usuário rearranja o escritório da
 e o resultado vale para todo o time daquele workspace.
 
 **Entrar:** botão "Modo decoração" (ícone de poltrona) ao lado do telhado. É exclusivo:
-fecha o inspector, solta o avatar, encerra a reunião geral e tira o telhado (esses
-botões ficam desabilitados enquanto decora). A simulação pausa (personagens parados,
+fecha o inspector, solta o avatar e encerra a reunião geral (esses botões ficam
+desabilitados enquanto decora). O seletor de andar e o botão da laje continuam: decora-se
+o andar em vista (ver "Andares"). A simulação pausa (personagens parados,
 sem crachás/balões — `.office-labels.is-decor` em `office.css`; rótulos de sala ficam),
 paredes altas viram corte só durante a decoração (a preferência salva não muda).
 
@@ -210,11 +215,13 @@ paredes altas viram corte só durante a decoração (a preferência salva não m
 - *Selecionado:* nome do móvel e da sala, Girar, Duplicar, Remover. Itens travados
   mostram o motivo ("Preso na parede", "Mesa de X: dá para mover, não remover",
   "Banheiro precisa dele"); cadeira presa à mesa seleciona a mesa.
-- *Catálogo:* Escritório, Estar, Copa, Lazer e estúdio, Plantas e luz, Jardim. Clicar num card começa a
+- *Catálogo:* Escritório, Estar, Copa, Lazer e estúdio, Plantas e luz, Externo. Clicar num card começa a
   posicionar (fantasma segue o cursor), clique no piso fixa, Esc cancela.
-- *Sala:* clicar no piso de uma sala seleciona a sala; cor das paredes (paleta Thribus +
-  neutros + "Padrão") e tipo de piso (Madeira, Madeira escura, Piso cerâmico, Carpete,
-  Cimento, Deck, Mármore). Área externa só troca o piso.
+- *Sala:* lista das salas do andar em vista (escolher leva a câmera até ela) ou clique no
+  piso de uma sala; cor das paredes (paleta Thribus + neutros + "Padrão") e tipo de piso
+  (Madeira, Madeira escura, Piso cerâmico, Carpete, Cimento, Deck, Mármore). Área externa
+  só troca o piso. No celular a barra some durante a decoração: o seletor de andar fica no
+  topo do painel.
 - *Rodapé:* Desfazer/Refazer, Restaurar padrão (confirmação inline), Descartar
   (confirmação inline quando há alterações) e Salvar ("Concluir" quando nada mudou).
 
@@ -280,23 +287,23 @@ tabela no `supabase_realtime`). Aplicar à mão no SQL editor (produção e tamb
 ## Salas novas
 
 Sala de servidores (monitoramento), Estúdio, Auditório, Sala de jogos e copa maior, no
-mesmo visual (procedural, low-poly, paleta Thribus, sem GLB, arte própria). Terraço na laje
-e segundo andar ficam para a fase multi-nível.
+mesmo visual (procedural, low-poly, paleta Thribus, sem GLB, arte própria). Com o prédio de
+andares, Estúdio e Auditório subiram para o 1º andar (ver "Andares").
 
 ### Planta
 
-- Faixa norte: Diretoria (CEO, COO), setores, **Sala de servidores**, **Estúdio** (fixas no
-  fim, perto do lounge). Faixa sul: Recepção, setores, Reunião, **Auditório**, **Sala de
-  jogos**, Banheiros.
+- Faixa norte: suíte do supervisor (e a sala da equipe dele, se houver), setores, **Sala de servidores** (fixa no fim, perto do
+  lounge). Faixa sul: Recepção, setores, Reunião, **Sala de jogos**, Banheiros. **Estúdio** e
+  **Auditório** ficam no 1º andar (ver "Andares").
 - As fixas novas entram na distribuição gulosa com `assignW = 0` (cada setor continua do
   mesmo lado do corredor que antes); a igualação final das faixas usa as larguras reais.
-  Sobra de largura continua indo para a Diretoria (norte) ou para a recepção / "Espaço
-  colaborativo" (sul), nunca para um setor.
-- Larguras: `NOC_W` 7.5, `STUDIO_W` 8.0, `AUDITORIUM_W` 8.5, `GAME_W` 7.0; Lounge
-  `LOUNGE_W` 9.0 → 10.5. NOC + Estúdio = Auditório + Jogos (15,5 m): as duas faixas ganham a
-  mesma largura, então Diretoria, recepção e "Espaço colaborativo" ficam com os mesmos ids e
-  larguras de antes (teste em `layout.test.ts` compara com a planta de produção) e a decoração
-  salva nelas continua no lugar.
+  Sobra de largura vai para o "Espaço colaborativo" ou a recepção, nunca para um setor nem
+  para a suíte do supervisor (largura fixa; ver "Suítes executivas e reunião geral").
+- Larguras: `NOC_W` 7.5, `GAME_W` 7.5 (era 7.0 enquanto Estúdio e Auditório ficavam no
+  térreo), `STUDIO_W` 8.0 e `AUDITORIUM_W` 8.5 (no 1º andar); Lounge `LOUNGE_W` 9.0 → 10.5.
+  NOC = Jogos: as duas faixas do térreo ganham a mesma largura (a comparação com a planta de
+  produção, com o que mudou depois das suítes e da reunião maior, está em "Suítes executivas e
+  reunião geral").
 
 | Sala | `kind` | Piso | Conteúdo | Spots |
 |---|---|---|---|---|
@@ -384,6 +391,251 @@ planta nova.
 - **Pré-visualização:** a prop `systemStatus` do `OfficeView` (inclusive `null`) substitui a
   consulta; `preview.tsx` passa um status **fictício** (API, Banco de dados, Bots, Painel,
   Integrações degradado).
+
+## Andares
+
+Prédio com **térreo, 1º andar e laje** (terraço na cobertura), como num simulador de vida:
+botões de andar e personagens que sobem e descem pela escada de verdade, no mesmo visual e
+com o mesmo custo de desenho.
+
+### Contrato (`types.ts`, `contracts.ts`)
+
+- `FloorPlan.levels: LevelInfo[]` (`index`, `label`, `elevation`, `kind: 'floor' | 'roof'`) e
+  `FloorPlan.stairs: StairLink[]`. Ausentes = só o térreo; a planta real sempre traz os dois:
+  `Térreo` (0 m), `1º andar` (3,2 m) e `Laje` (6,4 m, `'roof'`). `LEVEL_H = 3.2` (pé-direito
+  3,0 + laje 0,2).
+- `level?: number` em `RoomSpec`, `WallSpec`, `FurnitureSpec`, `Spot` e `AgentPose` (ausente = 0).
+  O andar de móvel e spot é sempre o da sala (`roomId`).
+- Todos os andares usam o mesmo XZ e o mesmo `bounds` (o prédio é um bloco); jardim, rua,
+  calçada e o terraço do jardim existem só no térreo.
+- `StairLink { id, lower, upper, bottom, top, path }`: `bottom`/`top` são patamares andáveis na
+  NavGrid de cada andar; `path` vai de um ao outro em planta. Com 4+ pontos (a planta real:
+  `[bottom, início dos degraus, fim dos degraus, top]`, patamares a 0,3 m das pontas) o primeiro e
+  o último trechos são planos e a altura sobe linear só entre `path[1]` e `path[n-2]`, junto com
+  os degraus desenhados; com 2–3 pontos sobe ao longo do path inteiro.
+- Motor: `setLevel(i)`, `getLevel()`, `getLevels()`, `onLevelChange(level)`; mundo:
+  `setActiveLevel(i)`. `DecorSceneRef.level/elevation` = andar em vista na decoração.
+
+### Planta e escada
+
+- **Térreo:** como antes, sem Estúdio e Auditório (subiram). Ficam a Sala de servidores (faixa
+  norte) e a Sala de jogos (faixa sul), com `GAME_W = NOC_W = 7.5` para as duas faixas ganharem
+  a mesma largura. Núcleo da
+  escada dentro do Lounge & Café, encostado na parede externa norte: escada em U com duas pistas
+  de ~1,2 m (A ao sul, B junto à parede), ~6,2 m em planta. Móvel `stairs` (`variant: 0`) cobre
+  o núcleo inteiro (lance A + fechamento sob o B).
+- **Lance A** (térreo → 1º andar) sobe na pista A de oeste para leste; **lance B** (1º andar →
+  laje) sobe na pista B de leste para oeste e sai na casinha da escada.
+- **1º andar — "Eventos e conteúdo":** mesmas faixas e corredor no mesmo z do térreo. Norte:
+  Diretoria do CEO (`ceo`, oeste, logo acima da suíte do supervisor) + convivência + `studio`;
+  sul: convivência + `auditorium`. Convivência: a sobra de cada faixa vira **uma** sala (até
+  18 m) ou **duas** de tipos alternados (nunca duas vizinhas iguais), nomes sem número e sem
+  repetir no andar: leitura = "Espaço de leitura" / "Biblioteca" (`reading-1`, `reading-1-2`),
+  descompressão = "Área de descompressão" / "Sala de descanso" (`chill-1`, `chill-1-2`); a
+  faixa norte começa pela leitura, a sul pela descompressão. Sala larga recebe os conjuntos
+  (cantos de leitura com 2 poltronas, mesinha e luminária; sofá com pufes alternando com roda
+  de pufes e vaso) espalhados pela largura toda, e mais estantes no fundo e na parede lateral.
+  Coluna leste:
+  "Lounge do 1º andar" com café, sofás e o vão da escada (`stairwell-1`, sala `'stairwell'` sem
+  piso sobre o núcleo e o pé da escada a oeste dele, com o `stairs` do lance B dentro e um
+  guarda-corpo na borda sul, do lado do lounge; aberto só para o patamar `landing-1`, a leste). Ids das salas novas com sufixo `-1` (`corridor-1`, `lounge-1`,
+  `reading-1-2`...); a Diretoria mantém o id `ceo`.
+- **Laje:** sala `rooftop` (`outdoor`, piso `deck`) sobre a coluna leste, com a casinha da
+  escada (`stairHouse`) sobre o núcleo, guarda-corpo de vidro (`railing`, `size.w` =
+  comprimento) em todo o perímetro do deque, bar (`barCounter` + banquetas, lugares
+  `rooftopBar` em pé), conjuntos de sofá externo (`rooftopSeat`), guarda-sol com mesa,
+  floreiras e luzes de chão. O resto da laje continua sendo o telhado (placas solares,
+  condensadoras, nome pintado), fora do deque e não andável.
+- Sem elevador.
+
+### Navegação e simulação
+
+- `NavGrid.fromPlan(plan, cell, level)`: térreo como antes; acima dele a grade cobre só
+  `bounds` e só é andável dentro das salas do andar que não são vão de escada; paredes e móveis
+  bloqueantes do andar bloqueiam.
+- O engine monta `NavGrid.forLevels(plan)` (uma grade por andar) e passa o array à sim.
+- `OfficeSim` recebe `NavLike | NavLike[]` (índice = andar; uma só = só o térreo, chamada
+  antiga). Ir a outro andar é um passo `go` em pernas: caminho até o patamar do lance →
+  travessia (anda pela mão do lance a `0,45 m/s` para quem anda a 1,2 m/s, escala com o passo;
+  `floorY` segue os degraus e `level` troca na metade da altura) → caminho no andar seguinte.
+  Dois andares = dois lances.
+- Escada: quem sobe e quem desce usam lados opostos (0,2 m do eixo) e não se atravessam; dois
+  no mesmo sentido não começam juntos (o segundo espera 1,1 s no patamar). Ninguém para em cima
+  da escada: interrupção (reunião geral, saída, comando) deixa terminar o lance e o plano novo
+  começa no patamar.
+- Escolhas (café, banheiro, sofá, conversa, partidas, reunião, treinamento, recados, visitas ao
+  supervisor, reunião geral, kickoff) usam custo de viagem: metros até cada patamar + 2,6 × o
+  comprimento do lance + 5 por andar. No mesmo andar o número é a distância de sempre (o
+  comportamento de um andar só não muda). Encontros com gente de outro andar ganham tempo de
+  reunir proporcional à viagem; o supervisor segura a mesa mais tempo para visita de outro andar.
+- Laje: descanso solo em `rooftopSeat`/`rooftopBar` (bar em pé, com bebida e gole) e rodas de
+  conversa de 2 a 4 (`hangout`) nos conjuntos de assentos ou no balcão, com feed "X, Y e Z
+  conversando na laje"; de vez em quando, descanso nas salas de estar do 1º andar.
+- Avatar: `commandMove(id, x, z, sx, sz, level?)` (`level` = andar em vista no clique; ausente =
+  andar atual). Em outro andar ele vai pela escada e senta se o clique for perto de um assento
+  livre de lá; a câmera passa a segui-lo quando ele chega ao andar em vista. No teclado,
+  empurrar do patamar para dentro do lance sobe/desce sozinho.
+- `poses()` sempre traz `level` e `floorY`; `debugStairs()` diz quem está em qual lance (testes).
+- Uso medido na planta real (6×3): ~80–85% do tempo no térreo (as mesas ficam lá), 5–10% no 1º
+  andar, 2–7% na laje. A velocidade na escada é `STAIR_SPEED` em `sim.ts`.
+
+### Render e câmera
+
+- Um grupo por andar (`position.y = elevation`): piso (o vão fica vazado; a laje do andar de
+  cima tem espessura na borda), paredes, móveis mesclados por andar e rótulos. Andares acima
+  do em vista ficam escondidos; os de baixo aparecem só como casca. Personagens aparecem só no
+  andar em vista (nomes, balões e indicadores juntos); quem está num lance aparece nos dois
+  andares que ele liga (sobe à vista até o patamar e surge pelo vão), em vez de sumir na
+  metade, onde o `level` da pose troca.
+- Câmera no plano do andar em vista (alvo, pan, clique no piso); trocar de andar anima o alvo
+  em y. Pacotes de recado em voo somem na troca (ligavam pontas do andar anterior). Seguir
+  alguém troca o andar quando a pessoa passa da metade do lance; `focusAgent`/`focusRoom` de
+  outro andar trocam o andar. Reunião geral e treinamento não trocam sozinhos.
+
+### UI
+
+- Barra: seletor segmentado "Térreo · 1º andar · Laje" (só os andares existentes, mesmo estilo
+  dos botões, com dica). **PageUp/PageDown** sobem/descem um andar (fora de campos de texto e
+  sem Ctrl/Cmd/Alt, que trocam a aba do navegador). O estado segue o motor
+  (`onLevelChange`, relido a cada montagem).
+- O botão de telhado equivale a "Laje": ligar põe a laje em vista, desligar volta ao andar de
+  antes; aceso quando a laje está em vista.
+- "Reunião geral" leva a vista ao térreo (a sala de reunião fica lá). Controlar o avatar leva a
+  vista ao andar onde ele está (o CEO começa na Diretoria, no 1º andar) e a câmera passa a segui-lo.
+- Feed e inspetor continuam globais; clicar num colaborador de outro andar troca o andar.
+
+### Decoração por andar (`decor.ts`, `decor-controller.ts`)
+
+- Só o andar em vista é editável: pick ignora móveis de outros andares, arrastar e posicionar
+  usam o plano `y = elevation` e a sala de destino é a do andar. Trocar de andar no meio de um
+  arraste o cancela; posicionando, o fantasma recomeça no andar novo (o motor só atualiza
+  `DecorSceneRef.level/elevation`; quem cancela é o controller). A lista de salas do
+  painel e `decorRooms()` trazem só as do andar em vista (sem corredor nem vão da escada).
+- Funções com andar: `roomAt(plan, x, z, level = 0)` (o vão vence a sala em volta; jardim só
+  no térreo), `makeAddedSpec(..., level = 0)`, `roomInfos(plan, level?)`; `checkPlacement`,
+  `toPlacement`, `spotsForFurniture` e `applyDecor` usam o andar do móvel. Colisões, portas,
+  cadeiras e pontos de uso contam só no mesmo andar; o approach é procurado só entre móveis e
+  paredes do andar, com o vão como obstáculo.
+- Novos motivos: "No vão da escada" (centro ou pegada sobre o vão; vale também para tapete),
+  "Bloqueia a escada" (pegada a menos de 0,4 m + folga de navegação do patamar de um lance),
+  "Só em área externa", "Fora do deque" (laje fora do deque), "Fora do prédio" (acima do
+  térreo, fora das salas); peça presa ou ponto de uso que cairia no vão também é recusado.
+- Travas: `stairs`, `stairHouse` e o que fica no vão: "A escada é fixa"; `railing`: "O
+  guarda-corpo é fixo". Nem o JSON salvo move ou remove esses itens.
+- Catálogo "Externo" (antigo "Jardim"): + Guarda-sol (`parasol`), Floreira (`planter`) e Balcão
+  de bar (`barCounter`), só em área externa (jardim, terraço e laje). Rótulos: Escada, Casinha
+  da escada, Guarda-corpo.
+- Na laje, assentos de descanso adicionados (sofá, sofá externo, banco, poltrona, pufe,
+  banqueta, cadeira de refeição) viram `rooftopSeat`; o balcão de bar ganha os mesmos três
+  `rooftopBar` em pé do bar gerado (em outra área externa ele é decorativo).
+- Overrides não guardam andar: o andar vem da sala gravada (ids únicos entre andares). Entrada
+  `moved` que aponta para sala de outro andar ou para o vão é ignorada (nada troca de andar);
+  `added` no vão também.
+- "Fecha o caminho da escada": a escada é o único acesso aos andares de cima, então um móvel
+  bloqueante não pode isolar um patamar. Quem chega (pela entrada no térreo, pelo lance de baixo
+  nos outros andares) continua alcançando os outros patamares e, acima do térreo, todos os
+  lugares do andar que alcançava sem o móvel (no térreo só a escada conta; o resto segue as
+  regras de antes). Pega o bolsão da laje entre a casinha e o guarda-corpo e as passagens do
+  1º andar. Custa uma inundação da grade do andar (`NavGrid.lostWith`; o `checkPlacement`
+  inteiro fica em ~0,2 ms) e a grade sem o móvel fica em cache enquanto a planta e o móvel não
+  mudam.
+- `unreachableSpots`: a busca parte da entrada no térreo e, nos outros andares, dos patamares
+  alcançados pelos lances; um móvel que fecha o caminho até a escada deixa o andar de cima
+  inteiro apontado.
+
+### Limites
+
+- Sem elevador; a escada é a única ligação entre andares e não é editável.
+- Layouts salvos: na entrada dos andares havia 0 em produção. Estúdio e Auditório mudaram de
+  andar mantendo os ids; decoração salva nelas segue a sala. Na entrada das suítes também havia
+  0: a Diretoria (`ceo`) foi para o 1º andar e a sala `coo` virou a suíte do supervisor no lugar
+  dela (uma decoração salva para a `ceo` antiga cairia no 1º andar, para a `coo` antiga na suíte).
+
+## Suítes executivas e reunião geral
+
+### Suítes (layout.ts: `furnishSuite`)
+
+- **Térreo:** a antiga Diretoria (faixa norte, ponta oeste, `CEO_ROOM_W` = 10,5 m, pintura verde
+  Thribus, piso madeira escura, área da mesa, sala de reunião privativa com TV e cabeceira,
+  sofá, divisória de vidro com porta, janelas) fica no mesmo lugar e com a mesma mobília, mas é
+  do **primeiro supervisor** (ordem da entrada; em produção o COO): sala `coo` (kind `'coo'`,
+  rótulo = setor dele ou "Supervisão"), mesa executiva com `agentId` dele, lugar `cooDesk`,
+  placa com o nome dele, cabeceira da mesa privativa dele (grupo `coo-meeting`), divisória
+  `coo-partition`. `roomBySector[setor do supervisor] = 'coo'`, então a sim e o foco por setor
+  continuam indo para lá. Quem é chamado pelo supervisor ou escala um erro vai até a suíte
+  (lugar de visita em frente à mesa; lotado, a mesa de reunião privativa: numa sala de uma mesa
+  só todo lugar de visita é dela).
+- **Sala da equipe (`coo-team`):** a antiga sala do COO (`furnishCoo`: baias com cadeiras de
+  visita + ilhas) só existe se houver mais gente da supervisão (outros supervisores ou colegas
+  de setor do supervisor), logo depois da suíte, com divisória de vidro entre as duas e rótulo
+  "Equipe de {setor}". Em produção o supervisor está sozinho: a sala não existe.
+- **1º andar:** a Diretoria do CEO (`ceo`, kind `'ceo'`, "Diretoria", `level: 1`) é a cópia
+  exata da suíte, no mesmo retângulo (logo acima): mesa do CEO com ultrawide curvo branco, Mac
+  mini, teclado e mouse pretos, placa "{CEO} · CEO", cabeceira da mesa privativa com `agentId`
+  `CEO_ID` (grupo `ceo-meeting`), divisória `ceo-partition` (`level: 1`), janelas na fachada.
+  As salas do 1º andar a leste dela se ajustam (convivência, estúdio).
+- **Casos:** CEO + supervisor = as duas suítes; só CEO = só a Diretoria (térreo sem suíte);
+  só supervisor = só a suíte (1º andar sem Diretoria); nenhum = nenhuma.
+- **CEO na simulação:** começa na mesa da Diretoria (1º andar). Reunião geral e controle do
+  avatar funcionam pela escada (controlar o avatar leva a vista ao andar dele).
+
+### Largura fixa e igualação das faixas
+
+- A suíte nunca alarga (antes a sobra da faixa norte esticava a Diretoria). Faixa norte menor:
+  "Espaço colaborativo" com a sobra (>= 5 m; sem suíte, um nicho a partir de 1,6 m, como antes);
+  sobra menor que 5 m com a suíte: espaço colaborativo de 5 m e a recepção absorve a diferença.
+  Faixa sul menor: recepção (< 5 m) ou espaço colaborativo (>= 5 m), como antes. Setor nunca infla.
+- A distribuição dos setores pelas faixas usa as larguras da planta antiga (Diretoria 5,5 + sala
+  do COO no norte, reunião 7 no sul): nenhum setor troca de lado do corredor.
+- Térreo, faixa norte | faixa sul (sem NOC e jogos), produção → agora (`layout.test.ts`):
+
+| Composição | Produção | Agora |
+|---|---|---|
+| realista (19 + CEO) | ceo 10,5 · coo 5 · tec 8,3 · cliente 6,2 · suporte 5 \| recepção 9,4 · receita 6,2 · gov 3,8 · mkt 5 · reunião 7 · banheiros 3,6 | coo 10,5 · tec 8,3 · cliente 6,2 · suporte 5 · colaborativo 6,4 \| recepção 6 · receita 6,2 · gov 3,8 · mkt 5 · reunião 11,8 · banheiros 3,6 |
+| tipo produção (19 + CEO) | ceo 10,5 · coo 5 · t 8,3 · s 5 · j 3,8 · m 5 \| recepção 6 · r 6,2 · c 6,2 · colaborativo 8,6 · reunião 7 · banheiros 3,6 | coo 10,5 · t 8,3 · s 5 · j 3,8 · m 5 · colaborativo 5 \| recepção 9,8 · r 6,2 · c 6,2 · reunião 11,8 · banheiros 3,6 |
+| grande (36 + CEO) | ceo 10,5 · coo 7,1 · 6 setores \| recepção 6 · 5 setores · colaborativo 7,2 · reunião 7 · banheiros 3,6 | coo 10,5 · coo-team 5 · 6 setores · colaborativo 5 \| recepção 6,5 · 5 setores · reunião 16,6 · banheiros 3,6 |
+| borda (2 supervisores) | ceo 10,5 · coo 11,9 · geral 5 \| recepção 6 · x 5 · colaborativo 5,8 · reunião 7 · banheiros 3,6 | coo 10,5 · coo-team 9,3 · geral 5 \| recepção 9,2 · x 5 · reunião 7 · banheiros 3,6 |
+| só CEO | ceo 10,5 · colaborativo 6,1 \| … | colaborativo 16,6 \| … (Diretoria no 1º andar) |
+| uma pessoa + CEO | ceo 11,6 · s1 5 \| … | s1 5 · colaborativo 11,6 \| … |
+| vazia, sem CEO | — | iguais à produção |
+
+  No tipo produção (supervisor sozinho, 18 colaboradores + supervisor) o prédio fica com a mesma
+  largura e a suíte no mesmo retângulo exato da Diretoria de produção; na realista o prédio
+  alarga 1,4 m (reunião maior) e a suíte continua na ponta oeste com 10,5 × 7.
+
+### Reunião geral (`furnishMeeting`)
+
+- Uma cadeira executiva (`execChair`) por colaborador do escritório (todos os não humanos,
+  supervisores incluídos) nas duas laterais da mesa (`meetingSeats(n)` = n entre 8 e 32; ímpar =
+  um lado com uma a menos, vaga na ponta leste, a mais longe da cabeceira), passo 0,8 m, presas à mesa (`attachedTo`),
+  mais a cadeira executiva do CEO na cabeceira oeste (esquerda na vista padrão, grupo
+  `MEETING_HEAD_GROUP` = `'meeting-head'`, `agentId` `CEO_ID`; sem CEO, lugar livre). Todos os
+  lugares são `meeting`; `meetingHost` (quem apresenta num kickoff) fica em pé ao lado do telão,
+  do lado do corredor, longe da cabeceira e da porta (que fica na ponta leste).
+- A sala cresce em largura para caber a mesa: `meetingRoomWidth(seats)` = folga de 1,14 m da
+  parede à cabeceira + 0,5 + mesa (`max(3,6, lado × 0,8 + 0,4)`) + 1,64 m até a parede do telão
+  (mínimo 7 m, a sala de antes). 19 pessoas: 10 + 9, mesa 8,4 m, sala 11,8 m; 32+: mesa 13,2,
+  sala 16,6. A reunião entra na igualação das faixas como qualquer sala.
+- **Telão:** `tvScreen` na parede **oeste, atrás da cabeceira do CEO**, olhando para a mesa, com
+  `size` = `meetingTvSize(parede)`: largura = parede livre − 1,2 m (5,65 m na parede de 7 m),
+  base `MEETING_TV_BOTTOM` = 0,95 m (acima do encosto da cadeira da cabeceira, que fica na frente)
+  e topo 0,1 m abaixo da parede interna de 2,5 m (altura 1,45 m). Motivo: é a parede do fundo na
+  vista padrão (câmera a sudeste), então a tela fica de frente para a câmera com o CEO na frente
+  dela (vídeos gravados da vista padrão). No modo "Corte" a câmera diagonal corta *todas* as
+  paredes internas e esconde os itens presos a elas; por isso o telão (`isVideoWall`: TV com
+  `size.h` maior que a padrão) não é "item da parede" no world: tem montantes e trilho até o piso,
+  rentes à parede, e continua de pé e à vista com a parede no corte (como a parede-logo da
+  recepção). O construtor de TV (`furniture.ts`) usa `size` (ou o padrão de `FURNITURE_SIZES`);
+  a base é `tvMount(h)` (padrão 0,85; telão com o topo em `TV_TOP_MAX` = 2,4 m) e a textura é
+  pedida na proporção da tela (`tex.tvScreen(título, aspect)` desenha a marca numa tela mais
+  larga, sem esticar; até ~7:1). Na decoração continua preso na parede.
+- Quadro branco na parede leste, de frente para a mesa (item de parede comum: some no corte).
+- **Simulação:** reunião geral põe todo mundo sentado enquanto houver cadeira (CEO na cabeceira;
+  anfitrião sem cadeira própria na cabeceira livre; os demais nas livres mais perto da
+  cabeceira; só depois em pé); reunião menor (kickoff) usa os lugares mais perto da cabeceira.
+- **Decoração:** a mesa da reunião geral move (leva as cadeiras e os lugares) mas não sai ("Mesa
+  da reunião geral: dá para mover, não remover"); cadeiras "Acompanha a mesa"; cadeira executiva
+  adicionada na sala de reunião vira lugar `meeting`.
 
 ## Pré-visualização local
 

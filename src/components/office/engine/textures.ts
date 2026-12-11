@@ -1286,8 +1286,10 @@ export function createTextureKit(): TextureKit {
       const s = seed >>> 0;
       return make(`whiteboard|${s}`, 1024, 576, drawWhiteboard(s));
     },
-    tvScreen(title) {
-      return make(`tv|${title}`, 1024, 576, drawTv(title), { text: true });
+    tvScreen(title, aspect) {
+      // Mesma altura (576 px); a largura acompanha a proporção da tela (até 4096 px, ~7:1).
+      const w = aspect !== undefined && Number.isFinite(aspect) && aspect > 16 / 9 ? Math.min(4096, Math.round(576 * aspect)) : 1024;
+      return make(w === 1024 ? `tv|${title}` : `tv|${title}|${w}`, w, 576, drawTv(title), { text: true });
     },
     monitorScreen(kind, accent) {
       const a = safeHex(accent);

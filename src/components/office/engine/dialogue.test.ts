@@ -4,6 +4,8 @@ import {
   GAME_LINES,
   GENERIC_THREADS,
   POOL_LINES,
+  ROOFTOP_LINES,
+  ROOFTOP_THREADS,
   SERVER_LINES,
   SOLO_LINES,
   STUDIO_LINES,
@@ -45,6 +47,7 @@ const persona = (name: string, topic: SectorTopic): Persona => ({ id: name.toLow
 const allThreads = (): string[][] => [
   ...GENERIC_THREADS.map((t) => [...t]),
   ...TOPICS.flatMap((k) => TOPIC_THREADS[k].map((t) => [...t])),
+  ...ROOFTOP_THREADS.map((t) => [...t]),
 ];
 
 const workLines = (): string[] => [
@@ -105,6 +108,7 @@ describe('banco de conversas', () => {
     }
     for (const p of PLACES) for (const s of SOLO_LINES[p]) expect(s.length, s).toBeLessThanOrEqual(72);
     for (const k of TOPICS) for (const s of DESK_TOPIC_LINES[k]) expect(s.length, s).toBeLessThanOrEqual(72);
+    for (const s of ROOFTOP_LINES) expect(s.length, s).toBeLessThanOrEqual(72);
   });
 
   it('nenhuma string com emoji', () => {
@@ -112,6 +116,7 @@ describe('banco de conversas', () => {
       ...allThreads().flat(),
       ...PLACES.flatMap((p) => [...SOLO_LINES[p]]),
       ...TOPICS.flatMap((k) => [...DESK_TOPIC_LINES[k]]),
+      ...ROOFTOP_LINES,
       ...workLines(),
     ];
     for (const s of all) expect(EMOJI.test(s), s).toBe(false);
@@ -412,5 +417,67 @@ describe('falas das salas novas', () => {
       ];
     };
     expect(run(21)).toEqual(run(21));
+  });
+});
+
+describe('falas da laje', () => {
+  const ana = persona('Zuleica Souza', 'tech');
+  const beto = persona('Xavier Lima', 'revenue');
+  const roofFirst = new Set(ROOFTOP_THREADS.map((t) => t[0].replace(/\{b\}/g, 'Xavier')));
+
+  it('banco com volume mínimo, só PT-BR sem placeholder solto e sem nome de colaborador fixo', () => {
+    expect(ROOFTOP_LINES.length).toBeGreaterThanOrEqual(6);
+    expect(ROOFTOP_THREADS.length).toBeGreaterThanOrEqual(6);
+    for (const s of [...ROOFTOP_LINES, ...ROOFTOP_THREADS.flat()]) {
+      expect(s, s).not.toMatch(/null|undefined/);
+      expect(s, s).not.toMatch(/Bukowiski|Atena|Ogilvy/);
+    }
+    for (const s of ROOFTOP_LINES) expect(s, s).not.toMatch(/[{}]/);
+  });
+
+  it('rooftopLine: null em ~35% das vezes; o resto vem do banco da laje', () => {
+    const rng = mulberry32(17);
+    const bank = new Set(ROOFTOP_LINES);
+    let nulls = 0;
+    const N = 3000;
+    for (let i = 0; i < N; i++) {
+      const s = dialogue.rooftopLine(rng);
+      if (s === null) nulls++;
+      else expect(bank.has(s), s).toBe(true);
+    }
+    expect(nulls / N).toBeGreaterThan(0.3);
+    expect(nulls / N).toBeLessThan(0.4);
+  });
+
+  it('rooftopTalk: falas alternadas com nomes trocados; ~40% assunto da laje, resto papo normal', () => {
+    const rng = mulberry32(29);
+    let roof = 0;
+    const N = 3000;
+    for (let i = 0; i < N; i++) {
+      const lines = dialogue.rooftopTalk(ana, beto, rng);
+      expect(lines.length).toBeGreaterThanOrEqual(3);
+      expect(lines.length).toBeLessThanOrEqual(6);
+      lines.forEach((l, j) => {
+        expect(l.speaker).toBe(j % 2);
+        expect(l.text).not.toMatch(/[{}]/);
+        expect(l.text.length, l.text).toBeLessThanOrEqual(72);
+      });
+      for (const l of lines) {
+        if (l.text.includes('Zuleica')) expect(l.speaker).toBe(1);
+        if (l.text.includes('Xavier')) expect(l.speaker).toBe(0);
+      }
+      if (roofFirst.has(lines[0].text)) roof++;
+    }
+    expect(roof / N).toBeGreaterThan(0.34);
+    expect(roof / N).toBeLessThan(0.46);
+  });
+
+  it('é determinístico com rng semeado', () => {
+    const run = (seed: number) => {
+      const rng = mulberry32(seed);
+      return Array.from({ length: 12 }, () => [dialogue.rooftopLine(rng), dialogue.rooftopTalk(ana, beto, rng)]);
+    };
+    expect(run(31)).toEqual(run(31));
+    expect(run(31)).not.toEqual(run(32));
   });
 });

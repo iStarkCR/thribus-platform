@@ -113,6 +113,12 @@ const LABELS: Record<FurnitureType, string> = {
   consoleStand: 'Videogame',
   dartboard: 'Alvo de dardos',
   microwave: 'Micro-ondas',
+  stairs: 'Escada',
+  stairHouse: 'Casinha da escada',
+  railing: 'Guarda-corpo',
+  barCounter: 'Balcão de bar',
+  parasol: 'Guarda-sol',
+  planter: 'Floreira',
 };
 
 function category(id: CatalogCategory['id'], label: string, types: FurnitureType[]): CatalogCategory {
@@ -126,7 +132,8 @@ export const DECOR_CATALOG: readonly CatalogCategory[] = [
   category('kitchen', 'Copa', ['coffeeMachine', 'waterCooler', 'fridge', 'kitchenCounter', 'diningTable', 'diningChair', 'barStool']),
   category('leisure', 'Lazer e estúdio', ['poolTable', 'arcadeCabinet', 'consoleStand', 'ringLight', 'studioCamera', 'podcastTable', 'auditoriumSeat']),
   category('plants', 'Plantas e luz', ['plantLarge', 'plantSmall', 'plantHanging', 'pendantLamp']),
-  category('garden', 'Jardim', ['tree', 'bush', 'rock', 'bench', 'outdoorSofa', 'groundLight']),
+  // Área externa: jardim, terraço e laje (guarda-sol, floreira e balcão só entram em área externa).
+  category('garden', 'Externo', ['tree', 'bush', 'rock', 'bench', 'outdoorSofa', 'groundLight', 'parasol', 'planter', 'barCounter']),
 ];
 
 const USER_PREFIX = 'user:';
@@ -170,12 +177,21 @@ const INDOOR_ONLY: ReadonlySet<FurnitureType> = new Set<FurnitureType>([
   'dartboard',
   'microwave',
 ]);
+/** Só em área externa (jardim, terraço, laje). */
+const OUTDOOR_ONLY: ReadonlySet<FurnitureType> = new Set<FurnitureType>(['parasol', 'planter', 'barCounter']);
+/** Escada e casinha da escada: a ligação entre os andares depende delas. */
+const STAIR_TYPES: ReadonlySet<FurnitureType> = new Set<FurnitureType>(['stairs', 'stairHouse']);
 /** Cadeiras soltas (não bloqueiam a navegação): um móvel bloqueante não pode ficar em cima delas. */
 const CHAIR_TYPES: ReadonlySet<FurnitureType> = new Set<FurnitureType>(['deskChair', 'execChair', 'meetingChair', 'diningChair', 'barStool', 'auditoriumSeat']);
+/** Assentos de descanso: na laje viram lugar da laje (a simulação escolhe a laje por esse tipo). */
+const REST_SEATS: ReadonlySet<SpotKind> = new Set<SpotKind>(['sofa', 'armchair', 'beanbag', 'outdoorSeat', 'counter']);
 /** Rótulo dos spots sem móvel dono. */
 const LOOSE_SPOT_LABELS: Partial<Record<SpotKind, string>> = { standTalk: 'ponto de conversa', window: 'lugar da janela' };
 /** Folga de cada lado do vão de porta/aberto. */
 const DOOR_CLEAR = 0.7;
+/** Meia largura da área livre em volta do patamar de cada lance (StairLink.bottom/top). */
+const LANDING_CLEAR = 0.4;
+const NAV_CELL = 0.25;
 /** Mesma folga que a grade de navegação dá aos móveis (nav.ts): a passagem continua andável. */
 const NAV_PAD = 0.1;
 /**
@@ -348,20 +364,52 @@ function inRect(r: Rect, x: number, z: number): boolean {
   return x >= r.x && x <= r.x + r.w && z >= r.z && z <= r.z + r.d;
 }
 
+/** Andar de sala, parede, móvel ou spot (ausente = térreo). */
+export function levelOf(item: { level?: number }): number {
+  return item.level ?? 0;
+}
+
+function onLevel<T extends { level?: number }>(list: readonly T[], level: number): T[] {
+  return list.filter((item) => levelOf(item) === level);
+}
+
+/** Vãos da escada do andar (salas sem piso). */
+function wellsOn(plan: FloorPlan, level: number): RoomSpec[] {
+  return plan.rooms.filter((r) => r.kind === 'stairwell' && levelOf(r) === level);
+}
+
+function inWell(wells: readonly RoomSpec[], x: number, z: number): boolean {
+  return wells.some((r) => inRect(r.rect, x, z));
+}
+
+/**
+ * Busca de approach do andar: só móveis e paredes dele, e o vão da escada entra como obstáculo
+ * (do lado do patamar ele não tem guarda-corpo, e a busca acharia um ponto no ar).
+ */
+function levelSolver(plan: FloorPlan, furniture: readonly FurnitureSpec[], level: number): ApproachSolver {
+  const voids = wellsOn(plan, level).map(
+    (r): FurnitureSpec => ({ id: `void:${r.id}`, type: 'stairs', x: r.rect.x + r.rect.w / 2, z: r.rect.z + r.rect.d / 2, rot: 0, roomId: r.id, footprint: { w: r.rect.w, d: r.rect.d } }),
+  );
+  return approachSolver([...onLevel(furniture, level), ...voids], onLevel(plan.walls, level));
+}
+
 /** Referencial de uma posição salva: origem de dx/dz, retângulo que contém o centro e a sala gravada no móvel. */
 interface Anchor {
   x: number;
   z: number;
   rect: Rect;
   roomId: string;
+  level: number;
+  /** Vão da escada: nada fica gravado nele (não tem piso). */
+  void: boolean;
 }
 
 function anchorFor(plan: FloorPlan, roomId: string): Anchor | undefined {
   const { site, bounds } = plan;
-  if (roomId === 'site') return { x: site.x, z: site.z, rect: site, roomId: 'site' };
-  if (roomId === SITE_EAST) return { x: bounds.x + bounds.w, z: site.z, rect: site, roomId: 'site' };
+  if (roomId === 'site') return { x: site.x, z: site.z, rect: site, roomId: 'site', level: 0, void: false };
+  if (roomId === SITE_EAST) return { x: bounds.x + bounds.w, z: site.z, rect: site, roomId: 'site', level: 0, void: false };
   const r = plan.rooms.find((room) => room.id === roomId);
-  return r ? { x: r.rect.x, z: r.rect.z, rect: r.rect, roomId } : undefined;
+  return r ? { x: r.rect.x, z: r.rect.z, rect: r.rect, roomId, level: levelOf(r), void: r.kind === 'stairwell' } : undefined;
 }
 
 /**
@@ -388,7 +436,7 @@ function regionFor(plan: FloorPlan, roomId: string, x: number, z: number): Rect 
 function homeOf(plan: FloorPlan, spec: FurnitureSpec, room: RoomSpec | 'site'): RoomSpec | 'site' {
   if (room === 'site') return room;
   const own = plan.rooms.find((r) => r.id === spec.roomId);
-  return own && inRect(own.rect, spec.x, spec.z) ? own : room;
+  return own && levelOf(own) === levelOf(spec) && inRect(own.rect, spec.x, spec.z) ? own : room;
 }
 
 function inHome(plan: FloorPlan, home: RoomSpec | 'site', x: number, z: number): boolean {
@@ -532,8 +580,9 @@ function lowerLabel(type: FurnitureType): string {
 
 /**
  * Aplica overrides sobre a planta gerada SEM mutar a entrada. Entradas obsoletas
- * (id inexistente, tipo diferente, sala sumiu, tipo desconhecido) são ignoradas.
- * Peças presas (attachedTo) e spots (furnitureId) acompanham o móvel movido/removido.
+ * (id inexistente, tipo diferente, sala sumiu, tipo desconhecido, sala de outro andar,
+ * vão da escada) são ignoradas. Peças presas (attachedTo) e spots (furnitureId) acompanham
+ * o móvel movido/removido; nada troca de andar (o andar vem da sala gravada).
  */
 export function applyDecor(base: FloorPlan, ov: DecorOverrides | null | undefined): FloorPlan {
   if (!ov || isDecorEmpty(ov)) return base;
@@ -569,7 +618,7 @@ export function applyDecor(base: FloorPlan, ov: DecorOverrides | null | undefine
     const f = furniture[i];
     if (f.type !== pl.type || !isNum(pl.dx) || !isNum(pl.dz) || !isNum(pl.rot) || !decorLock(base, f).movable) continue;
     const anchor = anchorFor(base, pl.roomId);
-    if (!anchor) continue;
+    if (!anchor || anchor.void || anchor.level !== levelOf(f)) continue;
     const rot = normRot(pl.rot);
     const [nx, nz] = clampInto(anchor.rect, f.type, f.size, rot, anchor.x + pl.dx, anchor.z + pl.dz);
     const x = r4(nx);
@@ -578,6 +627,18 @@ export function applyDecor(base: FloorPlan, ov: DecorOverrides | null | undefine
     if (anchor.roomId === 'site' && roomAt(base, x, z) !== 'site') continue;
     const roomId = anchor.roomId;
     const move = rigid(f.x, f.z, f.rot, x, z, rot);
+    // Peça presa que sairia da sala (ex.: mesa da reunião geral que cresceu com o time depois
+    // de movida): a entrada fica obsoleta e o conjunto volta à pose gerada.
+    const r = anchor.rect;
+    const outside = furniture.some((a) => {
+      if (a.attachedTo !== f.id) return false;
+      const [ax, az] = move.point(a.x, a.z);
+      // Meia medida da peça (girada ou não, o lado menor basta para não entrar na parede).
+      const sz = FURNITURE_SIZES[a.type];
+      const m = Math.min(sz.w, sz.d) / 2;
+      return ax < r.x + m || ax > r.x + r.w - m || az < r.z + m || az > r.z + r.d - m;
+    });
+    if (outside) continue;
     furniture[i] = { ...f, x, z, rot, roomId };
     const owners = new Set([f.id]);
     furniture.forEach((a, k) => {
@@ -606,11 +667,11 @@ export function applyDecor(base: FloorPlan, ov: DecorOverrides | null | undefine
   for (const a of ov.added) {
     if (!isType(a.type) || !a.id.startsWith(USER_PREFIX) || ids.has(a.id) || !isNum(a.dx) || !isNum(a.dz) || !isNum(a.rot)) continue;
     const anchor = anchorFor(base, a.roomId);
-    if (!anchor) continue;
+    if (!anchor || anchor.void) continue;
     const rot = normRot(a.rot);
     const [x, z] = clampInto(anchor.rect, a.type, undefined, rot, anchor.x + a.dx, anchor.z + a.dz);
     if (anchor.roomId === 'site' && roomAt(base, x, z) !== 'site') continue;
-    const spec = makeAddedSpec(roomsPlan, a.type, a.id, x, z, rot);
+    const spec = makeAddedSpec(roomsPlan, a.type, a.id, x, z, rot, anchor.level);
     // A sala salva manda (o centro pode cair na divisa entre duas salas).
     spec.roomId = anchor.roomId;
     if (a.color && HEX.test(a.color)) spec.color = a.color;
@@ -623,10 +684,20 @@ export function applyDecor(base: FloorPlan, ov: DecorOverrides | null | undefine
   const plan: FloorPlan = { ...base, rooms, furniture, spots };
   if (movedSpots.size === 0 && added.length === 0) return plan;
 
-  const solver = approachSolver(furniture, base.walls);
+  // Um solver por andar: o approach só esbarra em móveis e paredes do próprio andar.
+  const solvers = new Map<number, ApproachSolver>();
+  const solverAt = (level: number): ApproachSolver => {
+    let solver = solvers.get(level);
+    if (!solver) {
+      solver = levelSolver(base, furniture, level);
+      solvers.set(level, solver);
+    }
+    return solver;
+  };
   // Aproximação rígida que caiu em móvel/parede/fora da sala: refaz a busca a partir da mesma direção.
   plan.spots = spots.map((s) => {
     if (!movedSpots.has(s.id) || !s.approach) return s;
+    const solver = solverAt(levelOf(s));
     const region = regionFor(base, s.roomId, s.x, s.z);
     const [ax, az] = s.approach;
     if (solver.clear(region, ax, az)) return s;
@@ -635,7 +706,7 @@ export function applyDecor(base: FloorPlan, ov: DecorOverrides | null | undefine
     const found = solver.find(s, pref, region);
     return found ? { ...s, approach: found } : s;
   });
-  for (const spec of added) plan.spots.push(...spotsWith(plan, spec, solver));
+  for (const spec of added) plan.spots.push(...spotsWith(plan, spec, solverAt(levelOf(spec))));
   return plan;
 }
 
@@ -643,15 +714,30 @@ export function furnitureLabel(type: FurnitureType): string {
   return LABELS[type] ?? type;
 }
 
-/** Sala que contém o ponto; 'site' = jardim (dentro de plan.site, fora das salas); null = fora do terreno. */
-export function roomAt(plan: FloorPlan, x: number, z: number): RoomSpec | 'site' | null {
-  for (const r of plan.rooms) if (inRect(r.rect, x, z)) return r;
-  return inRect(plan.site, x, z) ? 'site' : null;
+/**
+ * Sala do andar `level` que contém o ponto; 'site' = jardim (só no térreo: dentro de plan.site,
+ * fora das salas); null = fora do terreno ou, acima do térreo, fora das salas do andar (laje
+ * fora do deque, fora do prédio). O vão da escada vence a sala em volta.
+ */
+export function roomAt(plan: FloorPlan, x: number, z: number, level = 0): RoomSpec | 'site' | null {
+  let hit: RoomSpec | null = null;
+  for (const r of plan.rooms) {
+    if (levelOf(r) !== level || !inRect(r.rect, x, z)) continue;
+    if (r.kind === 'stairwell') return r;
+    hit ??= r;
+  }
+  if (hit) return hit;
+  return level === 0 && inRect(plan.site, x, z) ? 'site' : null;
 }
 
 /** O que dá para fazer com o móvel. `nameOf` resolve o nome do dono de mesas. */
 export function decorLock(plan: FloorPlan, spec: FurnitureSpec, nameOf?: (agentId: string) => string): DecorLock {
   if (FURNITURE_SIZES[spec.type].wall) return { movable: false, removable: false, reason: 'Preso na parede' };
+  // Escada, casinha e o que fica no vão: a ligação entre os andares (e a navegação) depende deles.
+  if (STAIR_TYPES.has(spec.type) || plan.rooms.some((r) => r.id === spec.roomId && r.kind === 'stairwell')) {
+    return { movable: false, removable: false, reason: 'A escada é fixa' };
+  }
+  if (spec.type === 'railing') return { movable: false, removable: false, reason: 'O guarda-corpo é fixo' };
   // Sem a peça dona (planta antiga/inconsistente) a cadeira vira um móvel comum.
   if (spec.attachedTo && plan.furniture.some((f) => f.id === spec.attachedTo)) {
     return { movable: false, removable: false, reason: spec.type === 'microwave' ? 'Fica em cima da bancada' : 'Acompanha a mesa' };
@@ -662,6 +748,10 @@ export function decorLock(plan: FloorPlan, spec: FurnitureSpec, nameOf?: (agentI
   }
   if (spec.type === 'toiletStall' || spec.type === 'sinkCounter') return { movable: true, removable: false, reason: 'Banheiro precisa dele' };
   if (spec.type === 'stage') return { movable: true, removable: false, reason: 'Palco do auditório: dá para mover, não remover' };
+  // A mesa da reunião geral leva as cadeiras de todo o time (lugares da reunião e da reunião geral).
+  if (spec.type === 'meetingTable' && plan.rooms.some((r) => r.id === spec.roomId && r.kind === 'meeting') && plan.furniture.some((f) => f.attachedTo === spec.id)) {
+    return { movable: true, removable: false, reason: 'Mesa da reunião geral: dá para mover, não remover' };
+  }
   return { movable: true, removable: true };
 }
 
@@ -681,10 +771,14 @@ export function snapXZ(x: number, z: number, fine = false, origin?: Vec2): Vec2 
  * obstáculo (o próprio móvel e os presos a ele).
  */
 export function checkPlacement(plan: FloorPlan, spec: FurnitureSpec, ignore: ReadonlySet<string>): string | null {
-  const room = roomAt(plan, spec.x, spec.z);
-  if (room === null) return 'Fora do terreno';
+  const level = levelOf(spec);
+  const room = roomAt(plan, spec.x, spec.z, level);
+  if (room === null) return outsideReason(plan, level);
+  if (room !== 'site' && room.kind === 'stairwell') return 'No vão da escada';
   if (room === 'site' && INDOOR_ONLY.has(spec.type)) return 'Esse móvel é de área interna';
   if (room !== 'site' && GARDEN_ONLY.has(spec.type)) return 'Só no jardim';
+  if (room !== 'site' && !room.outdoor && OUTDOOR_ONLY.has(spec.type)) return 'Só em área externa';
+  if (overVoid(plan, spec, level)) return 'No vão da escada';
 
   const fp = blockingFootprint(spec.type, spec.size);
   const blocked = fp ? checkFootprint(plan, spec, fp, ignore, room) : null;
@@ -699,13 +793,47 @@ export function checkPlacement(plan: FloorPlan, spec: FurnitureSpec, ignore: Rea
   return checkLinked(plan, spec, ignore, home);
 }
 
+/** Motivo para um ponto fora de toda sala do andar. */
+function outsideReason(plan: FloorPlan, level: number): string {
+  if (level === 0) return 'Fora do terreno';
+  return plan.levels?.find((l) => l.index === level)?.kind === 'roof' ? 'Fora do deque' : 'Fora do prédio';
+}
+
+function rectBox(r: Rect): Box {
+  return { x: r.x + r.w / 2, z: r.z + r.d / 2, hw: r.w / 2, hd: r.d / 2, rot: 0 };
+}
+
+/** Pegada (ou a medida, em quem não bloqueia: tapete, cadeira) avançando sobre o vão da escada do andar. */
+function overVoid(plan: FloorPlan, spec: FurnitureSpec, level: number): boolean {
+  const wells = wellsOn(plan, level);
+  if (wells.length === 0) return false;
+  const base = FURNITURE_SIZES[spec.type];
+  const fp = blockingFootprint(spec.type, spec.size);
+  const w = fp?.w ?? spec.size?.w ?? base.w;
+  const d = fp?.d ?? spec.size?.d ?? base.d;
+  const box: Box = { x: spec.x, z: spec.z, hw: w / 2, hd: d / 2, rot: spec.rot };
+  return wells.some((r) => penetration(box, rectBox(r.rect)) > OVERLAP_TOL);
+}
+
+/** Patamares (início/fim de lance) que ficam neste andar. */
+function landingsOn(plan: FloorPlan, level: number): Vec2[] {
+  const out: Vec2[] = [];
+  for (const s of plan.stairs ?? []) {
+    if (s.lower === level) out.push(s.bottom);
+    if (s.upper === level) out.push(s.top);
+  }
+  return out;
+}
+
 function checkFootprint(plan: FloorPlan, spec: FurnitureSpec, fp: { w: number; d: number }, ignore: ReadonlySet<string>, room: RoomSpec | 'site'): string | null {
   if (room !== 'site' && !isRightAngle(spec.rot)) return 'Gire em passos de 90°';
   const box: Box = { x: spec.x, z: spec.z, hw: fp.w / 2, hd: fp.d / 2, rot: spec.rot };
   if (!corners(box).every(([x, z]) => inRect(plan.site, x, z))) return 'Fora do terreno';
   const r = reach(box);
+  const level = levelOf(spec);
+  const walls = onLevel(plan.walls, level);
 
-  for (const w of plan.walls) {
+  for (const w of walls) {
     for (const seg of wallSegments(w)) {
       if (Math.abs(seg.x - box.x) > r + seg.hw || Math.abs(seg.z - box.z) > r + seg.hd) continue;
       if (penetration(box, seg) <= OVERLAP_TOL) continue;
@@ -719,7 +847,7 @@ function checkFootprint(plan: FloorPlan, spec: FurnitureSpec, fp: { w: number; d
   }
 
   const padded: Box = { ...box, hw: box.hw + NAV_PAD, hd: box.hd + NAV_PAD };
-  for (const w of plan.walls) {
+  for (const w of walls) {
     const len = Math.hypot(w.b[0] - w.a[0], w.b[1] - w.a[1]);
     if (len < 1e-6) continue;
     const ux = (w.b[0] - w.a[0]) / len;
@@ -740,8 +868,13 @@ function checkFootprint(plan: FloorPlan, spec: FurnitureSpec, fp: { w: number; d
     }
   }
 
+  // Quem sobe ou desce passa pelo patamar: ele continua andável e com folga para o corpo.
+  for (const [lx, lz] of landingsOn(plan, level)) {
+    if (penetration(padded, { x: lx, z: lz, hw: LANDING_CLEAR, hd: LANDING_CLEAR, rot: 0 }) > OVERLAP_TOL) return 'Bloqueia a escada';
+  }
+
   for (const f of plan.furniture) {
-    if (f.id === spec.id || ignore.has(f.id)) continue;
+    if (f.id === spec.id || ignore.has(f.id) || levelOf(f) !== level) continue;
     const other = footprintBox(f);
     if (!other) continue;
     if (Math.abs(other.x - box.x) > r + reach(other) || Math.abs(other.z - box.z) > r + reach(other)) continue;
@@ -752,17 +885,64 @@ function checkFootprint(plan: FloorPlan, spec: FurnitureSpec, fp: { w: number; d
   // e o ponto de aproximação dele continua andável.
   const owners = new Set([spec.id, ...ignore, ...attachedIds(plan, spec.id)]);
   for (const f of plan.furniture) {
-    if (owners.has(f.id) || !CHAIR_TYPES.has(f.type)) continue;
+    if (owners.has(f.id) || !CHAIR_TYPES.has(f.type) || levelOf(f) !== level) continue;
     if (covers(box, f.x, f.z)) return `Em cima de ${lowerLabel(f.type)}`;
   }
   const access: Box = { ...box, hw: box.hw + APPROACH_CLEAR, hd: box.hd + APPROACH_CLEAR };
   for (const s of plan.spots) {
-    if (s.furnitureId && owners.has(s.furnitureId)) continue;
+    if ((s.furnitureId && owners.has(s.furnitureId)) || levelOf(s) !== level) continue;
     if (covers(box, s.x, s.z)) return `Em cima de ${spotLabel(plan, s)}`;
     const [ax, az] = s.approach ?? [s.x, s.z];
     if (covers(access, ax, az)) return `Bloqueia o acesso a ${spotLabel(plan, s)}`;
   }
+  if (cutsStairway(plan, spec, fp, ignore, level)) return 'Fecha o caminho da escada';
   return null;
+}
+
+/** Grade do andar sem o móvel em edição (e os presos a ele): reaproveitada enquanto a planta e o móvel não mudam. */
+const stairwayNav = new WeakMap<FloorPlan, { key: string; nav: NavGrid }>();
+
+/**
+ * A escada é o único acesso aos andares de cima: o móvel não pode isolar um patamar (a laje tem
+ * um bolsão entre a casinha e o guarda-corpo; o 1º andar, passagens estreitas). Quem chega
+ * (pela entrada no térreo, pela escada nos outros) continua alcançando os outros patamares e,
+ * nos andares de cima, todos os lugares do andar que alcançava sem o móvel. No térreo só a
+ * escada conta (o resto do térreo segue as regras de sempre).
+ */
+function cutsStairway(plan: FloorPlan, spec: FurnitureSpec, fp: { w: number; d: number }, ignore: ReadonlySet<string>, level: number): boolean {
+  const links = plan.stairs ?? [];
+  const arrivals = links.filter((s) => s.upper === level).map((s) => s.top);
+  const departures = links.filter((s) => s.lower === level).map((s) => s.bottom);
+  if (arrivals.length + departures.length === 0) return false;
+  const from: Vec2 = level === 0 ? plan.entrance : (arrivals[0] ?? departures[0]);
+  const owners = new Set([spec.id, ...ignore]);
+  const targets: Vec2[] = [...arrivals, ...departures].filter((p) => p !== from);
+  if (level > 0) {
+    for (const s of plan.spots) {
+      if (levelOf(s) !== level || (s.furnitureId && owners.has(s.furnitureId))) continue;
+      targets.push(s.approach ?? [s.x, s.z]);
+    }
+    // Os lugares do próprio móvel, na pose nova, também têm que continuar alcançáveis (um banco
+    // na boca de um vão não pode fechar o acesso ao próprio assento).
+    const orig = plan.furniture.find((f) => f.id === spec.id);
+    if (orig) {
+      const move = rigid(orig.x, orig.z, orig.rot, spec.x, spec.z, spec.rot);
+      for (const s of plan.spots) {
+        if (!s.furnitureId || !owners.has(s.furnitureId) || levelOf(s) !== level) continue;
+        const [ax, az] = s.approach ?? [s.x, s.z];
+        targets.push(move.point(ax, az));
+      }
+    } else for (const s of spotsForFurniture(plan, spec)) targets.push(s.approach ?? [s.x, s.z]);
+  }
+  if (targets.length === 0) return false;
+  const key = `${level}|${[...owners].sort().join(',')}`;
+  let hit = stairwayNav.get(plan);
+  if (!hit || hit.key !== key) {
+    const without: FloorPlan = { ...plan, furniture: plan.furniture.filter((f) => !owners.has(f.id)) };
+    hit = { key, nav: NavGrid.fromPlan(without, NAV_CELL, level) };
+    stairwayNav.set(plan, hit);
+  }
+  return hit.nav.lostWith({ ...spec, footprint: fp }, from, targets).length > 0;
 }
 
 function spotLabel(plan: FloorPlan, s: Spot): string {
@@ -788,13 +968,16 @@ function checkLinked(plan: FloorPlan, spec: FurnitureSpec, ignore: ReadonlySet<s
   ];
   if (pieces.length === 0) return null;
 
+  const level = levelOf(spec);
   const move = rigid(orig.x, orig.z, orig.rot, spec.x, spec.z, spec.rot);
-  const origRoom = roomAt(plan, orig.x, orig.z);
+  const origRoom = roomAt(plan, orig.x, orig.z, level);
   const origHome = origRoom ? homeOf(plan, orig, origRoom) : null;
   const skip = new Set([...moving, ...ignore]);
-  const segs = plan.walls.flatMap(wallSegments);
-  const blockers = plan.furniture.filter((f) => !skip.has(f.id) && f.footprint);
-  const chairs = plan.furniture.filter((f) => !skip.has(f.id) && CHAIR_TYPES.has(f.type));
+  const segs = onLevel(plan.walls, level).flatMap(wallSegments);
+  const near = onLevel(plan.furniture, level).filter((f) => !skip.has(f.id));
+  const blockers = near.filter((f) => f.footprint);
+  const chairs = near.filter((f) => CHAIR_TYPES.has(f.type));
+  const wells = wellsOn(plan, level);
   const body = (x: number, z: number, half: number): Box => ({ x, z, hw: half, hd: half, rot: 0 });
 
   for (const p of pieces) {
@@ -802,6 +985,7 @@ function checkLinked(plan: FloorPlan, spec: FurnitureSpec, ignore: ReadonlySet<s
     if (!inHome(plan, home, x, z) && (!origHome || inHome(plan, origHome, p.x, p.z))) {
       return `${p.what} fica fora ${home === 'site' ? 'do jardim' : 'da sala'}`;
     }
+    if (inWell(wells, x, z) && !inWell(wells, p.x, p.z)) return `${p.what} fica no vão da escada`;
     for (const seg of segs) {
       if (penetration(body(x, z, BODY_HALF), seg) > OVERLAP_TOL && penetration(body(p.x, p.z, BODY_HALF), seg) <= OVERLAP_TOL) return `${p.what} fica na parede`;
     }
@@ -827,11 +1011,14 @@ function checkLinked(plan: FloorPlan, spec: FurnitureSpec, ignore: ReadonlySet<s
 function checkNewSpots(plan: FloorPlan, spec: FurnitureSpec, ignore: ReadonlySet<string>, home: RoomSpec | 'site'): string | null {
   const stands = spotsForFurniture(plan, spec).filter((s) => s.pose === 'stand');
   if (stands.length === 0) return null;
-  const segs = plan.walls.flatMap(wallSegments);
-  const others = plan.furniture.filter((f) => f.id !== spec.id && !ignore.has(f.id));
+  const level = levelOf(spec);
+  const segs = onLevel(plan.walls, level).flatMap(wallSegments);
+  const others = onLevel(plan.furniture, level).filter((f) => f.id !== spec.id && !ignore.has(f.id));
+  const wells = wellsOn(plan, level);
   const body = (x: number, z: number, half: number): Box => ({ x, z, hw: half, hd: half, rot: 0 });
   for (const s of stands) {
     if (!inHome(plan, home, s.x, s.z)) return `O ponto de uso fica fora ${home === 'site' ? 'do jardim' : 'da sala'}`;
+    if (inWell(wells, s.x, s.z)) return 'O ponto de uso fica no vão da escada';
     if (segs.some((seg) => penetration(body(s.x, s.z, BODY_HALF), seg) > OVERLAP_TOL)) return 'O ponto de uso fica na parede';
     for (const f of others) {
       const fp = footprintBox(f);
@@ -849,7 +1036,7 @@ function checkNewSpots(plan: FloorPlan, spec: FurnitureSpec, ignore: ReadonlySet
  * parede mais próxima quando a equipe muda e o prédio alarga.
  */
 export function toPlacement(plan: FloorPlan, spec: FurnitureSpec): DecorPlacement | null {
-  const room = roomAt(plan, spec.x, spec.z);
+  const room = roomAt(plan, spec.x, spec.z, levelOf(spec));
   if (room === null) return null;
   // Na divisa entre duas salas, fica na sala em que já estava.
   const home = homeOf(plan, spec, room);
@@ -864,9 +1051,12 @@ export function toPlacement(plan: FloorPlan, spec: FurnitureSpec): DecorPlacemen
   };
 }
 
-/** Spec completo de um item novo do catálogo (footprint calculado, roomId pela posição). */
-export function makeAddedSpec(plan: FloorPlan, type: FurnitureType, id: string, x: number, z: number, rot: number): FurnitureSpec {
-  const room = roomAt(plan, x, z);
+/**
+ * Spec completo de um item novo do catálogo no andar `level` (footprint calculado, roomId pela
+ * posição). Fora das salas do andar fica com roomId 'site': o checkPlacement recusa a posição.
+ */
+export function makeAddedSpec(plan: FloorPlan, type: FurnitureType, id: string, x: number, z: number, rot: number, level = 0): FurnitureSpec {
+  const room = roomAt(plan, x, z, level);
   const spec: FurnitureSpec = {
     id,
     type,
@@ -879,6 +1069,7 @@ export function makeAddedSpec(plan: FloorPlan, type: FurnitureType, id: string, 
   };
   const fp = blockingFootprint(type);
   if (fp) spec.footprint = fp;
+  if (level !== 0) spec.level = level;
   return spec;
 }
 
@@ -905,8 +1096,11 @@ function frontStand(type: FurnitureType): number {
 
 /** Mesmos deslocamentos que layout.ts usa para o tipo. */
 function templatesFor(type: FurnitureType, roomKind: RoomKind | undefined): SpotTemplate[] {
-  const seat = (kind: SpotKind, seatY: number | undefined, offsets: Vec2[], dir: number): SpotTemplate[] =>
-    offsets.map(([lx, lz]) => ({ kind, pose: 'sit', lx, lz, face: 0, seatY, out: { dir, dist: 0.55 } }));
+  const rooftop = roomKind === 'rooftop';
+  const seat = (base: SpotKind, seatY: number | undefined, offsets: Vec2[], dir: number): SpotTemplate[] => {
+    const kind: SpotKind = rooftop && REST_SEATS.has(base) ? 'rooftopSeat' : base;
+    return offsets.map(([lx, lz]) => ({ kind, pose: 'sit', lx, lz, face: 0, seatY, out: { dir, dist: 0.55 } }));
+  };
   const stand = (kind: SpotKind, offsets: Vec2[]): SpotTemplate[] =>
     offsets.map(([lx, lz]) => ({ kind, pose: 'stand', lx, lz, face: Math.PI, out: 'self' }));
   /** Assento virado para o centro do móvel (lz > 0: olha para -Z local), saída por trás. */
@@ -936,6 +1130,9 @@ function templatesFor(type: FurnitureType, roomKind: RoomKind | undefined): Spot
       return seat('counter', FS.barStool.seat, [[0, 0]], Math.PI);
     case 'meetingChair':
       return seat(roomKind === 'meeting' ? 'meeting' : 'visitor', FS.meetingChair.seat, [[0, 0]], Math.PI);
+    case 'execChair':
+      // As da mesa da reunião geral são executivas: na sala de reunião vira lugar de reunião.
+      return roomKind === 'meeting' ? seat('meeting', FS.execChair.seat, [[0, 0]], Math.PI) : [];
     case 'auditoriumSeat':
       return seat('audience', FS.auditoriumSeat.seat, [[0, 0]], Math.PI);
     case 'coffeeMachine':
@@ -960,6 +1157,11 @@ function templatesFor(type: FurnitureType, roomKind: RoomKind | undefined): Spot
     }
     case 'consoleDesk':
       return [seatFacing('nocSeat', FS.deskChair.seat, FS.consoleDesk.d / 2 + 0.4)];
+    case 'barCounter': {
+      // Em pé no balcão, só no bar da laje (mesmos 3 lugares do gerado); em outra área externa é decorativo.
+      const off = FS.barCounter.d / 2 + 0.42;
+      return rooftop ? stand('rooftopBar', [[-0.55, off], [0, off], [0.55, off]]) : [];
+    }
     // podcastTable: como a mesa de refeição, sem assentos próprios (não traz cadeiras; quem
     // senta usa as cadeiras que o usuário puser ao lado).
     default:
@@ -971,7 +1173,7 @@ function groupFor(type: FurnitureType, kind: SpotKind, id: string, roomKind: Roo
   if (kind === 'meeting') return 'meeting';
   if (kind === 'audience') return roomKind === 'auditorium' ? 'auditorium' : undefined;
   if (type === 'sofa' || type === 'outdoorSofa' || type === 'bench' || type === 'diningChair' || type === 'barStool') return id;
-  if (type === 'poolTable') return id;
+  if (type === 'poolTable' || type === 'barCounter') return id;
   return undefined;
 }
 
@@ -980,6 +1182,7 @@ function spotsWith(plan: FloorPlan, spec: FurnitureSpec, solver: ApproachSolver)
   const templates = templatesFor(spec.type, roomKind);
   if (templates.length === 0) return [];
   const seq = new Map<SpotKind, number>();
+  const level = levelOf(spec);
 
   const place = (t: SpotTemplate, turn: number): Spot => {
     const rot = spec.rot + turn;
@@ -989,6 +1192,7 @@ function spotsWith(plan: FloorPlan, spec: FurnitureSpec, solver: ApproachSolver)
     if (t.pose === 'sit') s.seatY = t.seatY;
     const group = groupFor(spec.type, t.kind, spec.id, roomKind);
     if (group) s.group = group;
+    if (level !== 0) s.level = level;
     return s;
   };
 
@@ -1019,8 +1223,10 @@ function spotsWith(plan: FloorPlan, spec: FurnitureSpec, solver: ApproachSolver)
 
 /** Spots que um móvel adicionado ganha (sofá → assentos, cafeteira → café...), com furnitureId e approach. */
 export function spotsForFurniture(plan: FloorPlan, spec: FurnitureSpec): Spot[] {
-  const furniture = plan.furniture.some((f) => f.id === spec.id) ? plan.furniture : [...plan.furniture, spec];
-  return spotsWith(plan, spec, approachSolver(furniture, plan.walls));
+  const level = levelOf(spec);
+  const furniture = onLevel(plan.furniture, level);
+  if (!furniture.some((f) => f.id === spec.id)) furniture.push(spec);
+  return spotsWith(plan, spec, levelSolver(plan, furniture, level));
 }
 
 /** Ids dos móveis presos a `id` (cadeiras de uma mesa), sem incluir `id`. */
@@ -1028,29 +1234,69 @@ export function attachedIds(plan: FloorPlan, id: string): string[] {
   return plan.furniture.filter((f) => f.attachedTo === id).map((f) => f.id);
 }
 
-/** Spots cujo approach é inalcançável a partir da entrada (NavGrid). Vazio = ok. */
+/** Índices dos andares da planta (sem `levels`, só o térreo). */
+function levelIndexes(plan: FloorPlan): number[] {
+  return plan.levels && plan.levels.length > 0 ? plan.levels.map((l) => l.index) : [0];
+}
+
+/**
+ * Spots cujo approach é inalcançável a partir da entrada (NavGrid de cada andar). Acima do
+ * térreo, a busca parte do patamar de cada lance cujo outro patamar já é alcançável: um móvel
+ * que fecha o caminho até a escada deixa o andar de cima inteiro inalcançável. Vazio = ok.
+ */
 export function unreachableSpots(plan: FloorPlan): string[] {
-  const nav = NavGrid.fromPlan(plan);
+  const navs = new Map<number, NavGrid>();
+  const navAt = (level: number): NavGrid => {
+    let nav = navs.get(level);
+    if (!nav) {
+      nav = NavGrid.fromPlan(plan, NAV_CELL, level);
+      navs.set(level, nav);
+    }
+    return nav;
+  };
+  const reaches = (nav: NavGrid, from: Vec2, [x, z]: Vec2): boolean => {
+    if (!nav.isWalkable(x, z)) return false;
+    const path = nav.findPath(from, [x, z]);
+    const end = path?.[path.length - 1];
+    return !!end && Math.hypot(end[0] - x, end[1] - z) < 0.05;
+  };
+
   const entrance = plan.entrance;
-  if (!nav.isWalkable(entrance[0], entrance[1])) return plan.spots.map((s) => s.id);
+  if (!navAt(0).isWalkable(entrance[0], entrance[1])) return plan.spots.map((s) => s.id);
+  // Pontos de partida por andar: a entrada no térreo e, nos outros, os patamares alcançados.
+  const seeds = new Map<number, Vec2[]>(levelIndexes(plan).map((l) => [l, l === 0 ? [entrance] : []]));
+  const known = (level: number, p: Vec2): boolean => (seeds.get(level) ?? []).some((q) => q[0] === p[0] && q[1] === p[1]);
+  const reachable = (level: number, p: Vec2): boolean => (seeds.get(level) ?? []).some((from) => reaches(navAt(level), from, p));
+  const links = plan.stairs ?? [];
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const s of links) {
+      if (!seeds.has(s.lower) || !seeds.has(s.upper)) continue;
+      if (!known(s.upper, s.top) && reachable(s.lower, s.bottom) && navAt(s.upper).isWalkable(s.top[0], s.top[1])) {
+        seeds.get(s.upper)!.push(s.top);
+        changed = true;
+      }
+      if (!known(s.lower, s.bottom) && reachable(s.upper, s.top) && navAt(s.lower).isWalkable(s.bottom[0], s.bottom[1])) {
+        seeds.get(s.lower)!.push(s.bottom);
+        changed = true;
+      }
+    }
+  }
+
   const out: string[] = [];
   for (const s of plan.spots) {
-    const [ax, az] = s.approach ?? [s.x, s.z];
-    if (!nav.isWalkable(ax, az)) {
-      out.push(s.id);
-      continue;
-    }
-    const path = nav.findPath(entrance, [ax, az]);
-    const end = path?.[path.length - 1];
-    if (!end || Math.hypot(end[0] - ax, end[1] - az) >= 0.05) out.push(s.id);
+    if (!reachable(levelOf(s), s.approach ?? [s.x, s.z])) out.push(s.id);
   }
   return out;
 }
 
-/** Salas editáveis (pintura/piso) para a UI; exclui corredor. */
-export function roomInfos(plan: FloorPlan): DecorRoomInfo[] {
+/**
+ * Salas editáveis (pintura/piso) para a UI; exclui corredor e vão da escada. Com `level`, só
+ * as daquele andar.
+ */
+export function roomInfos(plan: FloorPlan, level?: number): DecorRoomInfo[] {
   return plan.rooms
-    .filter((r) => r.kind !== 'corridor')
+    .filter((r) => r.kind !== 'corridor' && r.kind !== 'stairwell' && (level === undefined || levelOf(r) === level))
     .map((r) => ({ id: r.id, label: r.label, kind: r.kind, paint: r.paint ?? null, floor: r.floor, outdoor: r.outdoor === true }));
 }
 

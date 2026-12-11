@@ -233,7 +233,7 @@ export function OfficeInspector({
 
           {isCeo ? (
             <p className="text-[12.5px] text-creme-mute leading-relaxed">
-              Sua sala fica na Diretoria, ao lado do COO. O supervisor passa por lá de tempos em tempos com o resumo do que o time entregou.
+              Sua sala é a Diretoria, no 1º andar, logo acima da sala do supervisor. Ele sobe até lá de tempos em tempos com o resumo do que o time entregou; nas reuniões gerais você desce e senta na cabeceira.
             </p>
           ) : (
             <>

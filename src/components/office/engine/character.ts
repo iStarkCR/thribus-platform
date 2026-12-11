@@ -1639,7 +1639,16 @@ const RELAXED_ACTIVITIES = new Set(['resting', 'coffee', 'chatting', 'meeting'])
 
 // ─── createCharacter ─────────────────────────────────────────────────────────
 
-export function createCharacter(id: string, look: CharacterLook, mats: Materials): CharacterHandle {
+/**
+ * Handle do personagem com andares: `levelLift` soma ao piso da pose (andar descendo/subindo na troca
+ * de andar) e `shown = false` esconde quem está em outro andar sem mexer na pose (ao reaparecer,
+ * entra direto na pose atual).
+ */
+export interface LevelCharacterHandle extends CharacterHandle {
+  apply(pose: AgentPose, dt: number, time: number, levelLift?: number, shown?: boolean): void;
+}
+
+export function createCharacter(id: string, look: CharacterLook, mats: Materials): LevelCharacterHandle {
   const { geometry, defs } = buildBody(look);
 
   const bones: THREE.Bone[] = defs.map((d) => {
@@ -1768,6 +1777,7 @@ export function createCharacter(id: string, look: CharacterLook, mats: Materials
   let yawSm = 0;
   let lastX = 0;
   let lastZ = 0;
+  let lastFloorY = 0;
   let prevY = -1;
   let seatRef = SEAT_DEFAULT;
   let sSm = 0;
@@ -1859,17 +1869,21 @@ export function createCharacter(id: string, look: CharacterLook, mats: Materials
     bones[B_LAPTOP].quaternion.copy(_qa).multiply(_qb);
   }
 
-  function apply(pose: AgentPose, dtIn: number, time: number): void {
+  function apply(pose: AgentPose, dtIn: number, time: number, levelLift = 0, shown = true): void {
     const dt = clamp(dtIn, 0, 0.1);
-    root.visible = pose.visible;
-    if (!pose.visible) {
+    const visible = pose.visible && shown;
+    root.visible = visible;
+    if (!visible) {
       snap = true;
       return;
     }
-    if (!snap && Math.hypot(pose.x - lastX, pose.z - lastZ) > 1.5) snap = true;
+    // Piso sob os pés: elevação do andar (ou da escada) + deslocamento da troca de andar.
+    const floorY = (pose.floorY ?? 0) + levelLift;
+    if (!snap && (Math.hypot(pose.x - lastX, pose.z - lastZ) > 1.5 || Math.abs(floorY - lastFloorY) > 1.5)) snap = true;
     lastX = pose.x;
     lastZ = pose.z;
-    root.position.set(pose.x, 0, pose.z);
+    lastFloorY = floorY;
+    root.position.set(pose.x, floorY, pose.z);
     yawSm = snap ? pose.yaw : yawSm + angleDelta(yawSm, pose.yaw) * (1 - Math.exp(-dt * 14));
     root.rotation.y = yawSm;
 

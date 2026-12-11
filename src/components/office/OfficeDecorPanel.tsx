@@ -1,15 +1,20 @@
 /**
  * Painel do modo decoração do Escritório 3D: móvel selecionado, catálogo para
- * adicionar, pintura/piso da sala clicada e rodapé com desfazer/salvar.
+ * adicionar, salas do andar em vista (pintura/piso) e rodapé com desfazer/salvar.
  * Mesmo slot e linguagem visual do OfficeInspector (desktop: lateral direita;
- * celular: bottom sheet). O estado vem do motor (onDecorState/Select/Room).
+ * celular: bottom sheet, com o seletor de andar, já que a barra some). O estado vem
+ * do motor (onDecorState/Select/Room/LevelChange).
  */
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { clsx } from 'clsx';
 import {
   Archive,
   Armchair,
+  ArrowUpDown,
   Camera,
+  DoorOpen,
+  Fence,
+  Flower,
   Gamepad2,
   Joystick,
   Mic,
@@ -52,16 +57,18 @@ import {
   TreeDeciduous,
   Trees,
   Trash2,
+  Umbrella,
   Undo2,
   Users,
   Utensils,
+  Wine,
   X,
   type LucideIcon,
 } from 'lucide-react';
 import type { OfficeEngineApi } from './engine/contracts';
 import type { OfficeLayoutDraft } from '@/services/office-layout';
 import { DECOR_CATALOG, type CatalogCategory } from './engine/decor';
-import type { DecorRoomInfo, DecorRoomStyle, DecorSelection, DecorState, FloorKind, FurnitureType } from './engine/types';
+import type { DecorRoomInfo, DecorRoomStyle, DecorSelection, DecorState, FloorKind, FurnitureType, LevelInfo } from './engine/types';
 
 /** 'switch' = trocar de empresa com alterações não salvas (descarta a sessão). */
 export type DecorConfirm = 'reset' | 'discard' | 'switch' | null;
@@ -112,6 +119,12 @@ const ITEM_ICON: Partial<Record<FurnitureType, LucideIcon>> = {
   auditoriumSeat: Armchair,
   serverRack: Server,
   microwave: Microwave,
+  stairs: ArrowUpDown,
+  stairHouse: DoorOpen,
+  railing: Fence,
+  barCounter: Wine,
+  parasol: Umbrella,
+  planter: Flower,
 };
 
 const CATEGORY_ICON: Record<CatalogCategory['id'], LucideIcon> = {
@@ -173,6 +186,14 @@ export interface OfficeDecorPanelProps {
   state: DecorState;
   selection: DecorSelection | null;
   room: DecorRoomInfo | null;
+  /** Salas editáveis do andar em vista. */
+  rooms: DecorRoomInfo[];
+  /** Escolha na lista: seleciona a sala (e o pai leva a câmera até ela). */
+  onPickRoom: (roomId: string) => void;
+  /** Andares do prédio e o em vista (só ele é editável). */
+  levels: LevelInfo[];
+  level: number;
+  onLevel: (level: number) => void;
   confirm: DecorConfirm;
   onConfirmChange: (c: DecorConfirm) => void;
   onRoomStyle: (roomId: string, style: DecorRoomStyle) => void;
@@ -195,6 +216,11 @@ export function OfficeDecorPanel({
   state,
   selection,
   room,
+  rooms,
+  onPickRoom,
+  levels,
+  level,
+  onLevel,
   confirm,
   onConfirmChange,
   onRoomStyle,
@@ -231,6 +257,8 @@ export function OfficeDecorPanel({
   // roomInfos devolve a cor efetiva (a Diretoria já nasce pintada): "Padrão" = sem
   // pintura na sessão, não cor null.
   const paintIsDefault = room ? (engine?.getDecorOverrides().rooms[room.id]?.paint ?? null) === null : false;
+  const multiLevel = levels.length > 1;
+  const levelLabel = multiLevel ? levels.find((l) => l.index === level)?.label : undefined;
 
   return (
     <aside
@@ -281,6 +309,36 @@ export function OfficeDecorPanel({
           <X size={15} />
         </button>
       </div>
+
+      {/* Celular: a barra de ferramentas some na decoração; o andar em vista troca aqui. */}
+      {multiLevel && (
+        <div className="md:hidden px-4 pb-3 -mt-1 shrink-0">
+          <div
+            role="group"
+            aria-label="Andar"
+            className="grid gap-0.5 p-1 rounded-xl bg-surface-1/60 border border-default"
+            style={{ gridTemplateColumns: `repeat(${levels.length}, minmax(0, 1fr))` }}
+          >
+            {levels.map((l) => {
+              const on = l.index === level;
+              return (
+                <button
+                  key={l.index}
+                  type="button"
+                  aria-pressed={on}
+                  onClick={() => onLevel(l.index)}
+                  className={clsx(
+                    'px-1 py-1.5 rounded-lg text-[11px] font-semibold truncate transition-colors',
+                    on ? 'bg-brand/15 text-brand-bright' : 'text-creme-mute hover:text-creme hover:bg-surface-hover',
+                  )}
+                >
+                  {l.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       <div className={clsx('office-scroll flex-1 min-h-0 overflow-y-auto px-4 pb-4 space-y-4', collapsed && 'hidden md:block')}>
         {draft && (
@@ -408,9 +466,33 @@ export function OfficeDecorPanel({
           </section>
         )}
 
-        {/* Sala */}
+        {/* Sala: só as do andar em vista */}
         <section>
-          <SectionTitle>Sala</SectionTitle>
+          <SectionTitle>{levelLabel ? `Sala · ${levelLabel}` : 'Sala'}</SectionTitle>
+          {rooms.length > 0 && (
+            <div role="group" aria-label="Salas do andar" className="flex flex-wrap gap-1 mb-2">
+              {rooms.map((r) => {
+                const on = room?.id === r.id;
+                return (
+                  <button
+                    key={r.id}
+                    type="button"
+                    aria-pressed={on}
+                    title={r.label}
+                    onClick={() => onPickRoom(r.id)}
+                    className={clsx(
+                      'max-w-full truncate px-2 py-1 rounded-lg border text-[11px] font-semibold transition-colors',
+                      on
+                        ? 'bg-brand/15 border-brand/40 text-brand-bright'
+                        : 'bg-surface-3/70 border-default text-creme-dim hover:text-creme hover:bg-surface-hover',
+                    )}
+                  >
+                    {r.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
           {room ? (
             <div className="rounded-xl bg-surface-1/60 border border-default px-3 py-2.5 space-y-3">
               <div className="flex items-center gap-2 min-w-0">
@@ -492,7 +574,7 @@ export function OfficeDecorPanel({
           ) : (
             <div className="flex flex-col items-center gap-1.5 rounded-xl border border-dashed border-default px-3 py-4 text-center text-[12px] text-creme-faint">
               <PaintBucket size={16} />
-              Clique no piso de uma sala para pintar
+              {rooms.length > 0 ? 'Escolha uma sala ou clique no piso dela para pintar' : 'Clique no piso de uma sala para pintar'}
             </div>
           )}
         </section>

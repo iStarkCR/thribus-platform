@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { buildFloorPlan } from './layout';
 import { NavGrid } from './nav';
-import type { FloorPlan, FurnitureSpec, Opening, Rect, Vec2, WallSpec } from './types';
+import type { FloorPlan, FurnitureSpec, Opening, Rect, RoomKind, RoomSpec, Vec2, WallSpec } from './types';
 
 function wall(id: string, a: Vec2, b: Vec2, exterior: boolean, openings: Opening[] = []): WallSpec {
   const horizontal = a[1] === b[1];
@@ -288,6 +289,97 @@ describe('NavGrid.nearestWalkable', () => {
   });
 });
 
+/**
+ * Térreo = twoRooms(true). 1º andar: sala oeste (com o vão da escada dentro dela) e sala leste,
+ * parede do meio com porta em outro lugar (z 0.5..1.5) e uma mesa só do andar de cima.
+ */
+function twoLevels(): FloorPlan {
+  const base = twoRooms(true);
+  const room = (id: string, kind: RoomKind, rect: Rect): RoomSpec => ({ id, kind, label: id, rect, floor: 'wood', accent: '#6B8F5E', level: 1 });
+  return {
+    ...base,
+    rooms: [room('west-1', 'lounge', { x: 0, z: 0, w: 5, d: 6 }), room('well-1', 'stairwell', { x: 1, z: 1, w: 2, d: 1.5 }), room('east-1', 'sector', { x: 5, z: 0, w: 5, d: 6 })],
+    walls: [...base.walls, { ...wall('mid-1', [5, 0], [5, 6], false, [{ t0: 0.5, t1: 1.5, kind: 'door' }]), level: 1 }],
+    furniture: [...base.furniture, { ...desk('desk-1', 7.5, 4.5, 0), roomId: 'east-1', level: 1 }],
+    levels: [
+      { index: 0, label: 'Térreo', elevation: 0, kind: 'floor' },
+      { index: 1, label: '1º andar', elevation: 3.2, kind: 'floor' },
+    ],
+  };
+}
+
+describe('NavGrid por andar', () => {
+  const plan = twoLevels();
+  const [nav0, nav1] = NavGrid.forLevels(plan);
+
+  it('térreo igual ao de antes: paredes, salas e móveis de cima não entram', () => {
+    expect(NavGrid.forLevels(plan)).toHaveLength(2);
+    expect(nav0.toAscii()).toBe(NavGrid.fromPlan(twoRooms(true)).toAscii());
+    expect(NavGrid.fromPlan(plan, 0.25, 0).toAscii()).toBe(nav0.toAscii());
+    expect(nav0.isWalkable(7.5, 4.5)).toBe(true); // mesa só do 1º andar
+    expect(nav0.isWalkable(5, 3)).toBe(true); // porta do térreo
+    expect(nav0.isWalkable(5, 1)).toBe(false); // porta só do 1º andar
+  });
+
+  it('andar de cima: grade sobre bounds, andável só nas salas do andar e fora do vão', () => {
+    expect(nav1.info).toEqual({ cell: 0.25, originX: 0, originZ: 0, cols: 40, rows: 24 });
+    // Paredes e móveis do térreo não existem lá em cima.
+    expect(nav1.isWalkable(2.5, 2.75)).toBe(true);
+    expect(nav0.isWalkable(2.5, 2.6)).toBe(false);
+    expect(nav1.isWalkable(0.4, 3)).toBe(true);
+    // Vão da escada (sala 'stairwell' dentro de outra sala) e móveis/paredes do andar bloqueiam.
+    for (const [x, z] of [
+      [1.2, 1.2],
+      [2, 1.75],
+      [2.8, 2.4],
+    ] as Vec2[]) {
+      expect(nav1.isWalkable(x, z), `${x},${z}`).toBe(false);
+    }
+    expect(nav1.isWalkable(7.5, 4.5)).toBe(false);
+    expect(nav1.isWalkable(5, 3)).toBe(false);
+    expect(nav1.isWalkable(5, 1)).toBe(true);
+    // Fora das salas do andar (fora do prédio) não há piso.
+    expect(nav1.isWalkable(-0.5, 3)).toBe(false);
+    expect(nav1.isWalkable(10.5, 3)).toBe(false);
+  });
+
+  it('caminhos no andar de cima passam pela porta dele e nunca pelo vão', () => {
+    const from: Vec2 = [8.5, 2.5];
+    expect(nav1.isWalkable(from[0], from[1])).toBe(true);
+    const path = nav1.findPath(from, [0.5, 2]) as Vec2[];
+    expect(path).not.toBeNull();
+    let prev: Vec2 = from;
+    for (const p of path) {
+      if ((prev[0] - 5) * (p[0] - 5) < 0) {
+        const z = prev[1] + ((p[1] - prev[1]) * (5 - prev[0])) / (p[0] - prev[0]);
+        expect(z).toBeGreaterThan(0.5);
+        expect(z).toBeLessThan(1.5);
+      }
+      prev = p;
+    }
+    expect(firstBlockedPoint(nav1, from, path)).toBeNull();
+    const rng = mulberry32(5);
+    let found = 0;
+    for (let i = 0; i < 60; i++) {
+      const a: Vec2 = [rng() * 10, rng() * 6];
+      const b: Vec2 = [rng() * 10, rng() * 6];
+      const p = nav1.findPath(a, b);
+      if (!p) continue;
+      found++;
+      const start = nav1.isWalkable(a[0], a[1]) ? a : p[0];
+      expect(firstBlockedPoint(nav1, start, p)).toBeNull();
+      for (const q of p) expect(q[0] >= 1 && q[0] <= 3 && q[1] >= 1 && q[1] <= 2.5, `${q} no vão`).toBe(false);
+    }
+    expect(found).toBeGreaterThan(40);
+    const q = nav1.nearestWalkable([2, 1.75]);
+    expect(nav1.isWalkable(q[0], q[1])).toBe(true);
+  });
+
+  it('planta sem andares: uma grade só (térreo)', () => {
+    expect(NavGrid.forLevels(twoRooms(true))).toHaveLength(1);
+  });
+});
+
 /** Prédio 50×30 num terreno 60×40: corredor central, 10 salas por faixa com porta, mesas e árvores. */
 function bigOffice(): FloorPlan {
   const walls: WallSpec[] = [];
@@ -350,5 +442,68 @@ describe('NavGrid desempenho', () => {
 
     expect(found).toBeGreaterThan(180);
     expect(elapsed).toBeLessThan(1500);
+  });
+});
+
+describe('NavGrid.lostWith (decoração: móvel que fecha passagem)', () => {
+  it('aponta os alvos que deixam de ser alcançáveis com o móvel a mais; o resto e a grade ficam iguais', () => {
+    const nav = NavGrid.fromPlan(twoRooms(true));
+    const from: Vec2 = [1, 1];
+    const east: Vec2 = [8, 3];
+    const west: Vec2 = [1, 5];
+    // Armário na frente da porta (lado oeste): a sala leste some do alcance; a oeste continua.
+    const plug: FurnitureSpec = { id: 'plug', type: 'bookshelf', x: 4.4, z: 3, rot: Math.PI / 2, roomId: 'r', footprint: { w: 1.6, d: 0.4 } };
+    expect(nav.lostWith(plug, from, [east, west])).toEqual([0]);
+    // Longe da porta: nada se perde.
+    const far: FurnitureSpec = { ...plug, x: 1.2, z: 4 };
+    expect(nav.lostWith(far, from, [east, west])).toEqual([]);
+    // Alvo já inalcançável sem o móvel não conta; a grade original segue sem o móvel.
+    const closed = NavGrid.fromPlan(twoRooms(false));
+    expect(closed.lostWith(plug, from, [east])).toEqual([]);
+    expect(nav.isWalkable(4.4, 3)).toBe(true);
+    expect(nav.findPath(from, east)).not.toBeNull();
+  });
+});
+
+describe('NavGrid na planta real', () => {
+  function composition(n: number, per: number, ceo: boolean) {
+    const sectors = Array.from({ length: n }, (_, i) => ({ id: `s${i}`, name: `Setor ${i}`, color: '#6B8F5E', sortOrder: i }));
+    const agents = sectors.flatMap((s, i) =>
+      Array.from({ length: per }, (_, k) => ({ id: `a${i}-${k}`, name: `P${i}${k}`, role: 'Colaborador', sectorId: s.id, status: 'online' as const, isSupervisor: i === 0 && k === 0 })),
+    );
+    return buildFloorPlan({ companyName: 'Empresa Exemplo', sectors, agents, ceoName: ceo ? 'Diretora' : undefined });
+  }
+
+  it('andares de cima: toda célula andável se alcança a partir do patamar (sem bolsões)', () => {
+    for (const [n, per, ceo] of [[1, 3, true], [6, 3, true], [12, 4, true], [4, 3, false], [0, 0, true]] as const) {
+      const plan = composition(n, per, ceo);
+      const navs = NavGrid.forLevels(plan);
+      for (let lv = 1; lv < navs.length; lv++) {
+        const nav = navs[lv];
+        const link = (plan.stairs ?? []).find((l) => l.lower === lv || l.upper === lv)!;
+        const land = nav.nearestWalkable(link.lower === lv ? link.bottom : link.top);
+        const { cell, originX, originZ, cols, rows } = nav.info;
+        const at = (c: number, r: number) => nav.isWalkable(originX + (c + 0.5) * cell, originZ + (r + 0.5) * cell);
+        let total = 0;
+        for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) if (at(c, r)) total++;
+        const seen = new Uint8Array(cols * rows);
+        const start = [Math.floor((land[0] - originX) / cell), Math.floor((land[1] - originZ) / cell)];
+        const queue = [start];
+        seen[start[1] * cols + start[0]] = 1;
+        let count = 0;
+        while (queue.length) {
+          const [c, r] = queue.pop()!;
+          count++;
+          for (const [dc, dr] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+            const nc = c + dc;
+            const nr = r + dr;
+            if (nc < 0 || nr < 0 || nc >= cols || nr >= rows || seen[nr * cols + nc] || !at(nc, nr)) continue;
+            seen[nr * cols + nc] = 1;
+            queue.push([nc, nr]);
+          }
+        }
+        expect(count, `${n}x${per}${ceo ? '+CEO' : ''} andar ${lv}`).toBe(total);
+      }
+    }
   });
 });

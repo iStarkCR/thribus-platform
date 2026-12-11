@@ -1,7 +1,9 @@
 /**
  * Câmera estilo simulador de vida: órbita em volta de um alvo no piso, giro em
  * passos de 90° (diagonais), arrastar move "agarrando o chão", botão direito gira
- * livre, roda/pinça aproximam em direção ao ponteiro. Ver docs/ESCRITORIO-3D.md.
+ * livre, roda/pinça aproximam em direção ao ponteiro. O "chão" é o piso do andar em
+ * vista (setElevation): alvo, pan e zoom acontecem nessa altura, e trocar de andar
+ * anima o alvo em y. Ver docs/ESCRITORIO-3D.md.
  */
 import { PerspectiveCamera } from 'three';
 import type { CameraController } from './contracts';
@@ -13,6 +15,8 @@ const FAR = 400;
 /** Altura da mira: o olhar centra no tronco dos personagens, não nos pés. */
 const AIM_Y = 0.6;
 const DAMP_K = 9;
+/** Troca de andar: o alvo sobe/desce um pouco mais devagar que o pan (acompanha o andar pousando). */
+const ELEV_DAMP_K = 6;
 /** Durante arrasto/pinça o alvo amortece mais rápido para o chão "grudar" no ponteiro. */
 const GRAB_DAMP_K = 20;
 const YAW_HOME = Math.PI / 4;
@@ -102,7 +106,15 @@ interface SafariGestureEvent extends Event {
   clientY?: number;
 }
 
-export function createCameraController(dom: HTMLElement, bounds: Rect): CameraController {
+/** Câmera com andares (o engine usa esta; o contrato base não muda). */
+export interface LevelCameraController extends CameraController {
+  /** Altura do piso do andar em vista: alvo e planos de pan/zoom acompanham. `instant` pula a animação. */
+  setElevation(y: number, instant?: boolean): void;
+  /** Altura atual (amortecida) do piso sob o alvo. */
+  readonly elevation: number;
+}
+
+export function createCameraController(dom: HTMLElement, bounds: Rect): LevelCameraController {
   const initW = dom.clientWidth;
   const initH = dom.clientHeight;
   const camera = new PerspectiveCamera(
@@ -127,6 +139,9 @@ export function createCameraController(dom: HTMLElement, bounds: Rect): CameraCo
   let goalYaw = YAW_HOME;
   let goalPitch = PITCH_HOME;
   let goalDist = DIST_MIN;
+  /** Piso do andar em vista (o alvo fica AIM_Y acima dele). */
+  let goalElev = 0;
+  let curElev = 0;
   let curX = goalX;
   let curZ = goalZ;
   let curYaw = goalYaw;
@@ -235,7 +250,7 @@ export function createCameraController(dom: HTMLElement, bounds: Rect): CameraCo
     const sp = Math.sin(goalPitch);
     const cp = Math.cos(goalPitch);
     const ox = goalX + sy * cp * goalDist;
-    const oy = AIM_Y + sp * goalDist;
+    const oy = goalElev + AIM_Y + sp * goalDist;
     const oz = goalZ + cy * cp * goalDist;
     const ax = nx * tanHalfFov * camera.aspect;
     const ay = ny * tanHalfFov;
@@ -271,7 +286,7 @@ export function createCameraController(dom: HTMLElement, bounds: Rect): CameraCo
   // ─── Operações ──────────────────────────────────────────────────────────────
 
   function setAnchor(clientX: number, clientY: number): void {
-    anchorValid = castGoal(ndcX(clientX), ndcY(clientY), 0);
+    anchorValid = castGoal(ndcX(clientX), ndcY(clientY), goalElev);
     if (anchorValid) {
       anchorX = hitX;
       anchorZ = hitZ;
@@ -284,7 +299,7 @@ export function createCameraController(dom: HTMLElement, bounds: Rect): CameraCo
       setAnchor(clientX, clientY);
       return;
     }
-    if (!castGoal(ndcX(clientX), ndcY(clientY), 0)) return;
+    if (!castGoal(ndcX(clientX), ndcY(clientY), goalElev)) return;
     followGetter = null;
     userMoved = true;
     const px = goalX;
@@ -304,7 +319,7 @@ export function createCameraController(dom: HTMLElement, bounds: Rect): CameraCo
     const newDist = clamp(oldDist * factor, DIST_MIN, distMax);
     if (newDist === oldDist) return;
     userMoved = true;
-    if (pivot && castGoal(nx, ny, AIM_Y)) {
+    if (pivot && castGoal(nx, ny, goalElev + AIM_Y)) {
       const s = newDist / oldDist;
       const px = goalX;
       const pz = goalZ;
@@ -434,10 +449,10 @@ export function createCameraController(dom: HTMLElement, bounds: Rect): CameraCo
     userMoved = true;
 
     // 1) Arrasto do centro: o chão sob o centro anterior vai para o centro novo.
-    if (!following && castGoal(ndcX(pinchCx), ndcY(pinchCy), 0)) {
+    if (!following && castGoal(ndcX(pinchCx), ndcY(pinchCy), goalElev)) {
       const ax = hitX;
       const az = hitZ;
-      if (castGoal(nx, ny, 0)) {
+      if (castGoal(nx, ny, goalElev)) {
         const px = goalX;
         const pz = goalZ;
         goalX += ax - hitX;
@@ -453,7 +468,7 @@ export function createCameraController(dom: HTMLElement, bounds: Rect): CameraCo
     // o que mantém esse ponto parado na tela (yaw += ângulo segue os dedos).
     const da = wrapAngle(angle - pinchAngle);
     if (da !== 0) {
-      const pivot = !following && castGoal(nx, ny, AIM_Y);
+      const pivot = !following && castGoal(nx, ny, goalElev + AIM_Y);
       goalYaw += da;
       if (pivot) {
         const c = Math.cos(da);
@@ -690,6 +705,7 @@ export function createCameraController(dom: HTMLElement, bounds: Rect): CameraCo
       curYaw = goalYaw;
       curPitch = goalPitch;
       curDist = goalDist;
+      curElev = goalElev;
       changed = true;
     } else if (step > 0) {
       const a = 1 - Math.exp(-step * DAMP_K);
@@ -720,6 +736,11 @@ export function createCameraController(dom: HTMLElement, bounds: Rect): CameraCo
         curDist = v;
         changed = true;
       }
+      v = damp(curElev, goalElev, 1 - Math.exp(-step * ELEV_DAMP_K), EPS_POS);
+      if (v !== curElev) {
+        curElev = v;
+        changed = true;
+      }
     }
 
     if (changed) {
@@ -727,8 +748,9 @@ export function createCameraController(dom: HTMLElement, bounds: Rect): CameraCo
       const cy = Math.cos(curYaw);
       const sp = Math.sin(curPitch);
       const cp = Math.cos(curPitch);
-      camera.position.set(curX + sy * cp * curDist, AIM_Y + sp * curDist, curZ + cy * cp * curDist);
-      camera.lookAt(curX, AIM_Y, curZ);
+      const aimY = curElev + AIM_Y;
+      camera.position.set(curX + sy * cp * curDist, aimY + sp * curDist, curZ + cy * cp * curDist);
+      camera.lookAt(curX, aimY, curZ);
       viewDir[0] = sy;
       viewDir[1] = cy;
     }
@@ -768,6 +790,17 @@ export function createCameraController(dom: HTMLElement, bounds: Rect): CameraCo
     setKeyPan(on: boolean): void {
       keyPan = on;
       if (!on) keyMask = 0;
+    },
+    setElevation(y: number, instant = false): void {
+      if (!Number.isFinite(y)) return;
+      goalElev = y;
+      if (instant) {
+        curElev = y;
+        dirty = true;
+      }
+    },
+    get elevation(): number {
+      return curElev;
     },
     reset,
     resize(width: number, height: number): void {

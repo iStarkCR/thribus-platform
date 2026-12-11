@@ -877,6 +877,81 @@ export interface MaintenanceDialogue {
   maintenanceLine(component: string, rng: Rng): string;
 }
 
+// ─── Laje (terraço no topo do prédio) ────────────────────────────────────────
+
+/** Comentário solo de quem sobe para descansar na laje (deque, bar, guarda-sol). */
+export const ROOFTOP_LINES: readonly string[] = [
+  'Daqui de cima a cidade parece outra.',
+  'Valeu cada degrau dessa escada.',
+  'Esse vento aqui em cima renova as ideias.',
+  'Melhor sala de reunião do prédio: céu aberto.',
+  'Cinco minutos de sol e eu volto.',
+  'Dá pra ver o pôr do sol inteiro daqui.',
+  'As floreiras estão bonitas hoje.',
+  'Um suco gelado no balcão e de volta ao trabalho.',
+];
+
+/** Conversas da roda na laje (mesmas regras das threads: `{b}` em fala par, `{a}` em ímpar). */
+export const ROOFTOP_THREADS: readonly Thread[] = [
+  [
+    'Que vista, hein? Dá pra ver a cidade toda.',
+    'Nem parece que estamos no meio da semana.',
+    'Devia ter reunião aqui em cima toda sexta.',
+    'Vou sugerir isso na próxima reunião.',
+  ],
+  [
+    '{b}, já tinha subido aqui no fim da tarde?',
+    'Ainda não. O pôr do sol é bonito daqui?',
+    'É o melhor do prédio. O céu fica alaranjado.',
+    'Hoje eu fico até mais tarde pra ver, {a}.',
+  ],
+  [
+    'Esse guarda-sol salvou o meu dia.',
+    'O sol está forte, mas o vento ajuda.',
+    'Mais cinco minutos e eu desço.',
+    'Fala isso há dez minutos.',
+  ],
+  [
+    'Subi a escada correndo e já me arrependi.',
+    'Ha! Dois andares de academia grátis.',
+    'Pelo menos a vista compensa.',
+    'Compensa. Na volta eu desço devagar.',
+  ],
+  [
+    'Alguém trouxe música pra cá?',
+    'Ainda não. Uma caixinha de som cairia bem.',
+    'Algo tranquilo, pra combinar com o fim de tarde.',
+    'Eu monto a playlist.',
+  ],
+  [
+    'As plantas das floreiras cresceram rápido.',
+    'Alguém está cuidando bem delas.',
+    'Dizem que é o pessoal do 1º andar.',
+    'Então merecem um café por minha conta.',
+  ],
+  [
+    '{b}, bora fazer o almoço do time aqui em cima?',
+    'Boa! Cabe todo mundo no deque.',
+    'A gente traz as mesas do guarda-sol pra perto.',
+    'Fechado. Eu aviso o pessoal, {a}.',
+  ],
+  [
+    'Esse balcão do bar ficou bonito.',
+    'Ficou. A madeira combina com o deque.',
+    'Só falta um café coado aqui em cima.',
+    'Próximo pedido pra reforma.',
+    'Vou anotar.',
+  ],
+];
+
+/** Falas da laje que ainda não estão em DialogueApi (types.ts). */
+export interface RooftopDialogue {
+  /** Comentário solo na laje; null = fica quieto (~35%). */
+  rooftopLine(rng: Rng): string | null;
+  /** Conversa da roda na laje: às vezes um assunto de lá de cima, senão papo normal. */
+  rooftopTalk(a: Persona, b: Persona, rng: Rng): DialogueLine[];
+}
+
 function ceoReport(ceoName: string, doneToday: number, open: number, rng: Rng): string {
   const ceo = firstName(ceoName);
   const n = Math.max(0, Math.round(doneToday));
@@ -901,29 +976,35 @@ function ceoReport(ceoName: string, doneToday: number, open: number, rng: Rng): 
 
 // ─── API ─────────────────────────────────────────────────────────────────────
 
-export const dialogue: DialogueApi & MaintenanceDialogue = {
+/** Thread → falas alternadas com os nomes trocados (`{a}` = quem puxou, `{b}` = o colega). */
+function threadLines(thread: Thread, a: Persona, b: Persona): DialogueLine[] {
+  const nameA = firstName(a.name);
+  const nameB = firstName(b.name);
+  // Replacer em função: nome com "$" não vira padrão especial do replace.
+  return thread.map((text, i) => ({
+    speaker: i % 2 === 0 ? 0 : 1,
+    text: text.replace(/\{a\}/g, () => nameA).replace(/\{b\}/g, () => nameB),
+  }));
+}
+
+function smallTalk(a: Persona, b: Persona, rng: Rng): DialogueLine[] {
+  const r = rng();
+  let bank: readonly Thread[] = GENERIC_THREADS;
+  if (r < 0.45) {
+    if (a.topic !== 'general') bank = TOPIC_THREADS[a.topic];
+  } else if (r < 0.65) {
+    if (b.topic !== 'general') bank = TOPIC_THREADS[b.topic];
+  }
+  return threadLines(pick(bank, rng), a, b);
+}
+
+export const dialogue: DialogueApi & MaintenanceDialogue & RooftopDialogue = {
   topicFor(sectorName, role) {
     const bySector = topicOf(sectorName);
     return bySector !== 'general' ? bySector : topicOf(role);
   },
 
-  smallTalk(a: Persona, b: Persona, rng: Rng): DialogueLine[] {
-    const r = rng();
-    let bank: readonly Thread[] = GENERIC_THREADS;
-    if (r < 0.45) {
-      if (a.topic !== 'general') bank = TOPIC_THREADS[a.topic];
-    } else if (r < 0.65) {
-      if (b.topic !== 'general') bank = TOPIC_THREADS[b.topic];
-    }
-    const thread = pick(bank, rng);
-    const nameA = firstName(a.name);
-    const nameB = firstName(b.name);
-    // Replacer em função: nome com "$" não vira padrão especial do replace.
-    return thread.map((text, i) => ({
-      speaker: i % 2 === 0 ? 0 : 1,
-      text: text.replace(/\{a\}/g, () => nameA).replace(/\{b\}/g, () => nameB),
-    }));
-  },
+  smallTalk,
 
   soloLine(p, place, rng) {
     if (rng() < 0.35) return null;
@@ -962,4 +1043,6 @@ export const dialogue: DialogueApi & MaintenanceDialogue = {
     const c = component.trim();
     return c ? pick(SERVER_MAINTENANCE, rng)(c) : pick(SERVER_LINES, rng);
   },
+  rooftopLine: (rng) => (rng() < 0.35 ? null : pick(ROOFTOP_LINES, rng)),
+  rooftopTalk: (a, b, rng) => (rng() < 0.4 ? threadLines(pick(ROOFTOP_THREADS, rng), a, b) : smallTalk(a, b, rng)),
 };

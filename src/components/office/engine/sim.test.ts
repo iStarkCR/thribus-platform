@@ -1,16 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import { dialogue as realDialogue } from './dialogue';
-import type { MaintenanceDialogue } from './dialogue';
-import { FURNITURE_SIZES } from './furniture-sizes';
+import type { MaintenanceDialogue, RooftopDialogue } from './dialogue';
+import { FURNITURE_SIZES, LEVEL_H } from './furniture-sizes';
 import { buildFloorPlan } from './layout';
 import { NavGrid } from './nav';
 import { OfficeSim } from './sim';
-import { CEO_ID } from './types';
+import { CEO_ID, MEETING_HEAD_GROUP } from './types';
 import type {
+  AgentPose,
   AgentWork,
   DemandEvent,
   DialogueApi,
   FloorPlan,
+  FurnitureSpec,
   NavLike,
   OfficeAgent,
   OfficeAgentStatus,
@@ -19,7 +21,9 @@ import type {
   RoomSpec,
   SimEvent,
   Spot,
+  StairLink,
   Vec2,
+  WallSpec,
 } from './types';
 
 // ─── Fixtures ────────────────────────────────────────────────────────────────
@@ -89,7 +93,7 @@ const straightNav: NavLike = {
   lineClear: () => true,
 };
 
-const fakeDialogue: DialogueApi & MaintenanceDialogue = {
+const fakeDialogue: DialogueApi & MaintenanceDialogue & RooftopDialogue = {
   topicFor: () => 'general',
   smallTalk: (a, b) => [
     { speaker: 0, text: `oi ${b.name}` },
@@ -121,6 +125,12 @@ const fakeDialogue: DialogueApi & MaintenanceDialogue = {
   studioLine: () => 'studio',
   serverLine: (component) => `server ${component ?? '-'}`,
   maintenanceLine: (component) => `maintenance ${component}`,
+  rooftopLine: (rng) => (rng() < 0.5 ? 'rooftop solo' : null),
+  rooftopTalk: (a, b) => [
+    { speaker: 0, text: `laje ${b.name}` },
+    { speaker: 1, text: `laje ${a.name}` },
+    { speaker: 0, text: 'que vista' },
+  ],
 };
 
 const SECTORS: OfficeSector[] = [
@@ -960,23 +970,57 @@ function officeInput(sectorCount: number, perSector: number): OfficeInput {
   return { companyName: 'Empresa Grande', ceoName: 'Diretora', sectors, agents };
 }
 
-/** Mesma montagem do engine: planta e NavGrid reais, com o CEO humano. */
-function makeRealSim(sectorCount: number, perSector: number, seed: number): { sim: OfficeSim; plan: FloorPlan; nav: NavGrid; ids: string[] } {
+type NavFromPlan = (plan: FloorPlan, cell?: number, level?: number) => NavGrid;
+
+/** Uma NavGrid por andar, como o engine monta (planta sem andares = só o térreo). */
+function realNavs(plan: FloorPlan): NavGrid[] {
+  const fromPlan: NavFromPlan = NavGrid.fromPlan;
+  return Array.from({ length: Math.max(1, plan.levels?.length ?? 1) }, (_, level) => fromPlan(plan, 0.25, level));
+}
+
+interface RealSim {
+  sim: OfficeSim;
+  plan: FloorPlan;
+  /** NavGrid do térreo. */
+  nav: NavGrid;
+  navs: NavGrid[];
+  ids: string[];
+  /** No piso andável do próprio andar, ou atravessando um lance (a escada não está na grade). */
+  walkable(p: AgentPose): boolean;
+  /** Spots do andar em que a pose está. */
+  spotsAt(p: AgentPose): Spot[];
+}
+
+/** Mesma montagem do engine: planta e NavGrid reais (uma por andar), com o CEO humano. */
+function makeRealSim(sectorCount: number, perSector: number, seed: number): RealSim {
   const input = officeInput(sectorCount, perSector);
   const plan = buildFloorPlan(input);
-  const nav = NavGrid.fromPlan(plan);
+  const navs = realNavs(plan);
   const people: OfficeAgent[] = [
     ...input.agents,
     { id: CEO_ID, name: 'Diretora', role: 'CEO', sectorId: null, status: 'online', isSupervisor: false, human: true },
   ];
-  const sim = new OfficeSim(plan, nav, people, input.sectors, {
+  const sim = new OfficeSim(plan, navs, people, input.sectors, {
     seed,
     dialogue: fakeDialogue,
     ceoId: CEO_ID,
     supervisorId: input.agents[0].id,
     ceoName: 'Diretora',
   });
-  return { sim, plan, nav, ids: input.agents.map((a) => a.id) };
+  const byLevel = new Map<number, Spot[]>();
+  for (const sp of plan.spots) {
+    const l = sp.level ?? 0;
+    byLevel.set(l, [...(byLevel.get(l) ?? []), sp]);
+  }
+  return {
+    sim,
+    plan,
+    nav: navs[0],
+    navs,
+    ids: input.agents.map((a) => a.id),
+    walkable: (p) => (navs[p.level ?? 0] ?? navs[0]).isWalkable(p.x, p.z) || !!sim.debugStairs()[p.id],
+    spotsAt: (p) => byLevel.get(p.level ?? 0) ?? [],
+  };
 }
 
 /** `each` devolvendo true para a simulação ali mesmo. */
@@ -1021,9 +1065,8 @@ describe('OfficeSim com planta e NavGrid reais', () => {
       [6, 3, 77, 600],
     ];
     for (const [sectors, per, seed, seconds] of cases) {
-      const { sim, plan, nav } = makeRealSim(sectors, per, seed);
+      const { sim, plan, walkable, spotsAt } = makeRealSim(sectors, per, seed);
       const spotById = new Map(plan.spots.map((s) => [s.id, s] as const));
-      const sitSpots = plan.spots.filter((s) => s.pose === 'sit');
       const lastAt = new Map<string, string>();
       const bad: string[] = [];
       runReal(sim, seconds, (step) => {
@@ -1031,13 +1074,13 @@ describe('OfficeSim com planta e NavGrid reais', () => {
         for (const p of sim.poses()) {
           const at = occ.at[p.id];
           if (at) lastAt.set(p.id, at);
-          if (!p.visible || nav.isWalkable(p.x, p.z)) continue;
+          if (!p.visible || walkable(p)) continue;
           const pos: Vec2 = [p.x, p.z];
           const last = lastAt.get(p.id);
           if (onSpotLane(pos, at ? spotById.get(at) : undefined) || onSpotLane(pos, last ? spotById.get(last) : undefined)) continue;
           if (Object.entries(occ.reserved).some(([sid, aid]) => aid === p.id && onSpotLane(pos, spotById.get(sid)))) continue;
           // Sentando/levantando (inclusive desfazendo o encaixe depois de uma interrupção).
-          if (p.anim === 'sit' && sitSpots.some((s) => onSpotLane(pos, s))) continue;
+          if (p.anim === 'sit' && spotsAt(p).some((s) => s.pose === 'sit' && onSpotLane(pos, s))) continue;
           if (bad.length < 5) bad.push(`seed ${seed} t=${(step * REAL_DT).toFixed(2)} ${p.id} (${p.x.toFixed(3)}, ${p.z.toFixed(3)}) ${p.activityLabel}`);
         }
       });
@@ -1091,7 +1134,7 @@ describe('OfficeSim com planta e NavGrid reais', () => {
       let caught = null as { id: string; spot: Spot } | null;
       runReal(sim, 1500, () => {
         for (const p of sim.poses()) {
-          if (!p.visible || p.speed <= 0 || nav.isWalkable(p.x, p.z)) continue;
+          if (!p.visible || p.speed <= 0 || (p.level ?? 0) !== 0 || nav.isWalkable(p.x, p.z)) continue;
           const spot = toilets.find((s) => onSpotLane([p.x, p.z], s, 0.05));
           const d = spot ? Math.hypot(p.x - spot.x, p.z - spot.z) : 0;
           const before = prev.get(p.id);
@@ -1123,7 +1166,7 @@ describe('OfficeSim com planta e NavGrid reais', () => {
   it('sem saltos > 0.2 m por quadro nem parede atravessada em 20 min com interrupções aleatórias (3 seeds)', () => {
     const statuses: OfficeAgentStatus[] = ['online', 'offline', 'standby'];
     for (const seed of [3, 17, 2024]) {
-      const { sim, plan, nav, ids } = makeRealSim(6, 3, seed);
+      const { sim, ids, walkable, spotsAt } = makeRealSim(6, 3, seed);
       const rng = mulberry32(seed * 7919);
       const pick = (): string => ids[Math.floor(rng() * ids.length)];
       const prev = new Map<string, { x: number; z: number; visible: boolean }>();
@@ -1138,7 +1181,7 @@ describe('OfficeSim com planta e NavGrid reais', () => {
           }
           prev.set(p.id, { x: p.x, z: p.z, visible: p.visible });
           // Interrupções soltam reservas no meio do caminho: aqui vale o trecho de qualquer spot.
-          if (p.visible && !nav.isWalkable(p.x, p.z) && !plan.spots.some((s) => onSpotLane([p.x, p.z], s)) && bad.length < 5) {
+          if (p.visible && !walkable(p) && !spotsAt(p).some((s) => onSpotLane([p.x, p.z], s)) && bad.length < 5) {
             bad.push(`seed ${seed} t=${(step * REAL_DT).toFixed(2)} ${p.id} dentro de parede/móvel (${p.x.toFixed(3)}, ${p.z.toFixed(3)}) ${p.activityLabel}`);
           }
         }
@@ -1181,7 +1224,7 @@ describe('OfficeSim no auditório', () => {
     for (const [n, per, seed] of [[6, 3, 5], [6, 3, 11], [4, 4, 23]] as const) {
       const inp = auditoriumInput(n, per);
       const plan = buildFloorPlan(inp);
-      const nav = NavGrid.fromPlan(plan);
+      const nav = realNavs(plan);
       const seats = plan.furniture.filter((f) => f.type === 'auditoriumSeat');
       const fs = FURNITURE_SIZES.auditoriumSeat;
       const spotBy = new Map(plan.spots.map((s) => [s.id, s] as const));
@@ -1204,6 +1247,7 @@ describe('OfficeSim no auditório', () => {
           if (at[p.id]) last.set(p.id, at[p.id] as string);
           if (!p.visible) continue;
           for (const f of seats) {
+            if ((f.level ?? 0) !== (p.level ?? 0)) continue;
             const c = Math.cos(f.rot), s = Math.sin(f.rot);
             const dx = p.x - f.x, dz = p.z - f.z;
             const lx = dx * c - dz * s, lz = dx * s + dz * c;
@@ -1217,5 +1261,879 @@ describe('OfficeSim no auditório', () => {
     }
     expect(trainings).toBeGreaterThan(0);
     expect(bad).toEqual([]);
+  });
+});
+
+// ─── Prédio com andares (térreo, 1º andar, laje) ─────────────────────────────
+
+const ELEV = [0, 3.2, 6.4];
+
+function onLevel<T extends { level?: number }>(item: T, level: number): T {
+  return { ...item, level };
+}
+
+/**
+ * Prédio 24 × 14 com escada em U no canto nordeste (lounge), como na planta real: lance A
+ * (térreo → 1º) na pista sul subindo de oeste para leste, lance B (1º → laje) na pista norte
+ * subindo de leste para oeste. Térreo: setor (parede com 2 portas), corredor, reunião, COO,
+ * banheiro, lounge com café e terraço externo. 1º andar: estúdio e auditório com paredes e
+ * portas próprias (em outro x que as do térreo), leitura, descompressão, lounge com café.
+ * Laje: deque com dois conjuntos de assentos e o balcão do bar.
+ */
+function makeLevelsPlan(): FloorPlan {
+  const desks = Array.from({ length: 7 }, (_, i) => sit(`desk-l${i + 1}`, 'desk', 2 + i * 2.2, 2, 0, 'sec', { agentId: `l${i + 1}` }));
+  const ground: Spot[] = [
+    ...desks,
+    sit('coo-desk', 'cooDesk', 10.5, 12.8, Math.PI, 'coo', { agentId: 'sup' }),
+    stand('coo-visitor', 'visitor', 10.5, 10.6, Math.PI, 'coo'),
+    stand('coffee', 'coffee', 20, 4.2, Math.PI, 'lounge'),
+    stand('water', 'water', 22.5, 4.2, Math.PI, 'lounge'),
+    sit('lsofa-1', 'sofa', 19.5, 11, Math.PI, 'lounge', { group: 'lsofa' }),
+    sit('lsofa-2', 'sofa', 20.5, 11, Math.PI, 'lounge', { group: 'lsofa' }),
+    stand('talk-1', 'standTalk', 21.5, 7, Math.PI / 2, 'lounge', { group: 'ltalk' }),
+    stand('talk-2', 'standTalk', 22.5, 7, -Math.PI / 2, 'lounge', { group: 'ltalk' }),
+    stand('toilet', 'toilet', 15, 12.5, 0, 'bath'),
+    stand('sink', 'sink', 17, 9.2, Math.PI, 'bath'),
+    stand('meet-host', 'meetingHost', 1, 11, Math.PI / 2, 'meet'),
+    ...[10, 11, 12].flatMap((z) => [sit(`meet-w${z}`, 'meeting', 3, z, Math.PI / 2, 'meet'), sit(`meet-e${z}`, 'meeting', 5.5, z, -Math.PI / 2, 'meet')]),
+    sit('terrace-seat', 'outdoorSeat', 26, 7, -Math.PI / 2, 'terrace'),
+  ];
+  const first: Spot[] = [
+    stand('studio-stage', 'studioStage', 2, 2.5, 0, 'studio'),
+    sit('pod-1', 'studioSeat', 5, 3.5, Math.PI / 2, 'studio', { group: 'pod' }),
+    sit('pod-2', 'studioSeat', 7, 3.5, -Math.PI / 2, 'studio', { group: 'pod' }),
+    sit('read-1', 'armchair', 11, 3, Math.PI, 'reading-1', { group: 'read' }),
+    sit('read-2', 'armchair', 13, 3, Math.PI, 'reading-1', { group: 'read' }),
+    stand('stage', 'stage', 1, 11, Math.PI / 2, 'auditorium'),
+    ...Array.from({ length: 6 }, (_, i) => sit(`aud-${i}`, 'audience', 4.5 + Math.floor(i / 3) * 1.5, 10 + (i % 3) * 1.2, -Math.PI / 2, 'auditorium', { group: 'auditorium' })),
+    sit('bean-1', 'beanbag', 12, 11, Math.PI, 'chill-1', { group: 'chill' }),
+    sit('bean-2', 'beanbag', 13.2, 11, Math.PI, 'chill-1', { group: 'chill' }),
+    stand('coffee-1', 'coffee', 20, 4.2, Math.PI, 'lounge-1'),
+    sit('l1sofa-1', 'sofa', 20, 10, Math.PI, 'lounge-1', { group: 'l1sofa' }),
+    sit('l1sofa-2', 'sofa', 21, 10, Math.PI, 'lounge-1', { group: 'l1sofa' }),
+  ].map((s) => onLevel(s, 1));
+  const roof: Spot[] = [
+    ...[19.5, 20.5, 21.5].map((x, i) => sit(`roof-sofa-${i}`, 'rooftopSeat', x, 7, Math.PI, 'rooftop', { group: 'roof-sofa' })),
+    ...[19.5, 21, 22.5].map((x, i) => sit(`roof-parasol-${i}`, 'rooftopSeat', x, 11.5, 0, 'rooftop', { group: 'roof-parasol' })),
+    ...[9, 10, 11].map((z, i) => stand(`roof-bar-${i}`, 'rooftopBar', 17, z, -Math.PI / 2, 'rooftop', { group: 'roof-bar' })),
+  ].map((s) => onLevel(s, 2));
+  const wall = (id: string, a: Vec2, b: Vec2, doors: Array<[number, number]>, level: number): WallSpec => ({
+    id,
+    a,
+    b,
+    exterior: false,
+    normal: [0, 1],
+    thickness: 0.12,
+    height: 2.8,
+    openings: doors.map(([t0, t1]) => ({ t0, t1, kind: 'door' as const })),
+    level,
+  });
+  const block = (id: string, type: FurnitureSpec['type'], x: number, z: number, w: number, d: number, roomId: string, level: number): FurnitureSpec => ({
+    id,
+    type,
+    x,
+    z,
+    rot: 0,
+    roomId,
+    footprint: { w, d },
+    level,
+  });
+  return {
+    bounds: { x: 0, z: 0, w: 24, d: 14 },
+    site: { x: -4, z: -4, w: 33, d: 22 },
+    rooms: [
+      room('sec', 'sector', 0, 0, 18, 6),
+      room('corr', 'corridor', 0, 6, 18, 2),
+      room('meet', 'meeting', 0, 8, 8, 6),
+      room('coo', 'coo', 8, 8, 5, 6),
+      room('bath', 'bathroom', 13, 8, 5, 6),
+      room('lounge', 'lounge', 18, 0, 6, 14),
+      { ...room('terrace', 'terrace', 24, 4, 4, 6), outdoor: true },
+      ...[
+        room('studio', 'studio', 0, 0, 8, 6),
+        room('reading-1', 'lounge', 8, 0, 10, 6),
+        room('corridor-1', 'corridor', 0, 6, 18, 2),
+        room('auditorium', 'auditorium', 0, 8, 9, 6),
+        room('chill-1', 'lounge', 9, 8, 9, 6),
+        room('lounge-1', 'lounge', 18, 0, 6, 14),
+        room('stairwell-1', 'stairwell', 19, 1.4, 3.6, 1.2),
+      ].map((r) => onLevel(r, 1)),
+      { ...room('rooftop', 'rooftop', 16, 0, 8, 14), outdoor: true, floor: 'deck', level: 2 },
+    ],
+    walls: [
+      wall('w-sec', [0, 6], [18, 6], [[4, 5], [14, 15]], 0),
+      wall('w-studio', [0, 6], [8, 6], [[1, 2]], 1),
+      wall('w-aud', [0, 8], [9, 8], [[7, 8]], 1),
+    ],
+    furniture: [
+      block('lounge:stairs-0', 'stairs', 20.8, 1.4, 3.6, 2.4, 'lounge', 0),
+      block('lounge-1:stairs-0', 'stairs', 20.8, 0.8, 3.6, 1.2, 'lounge-1', 1),
+      block('stairwell-1:railing-0', 'railing', 20.8, 2.0, 3.6, 1.2, 'stairwell-1', 1),
+      block('rooftop:stairHouse-0', 'stairHouse', 21, 1.5, 4.2, 3.0, 'rooftop', 2),
+      block('rooftop:barCounter-0', 'barCounter', 16.5, 10, 0.6, 3.4, 'rooftop', 2),
+    ],
+    spots: [...ground, ...first, ...roof],
+    entrance: [-2, 7],
+    deskByAgent: Object.fromEntries(desks.map((d) => [d.agentId as string, d.id])),
+    roomBySector: {},
+    companyName: 'Teste',
+    levels: [
+      { index: 0, label: 'Térreo', elevation: 0, kind: 'floor' },
+      { index: 1, label: '1º andar', elevation: 3.2, kind: 'floor' },
+      { index: 2, label: 'Laje', elevation: 6.4, kind: 'roof' },
+    ],
+    stairs: [
+      { id: 'stair-a', lower: 0, upper: 1, bottom: [18.4, 2.0], top: [23.3, 2.0], path: [[18.4, 2.0], [19.0, 2.0], [22.6, 2.0], [23.3, 2.0]] },
+      { id: 'stair-b', lower: 1, upper: 2, bottom: [23.3, 0.8], top: [18.4, 0.8], path: [[23.3, 0.8], [22.6, 0.8], [19.0, 0.8], [18.4, 0.8]] },
+    ],
+  };
+}
+
+/** NavGrid de um andar: só as peças daquele andar; acima do térreo a grade cobre o prédio (ou o deque). */
+function levelNav(plan: FloorPlan, level: number): NavGrid {
+  const on = (l: number | undefined) => (l ?? 0) === level;
+  const flat = <T extends { level?: number }>(x: T): T => ({ ...x, level: undefined });
+  const deck = plan.rooms.find((r) => r.kind === 'rooftop')?.rect ?? plan.bounds;
+  const area = level === 0 ? plan.site : level === 1 ? plan.bounds : deck;
+  return NavGrid.fromPlan({
+    ...plan,
+    bounds: level === 2 ? deck : plan.bounds,
+    site: area,
+    levels: undefined,
+    stairs: undefined,
+    rooms: plan.rooms.filter((r) => on(r.level)).map(flat),
+    walls: plan.walls.filter((w) => on(w.level)).map(flat),
+    furniture: plan.furniture.filter((f) => on(f.level)).map(flat),
+    spots: plan.spots.filter((s) => on(s.level)).map(flat),
+  });
+}
+
+const LEVEL_SECTORS: OfficeSector[] = [
+  { id: 's1', name: 'Tecnologia', color: '#6B8F5E', sortOrder: 0 },
+  { id: 's2', name: 'Receita', color: '#C6A45A', sortOrder: 1 },
+  { id: 's3', name: 'Marketing', color: '#8CC47A', sortOrder: 2 },
+];
+
+function makeLevelsAgents(withCeo = false): OfficeAgent[] {
+  const list: OfficeAgent[] = [
+    { id: 'l1', name: 'Atena', role: 'Dev', sectorId: 's1', status: 'online', isSupervisor: false },
+    { id: 'l2', name: 'Ogilvy', role: 'Conteúdo', sectorId: 's3', status: 'online', isSupervisor: false },
+    { id: 'l3', name: 'Turing', role: 'Vendas', sectorId: 's2', status: 'online', isSupervisor: false },
+    { id: 'l4', name: 'Lia', role: 'Social media', sectorId: 's3', status: 'online', isSupervisor: false },
+    { id: 'l5', name: 'Nina', role: 'Analista', sectorId: 's2', status: 'online', isSupervisor: false },
+    { id: 'l6', name: 'Caio', role: 'Analista', sectorId: 's2', status: 'online', isSupervisor: false },
+    { id: 'l7', name: 'Hera', role: 'Dev', sectorId: 's1', status: 'online', isSupervisor: false },
+    { id: 'sup', name: 'Bukowiski', role: 'COO', sectorId: null, status: 'online', isSupervisor: true },
+  ];
+  if (withCeo) list.push({ id: CEO_ID, name: 'Charles', role: 'CEO', sectorId: null, status: 'online', isSupervisor: false, human: true });
+  return list;
+}
+
+interface LevelsSim {
+  sim: OfficeSim;
+  plan: FloorPlan;
+  navs: NavGrid[];
+  spotById: Map<string, Spot>;
+}
+
+function makeLevelsSim(seed: number, opts: { withCeo?: boolean; agents?: OfficeAgent[]; dialogue?: DialogueApi & MaintenanceDialogue & RooftopDialogue } = {}): LevelsSim {
+  const plan = makeLevelsPlan();
+  const navs = [0, 1, 2].map((l) => levelNav(plan, l));
+  const sim = new OfficeSim(plan, navs, opts.agents ?? makeLevelsAgents(opts.withCeo), LEVEL_SECTORS, {
+    seed,
+    dialogue: opts.dialogue ?? fakeDialogue,
+    ceoId: CEO_ID,
+    supervisorId: 'sup',
+    ceoName: 'Charles',
+  });
+  return { sim, plan, navs, spotById: new Map(plan.spots.map((s) => [s.id, s] as const)) };
+}
+
+const LDT = 1 / 20;
+
+/** `each` devolvendo true para ali mesmo. Devolve se parou antes do fim. */
+function runLevels(sim: OfficeSim, seconds: number, each?: (events: SimEvent[], step: number) => boolean | void): boolean {
+  const steps = Math.round(seconds / LDT);
+  for (let i = 0; i < steps; i++) {
+    sim.update(LDT, i * LDT * 1000);
+    if (each?.(sim.drainEvents(), i) === true) return true;
+  }
+  return false;
+}
+
+/** Tempo máximo de um lance: o maior `path` na velocidade de escada do passo mais lento (+ folga). */
+function maxStairTime(plan: FloorPlan): number {
+  let len = 0;
+  for (const st of plan.stairs ?? []) {
+    let l = 0;
+    for (let i = 1; i < st.path.length; i++) l += Math.hypot(st.path[i][0] - st.path[i - 1][0], st.path[i][1] - st.path[i - 1][1]);
+    len = Math.max(len, l);
+  }
+  // 0.45 m/s para quem anda a 1.2 m/s; o passo mais lento do time é 1.1 m/s. Folga para a mão desviada.
+  return (len + 0.6) / (0.45 * (1.1 / 1.2)) + 1;
+}
+
+/**
+ * Checagens de continuidade por quadro, para todo mundo: sem salto em XZ, floorY igual à
+ * elevação do andar fora da escada, andar só troca no lance (na metade), ninguém parado
+ * nem esquecido na escada. Devolve as violações (até `max`).
+ */
+function stairWatcher(sim: OfficeSim, plan: FloorPlan, max = 8) {
+  const maxRun = maxStairTime(plan);
+  const prev = new Map<string, { x: number; z: number; visible: boolean; level: number; floorY: number; stair: string | null }>();
+  const onStairSince = new Map<string, number>();
+  const bad: string[] = [];
+  const runs: Array<{ id: string; stair: string; up: boolean | null; at: number; from: number }> = [];
+  const current = new Map<string, (typeof runs)[number]>();
+  let t = 0;
+  return {
+    bad,
+    runs,
+    tick(): void {
+      t += LDT;
+      const stairs = sim.debugStairs();
+      for (const p of sim.poses()) {
+        const q = prev.get(p.id);
+        const st = stairs[p.id];
+        const level = p.level ?? 0;
+        const floorY = p.floorY ?? 0;
+        const tag = `t=${t.toFixed(2)} ${p.id} (${p.activityLabel})`;
+        if (q && q.visible && p.visible) {
+          const d = Math.hypot(p.x - q.x, p.z - q.z);
+          if (d >= 0.2) bad.push(`${tag} salto ${d.toFixed(3)} m`);
+          if (Math.abs(floorY - q.floorY) > 0.1) bad.push(`${tag} floorY pulou ${q.floorY.toFixed(2)} → ${floorY.toFixed(2)}`);
+          if (level !== q.level && !(st || q.stair)) bad.push(`${tag} trocou de andar fora da escada ${q.level} → ${level}`);
+          if (level !== q.level && st && Math.abs(floorY - (ELEV[q.level] + ELEV[level]) / 2) > 0.15) bad.push(`${tag} trocou de andar longe da metade (floorY ${floorY.toFixed(2)})`);
+        }
+        if (!st && Math.abs(floorY - ELEV[level]) > 1e-6) bad.push(`${tag} floorY ${floorY} fora da escada no andar ${level}`);
+        if (st) {
+          if (p.speed <= 0) bad.push(`${tag} parado na escada`);
+          if (p.y !== 0) bad.push(`${tag} sentado na escada`);
+          const since = onStairSince.get(p.id) ?? t;
+          onStairSince.set(p.id, since);
+          if (t - since > maxRun) bad.push(`${tag} preso na escada há ${(t - since).toFixed(1)} s`);
+          if (!q?.stair) {
+            const run = { id: p.id, stair: st, up: null, at: t, from: floorY };
+            runs.push(run);
+            current.set(p.id, run);
+          }
+          // Sentido: assim que a altura sai do patamar de partida.
+          const run = current.get(p.id);
+          if (run && run.up === null && floorY !== run.from) run.up = floorY > run.from;
+        } else {
+          onStairSince.delete(p.id);
+          current.delete(p.id);
+        }
+        prev.set(p.id, { x: p.x, z: p.z, visible: p.visible, level, floorY, stair: st });
+      }
+      if (bad.length > max) bad.length = max;
+    },
+  };
+}
+
+describe('OfficeSim com andares (planta de teste)', () => {
+  it('avatar sobe ao 1º andar e senta, vai à laje e desce ao térreo: escada contínua, andar troca na metade', () => {
+    const { sim, plan, spotById } = makeLevelsSim(3, { withCeo: true });
+    sim.setControlled(CEO_ID, true);
+    const w = stairWatcher(sim, plan);
+    const levels: number[] = [];
+    const follow = (seconds: number) =>
+      runLevels(sim, seconds, () => {
+        w.tick();
+        const l = sim.getPose(CEO_ID)?.level ?? 0;
+        if (levels[levels.length - 1] !== l) levels.push(l);
+      });
+
+    // Pufe do 1º andar (clique perto dele, no andar em vista = 1).
+    expect(sim.commandMove(CEO_ID, 12.1, 11.1, 12.1, 11.1, 1)).toBe(true);
+    follow(LDT);
+    expect(sim.getPose(CEO_ID)?.activityLabel).toBe('Subindo para o 1º andar');
+    follow(70);
+    let p = sim.getPose(CEO_ID);
+    expect(sim.debugOccupancy().at[CEO_ID]).toBe('bean-1');
+    expect(p?.level).toBe(1);
+    expect(p?.floorY).toBeCloseTo(3.2, 6);
+    expect(p?.y).toBeGreaterThan(0);
+    expect(levels).toEqual([0, 1]);
+
+    // Assento da laje.
+    expect(sim.commandMove(CEO_ID, 20.4, 7.1, 20.4, 7.1, 2)).toBe(true);
+    follow(60);
+    p = sim.getPose(CEO_ID);
+    const roofSeat = sim.debugOccupancy().at[CEO_ID];
+    expect(roofSeat && spotById.get(roofSeat)?.kind).toBe('rooftopSeat');
+    expect(p?.level).toBe(2);
+    expect(p?.floorY).toBeCloseTo(6.4, 6);
+
+    // Corredor do térreo: dois lances para baixo.
+    expect(sim.commandMove(CEO_ID, 9, 7, 9, 7, 0)).toBe(true);
+    follow(LDT);
+    expect(sim.getPose(CEO_ID)?.activityLabel).toBe('Descendo para o térreo');
+    follow(90);
+    p = sim.getPose(CEO_ID);
+    expect(p && Math.hypot(p.x - 9, p.z - 7)).toBeLessThan(0.05);
+    expect(p?.level).toBe(0);
+    expect(p?.floorY).toBe(0);
+    expect(levels).toEqual([0, 1, 2, 1, 0]);
+    const mine = w.runs.filter((r) => r.id === CEO_ID).map((r) => r.stair);
+    expect(mine).toEqual(['stair-a', 'stair-b', 'stair-b', 'stair-a']);
+    expect(w.bad).toEqual([]);
+  });
+
+  it('API do avatar: sem andar fica no andar atual; andar inexistente devolve false', () => {
+    const { sim } = makeLevelsSim(4, { withCeo: true });
+    sim.setControlled(CEO_ID, true);
+    expect(sim.commandMove(CEO_ID, 12, 11, 12, 11, 1)).toBe(true);
+    runLevels(sim, 70);
+    expect(sim.getPose(CEO_ID)?.level).toBe(1);
+    // Chamada antiga (sem andar): continua no 1º andar.
+    expect(sim.commandMove(CEO_ID, 14, 7)).toBe(true);
+    runLevels(sim, 20);
+    const p = sim.getPose(CEO_ID);
+    expect(p?.level).toBe(1);
+    expect(p && Math.hypot(p.x - 14, p.z - 7)).toBeLessThan(0.05);
+    expect(sim.commandMove(CEO_ID, 14, 7, 14, 7, 3)).toBe(false);
+    expect(sim.commandMove(CEO_ID, 14, 7, 14, 7, -1)).toBe(false);
+    expect(sim.commandMove(CEO_ID, 14, 7, 14, 7, 0.5)).toBe(false);
+  });
+
+  it('avatar no teclado: empurrar para dentro do lance sobe a escada sozinho', () => {
+    const { sim, plan } = makeLevelsSim(5, { withCeo: true });
+    sim.setControlled(CEO_ID, true);
+    expect(sim.commandMove(CEO_ID, 18.4, 2.0)).toBe(true);
+    runLevels(sim, 40);
+    expect(Math.hypot((sim.getPose(CEO_ID)?.x ?? 0) - 18.4, (sim.getPose(CEO_ID)?.z ?? 0) - 2.0)).toBeLessThan(0.05);
+    sim.steer(CEO_ID, 1, 0);
+    const w = stairWatcher(sim, plan);
+    let climbed = false;
+    runLevels(sim, 3, () => {
+      w.tick();
+      if (sim.debugStairs()[CEO_ID] === 'stair-a') climbed = true;
+    });
+    expect(climbed).toBe(true);
+    // Soltar o teclado no meio do lance não para ninguém na escada.
+    sim.steer(CEO_ID, 0, 0);
+    runLevels(sim, 15, () => {
+      w.tick();
+    });
+    const p = sim.getPose(CEO_ID);
+    expect(sim.debugStairs()[CEO_ID]).toBe(null);
+    expect(p?.level).toBe(1);
+    expect(p?.floorY).toBeCloseTo(3.2, 6);
+    expect(p?.speed).toBe(0);
+    expect(w.bad).toEqual([]);
+  });
+
+  it('escolhas por andar: café do próprio andar; quem está em cima desce para o banheiro', () => {
+    let fromUpstairs = 0;
+    let sameFloor = 0;
+    let otherFloor = 0;
+    let toiletFromAbove = 0;
+    for (const seed of [1, 2, 3]) {
+      const { sim } = makeLevelsSim(seed);
+      const held = new Map<string, Set<string>>();
+      /** Andar em que cada um estava (fora da escada) no quadro anterior: o da decisão. */
+      const floorOf = new Map<string, number>();
+      const cameDown = new Set<string>();
+      runLevels(sim, 1500, () => {
+        const { reserved, at } = sim.debugOccupancy();
+        const stairs = sim.debugStairs();
+        const now = new Map<string, Set<string>>();
+        for (const [spotId, id] of Object.entries(reserved)) {
+          const set = now.get(id) ?? new Set<string>();
+          set.add(spotId);
+          now.set(id, set);
+        }
+        for (const p of sim.poses()) {
+          const mine = now.get(p.id) ?? new Set<string>();
+          const old = held.get(p.id) ?? new Set<string>();
+          const lv = floorOf.get(p.id) ?? 0;
+          for (const sid of mine) {
+            if (old.has(sid)) continue;
+            if (sid === 'toilet' && lv > 0) cameDown.add(p.id);
+            if ((sid !== 'coffee' && sid !== 'coffee-1') || lv === 2) continue;
+            if (lv === 1) fromUpstairs++;
+            if ((sid === 'coffee-1') === (lv === 1)) sameFloor++;
+            else otherFloor++;
+          }
+          held.set(p.id, mine);
+          if (at[p.id] === 'toilet' && cameDown.has(p.id)) {
+            toiletFromAbove++;
+            cameDown.delete(p.id);
+          }
+          if (!stairs[p.id]) floorOf.set(p.id, p.level ?? 0);
+        }
+      });
+    }
+    expect(sameFloor + otherFloor).toBeGreaterThan(10);
+    expect(sameFloor / (sameFloor + otherFloor)).toBeGreaterThan(0.8);
+    expect(fromUpstairs).toBeGreaterThan(0);
+    expect(toiletFromAbove).toBeGreaterThan(0);
+  });
+});
+
+/** Até alguém (fora `skip`) estar parado num andar de cima, fora da escada. */
+function runUntilUpstairs(sim: OfficeSim, seconds: number, level: number, skip: ReadonlySet<string> = new Set()): string | null {
+  let who: string | null = null;
+  runLevels(sim, seconds, () => {
+    const st = sim.debugStairs();
+    const at = sim.debugOccupancy().at;
+    for (const p of sim.poses()) {
+      if (skip.has(p.id) || st[p.id] || (p.level ?? 0) !== level || !at[p.id] || p.speed > 0) continue;
+      who = p.id;
+      return true;
+    }
+  });
+  return who;
+}
+
+describe('OfficeSim com andares: vida no prédio', () => {
+  it('treinamento e estúdio continuam no 1º andar; a laje recebe visitas, bar e rodas de conversa', () => {
+    const seen = { training: false, studio: false, roof: false, bar: false, roofTalk: false };
+    const feeds: string[] = [];
+    for (const seed of [1, 2, 3, 4]) {
+      const { sim, spotById } = makeLevelsSim(seed);
+      runLevels(sim, 1800, (ev) => {
+        const { at } = sim.debugOccupancy();
+        const pose = (id: string) => sim.getPose(id);
+        for (const e of ev) {
+          if (e.type === 'feed') feeds.push(e.text);
+          if (e.type === 'say' && e.text.startsWith('laje ')) {
+            const sid = at[e.agentId];
+            const p = pose(e.agentId);
+            if (sid && spotById.get(sid)?.level === 2 && p?.level === 2) seen.roofTalk = true;
+          }
+        }
+        const sup = pose('sup');
+        if (at.sup === 'stage' && sup?.anim === 'present' && sup.level === 1 && sup.floorY === 3.2) {
+          const seated = Object.entries(at).filter(([id, sid]) => sid?.startsWith('aud-') && pose(id)?.level === 1 && (pose(id)?.y ?? 0) > 0);
+          if (seated.length >= 3) seen.training = true;
+        }
+        for (const [id, sid] of Object.entries(at)) {
+          const p = pose(id);
+          const s = sid ? spotById.get(sid) : undefined;
+          if (!p || !s) continue;
+          if ((id === 'l2' || id === 'l4') && p.level === 1 && ((sid === 'studio-stage' && p.anim === 'present') || (sid?.startsWith('pod-') && p.activity === 'working'))) seen.studio = true;
+          if ((s.kind === 'rooftopSeat' || s.kind === 'rooftopBar') && p.level === 2 && p.floorY === 6.4) {
+            seen.roof = true;
+            if (s.kind === 'rooftopBar' && p.held === 'mug' && p.anim === 'drink') seen.bar = true;
+          }
+        }
+      });
+    }
+    expect(seen).toEqual({ training: true, studio: true, roof: true, bar: true, roofTalk: true });
+    expect(feeds).toContain('Treinamento no auditório');
+    expect(feeds.some((f) => / e .+ conversando na laje$/.test(f))).toBe(true);
+  });
+
+  it('reunião geral: quem está no 1º andar ou na laje desce para a sala de reunião', () => {
+    const { sim, spotById } = makeLevelsSim(2);
+    const up1 = runUntilUpstairs(sim, 1800, 1);
+    expect(up1).not.toBeNull();
+    const up2 = runUntilUpstairs(sim, 1800, 2);
+    expect(up2).not.toBeNull();
+    const upstairs = [...new Set([up1, up2])] as string[];
+    expect(sim.callAllHands()).toBe(true);
+    let allIn = false;
+    runLevels(sim, 180, () => {
+      const at = sim.debugOccupancy().at;
+      allIn = sim.poses().every((p) => {
+        const sid = at[p.id];
+        return !!sid && (sid.startsWith('allhands-stand') || spotById.get(sid)?.roomId === 'meet');
+      });
+      return allIn;
+    });
+    expect(allIn).toBe(true);
+    for (const id of upstairs) {
+      expect(sim.getPose(id)?.level).toBe(0);
+      expect(sim.getPose(id)?.floorY).toBe(0);
+    }
+  });
+
+  it('chamado do supervisor e kickoff chegam a quem está em outro andar', () => {
+    const { sim } = makeLevelsSim(3);
+    const x = runUntilUpstairs(sim, 1800, 1, new Set(['sup']));
+    expect(x).not.toBeNull();
+    if (!x) return;
+    const name = makeLevelsAgents().find((a) => a.id === x)?.name;
+    sim.pushEvents([{ kind: 'delegation', from: 'sup', to: x, title: 'Relatório', demandId: 'd1' }]);
+    let visited = false;
+    const events: SimEvent[] = [];
+    runLevels(sim, 180, (ev) => {
+      events.push(...ev);
+      if (sim.debugOccupancy().at[x] === 'coo-visitor' && sim.getPose(x)?.level === 0) visited = true;
+    });
+    expect(visited).toBe(true);
+    expect(says(events, 'sup').some((e) => e.text === `delegate ${name} Relatório`)).toBe(true);
+    expect(says(events, x).some((e) => e.text === 'accept Bukowiski')).toBe(true);
+
+    const y = runUntilUpstairs(sim, 1800, 1, new Set(['sup', 'l1', 'l3']));
+    expect(y).not.toBeNull();
+    if (!y) return;
+    sim.pushEvents([{ kind: 'kickoff', lead: 'l1', members: [y, 'l3'], title: 'Plano', demandId: 'k1' }]);
+    let seated = false;
+    const kick: SimEvent[] = [];
+    runLevels(sim, 150, (ev) => {
+      kick.push(...ev);
+      const sid = sim.debugOccupancy().at[y];
+      if (sid?.startsWith('meet-') && sim.getPose(y)?.level === 0) seated = true;
+    });
+    expect(seated).toBe(true);
+    expect(says(kick, y).some((e) => e.text === 'member Plano')).toBe(true);
+  });
+
+  it('20 min com eventos aleatórios: sem parede atravessada em nenhum andar, sem salto, ninguém parado ou preso na escada (3 seeds)', () => {
+    const statuses: OfficeAgentStatus[] = ['online', 'offline', 'standby'];
+    for (const seed of [3, 17, 2024]) {
+      const { sim, navs, plan } = makeLevelsSim(seed, { withCeo: true });
+      const ids = makeLevelsAgents().map((a) => a.id);
+      const rng = mulberry32(seed * 7919);
+      const pick = (): string => ids[Math.floor(rng() * ids.length)];
+      const w = stairWatcher(sim, plan);
+      const bad: string[] = [];
+      let n = 0;
+      runLevels(sim, 1200, (_ev, step) => {
+        w.tick();
+        const st = sim.debugStairs();
+        const { at, reserved } = sim.debugOccupancy();
+        const used = new Set<string>();
+        for (const [agentId, spotId] of Object.entries(at)) {
+          if (!spotId) continue;
+          if (used.has(spotId) || reserved[spotId] !== agentId) bad.push(`t=${(step * LDT).toFixed(2)} ${spotId} dividido`);
+          used.add(spotId);
+        }
+        for (const p of sim.poses()) {
+          if (!p.visible || st[p.id]) continue;
+          const level = p.level ?? 0;
+          if (navs[level].isWalkable(p.x, p.z) || plan.spots.some((s) => (s.level ?? 0) === level && onSpotLane([p.x, p.z], s))) continue;
+          if (bad.length < 5) bad.push(`seed ${seed} t=${(step * LDT).toFixed(2)} ${p.id} dentro de parede/móvel no andar ${level} (${p.x.toFixed(3)}, ${p.z.toFixed(3)}) ${p.activityLabel}`);
+        }
+        if (rng() < LDT / 1.5) {
+          const r = rng();
+          const id = pick();
+          const title = `Demanda ${n}`;
+          const demandId = `d${n++}`;
+          if (r < 0.2) sim.setStatus(id, statuses[Math.floor(rng() * statuses.length)]);
+          else if (r < 0.25) sim.callAllHands();
+          else if (r < 0.3) sim.endAllHands();
+          else {
+            const ev: DemandEvent =
+              r < 0.4
+                ? { kind: 'kickoff', lead: id, members: [pick(), pick()], title, demandId }
+                : r < 0.55
+                  ? { kind: 'delegation', from: rng() < 0.5 ? 'sup' : CEO_ID, to: id, title, demandId }
+                  : r < 0.7
+                    ? { kind: 'handoff', from: pick(), to: id, title, demandId }
+                    : r < 0.8
+                      ? { kind: 'error', agentId: id, title, demandId }
+                      : { kind: rng() < 0.5 ? 'done' : 'started', agentId: id, title, demandId };
+            sim.pushEvents([ev]);
+          }
+        }
+        if (step % 400 === 0) {
+          // Avatar para um andar qualquer de vez em quando (controle liga e desliga).
+          sim.setControlled(CEO_ID, rng() < 0.7);
+          sim.commandMove(CEO_ID, 2 + rng() * 20, 1 + rng() * 12, 2 + rng() * 20, 1 + rng() * 12, Math.floor(rng() * 3));
+        }
+      });
+      expect(bad).toEqual([]);
+      expect(w.bad).toEqual([]);
+      expect(w.runs.length).toBeGreaterThan(10);
+    }
+  });
+
+  it('mesmo seed reproduz as mesmas poses (com andar e altura)', () => {
+    const snap = (seed: number) => {
+      const { sim } = makeLevelsSim(seed);
+      runLevels(sim, 600);
+      return sim.poses().map((p) => [p.id, p.x.toFixed(6), p.z.toFixed(6), p.level, (p.floorY ?? 0).toFixed(6), p.anim].join('|'));
+    };
+    expect(snap(11)).toEqual(snap(11));
+    expect(snap(11)).not.toEqual(snap(12));
+  });
+
+  it('escada: dois no mesmo sentido não começam juntos; quem sobe e quem desce usam lados opostos do lance', () => {
+    const starts = new Map<string, number[]>();
+    const sideUp: number[] = [];
+    const sideDown: number[] = [];
+    for (const seed of [1, 2, 3]) {
+      const { sim, plan } = makeLevelsSim(seed);
+      const w = stairWatcher(sim, plan);
+      runLevels(sim, 1500, () => {
+        w.tick();
+        const st = sim.debugStairs();
+        for (const p of sim.poses()) {
+          // Meio do lance A (pista em x 19..22.6, eixo z = 2.0).
+          if (st[p.id] !== 'stair-a' || p.x < 20 || p.x > 21.6) continue;
+          const run = [...w.runs].reverse().find((r) => r.id === p.id);
+          if (run?.up === true) sideUp.push(p.z - 2.0);
+          else if (run?.up === false) sideDown.push(p.z - 2.0);
+        }
+      });
+      expect(w.bad).toEqual([]);
+      for (const r of w.runs) {
+        expect(r.up).not.toBeNull();
+        const key = `${seed}:${r.stair}:${r.up ? 'u' : 'd'}`;
+        const list = starts.get(key) ?? [];
+        list.push(r.at);
+        starts.set(key, list);
+      }
+    }
+    let pairs = 0;
+    for (const list of starts.values()) {
+      for (let i = 1; i < list.length; i++) {
+        pairs++;
+        expect(list[i] - list[i - 1]).toBeGreaterThanOrEqual(1.1 - 1e-6);
+      }
+    }
+    expect(pairs).toBeGreaterThan(5);
+    expect(sideUp.length).toBeGreaterThan(0);
+    expect(sideDown.length).toBeGreaterThan(0);
+    // Lance A sobe para leste: a mão de subida fica ao sul do eixo, a de descida ao norte.
+    for (const d of sideUp) expect(d).toBeCloseTo(0.2, 5);
+    for (const d of sideDown) expect(d).toBeCloseTo(-0.2, 5);
+  });
+
+  it('nav só do térreo (chamada antiga): a planta com andares fica toda no térreo', () => {
+    const plan = makeLevelsPlan();
+    const sim = new OfficeSim(plan, levelNav(plan, 0), makeLevelsAgents(true), LEVEL_SECTORS, {
+      seed: 5,
+      dialogue: fakeDialogue,
+      ceoId: CEO_ID,
+      supervisorId: 'sup',
+      ceoName: 'Charles',
+    });
+    sim.setControlled(CEO_ID, true);
+    expect(sim.commandMove(CEO_ID, 12, 11, 12, 11, 1)).toBe(false);
+    expect(sim.commandMove(CEO_ID, 12, 7)).toBe(true);
+    const feeds: string[] = [];
+    const off = new Set<string>();
+    runLevels(sim, 1200, (ev) => {
+      for (const e of ev) if (e.type === 'feed') feeds.push(e.text);
+      for (const p of sim.poses()) if (p.level !== 0 || p.floorY !== 0) off.add(p.id);
+    });
+    expect([...off]).toEqual([]);
+    expect(feeds.some((f) => f.includes('laje') || f.includes('auditório') || f.includes('estúdio'))).toBe(false);
+  });
+
+  it('desempenho: 32 personagens em 3 andares, 10 min de simulação em menos de 3 s', () => {
+    const extra: OfficeAgent[] = Array.from({ length: 24 }, (_, i) => ({
+      id: `x${i}`,
+      name: `Extra ${i}`,
+      role: i % 3 === 0 ? 'Conteúdo' : 'Analista',
+      sectorId: i % 2 === 0 ? 's2' : 's3',
+      status: 'online' as const,
+      isSupervisor: false,
+    }));
+    const { sim } = makeLevelsSim(9, { agents: [...makeLevelsAgents(), ...extra] });
+    const t0 = performance.now();
+    runLevels(sim, 600);
+    const ms = performance.now() - t0;
+    expect(ms).toBeLessThan(3000);
+  });
+});
+
+// ─── Prédio real com andares (quando a planta já traz levels/stairs) ─────────
+
+const REAL_HAS_LEVELS = (() => {
+  const plan = buildFloorPlan(officeInput(6, 3));
+  return (plan.levels?.length ?? 0) >= 3 && (plan.stairs?.length ?? 0) >= 2;
+})();
+
+describe.skipIf(!REAL_HAS_LEVELS)('OfficeSim no prédio real (andares da planta)', () => {
+  it('lances da planta: patamares andáveis e ligados ao resto do andar de cada lado', () => {
+    for (const [n, per] of [[2, 2], [6, 3], [12, 4]] as const) {
+      const { plan, navs } = makeRealSim(n, per, 1);
+      for (const st of plan.stairs ?? []) {
+        expect(navs[st.lower].isWalkable(st.bottom[0], st.bottom[1]), `${n}x${per} ${st.id} bottom`).toBe(true);
+        expect(navs[st.upper].isWalkable(st.top[0], st.top[1]), `${n}x${per} ${st.id} top`).toBe(true);
+        expect(st.path[0]).toEqual(st.bottom);
+        expect(st.path[st.path.length - 1]).toEqual(st.top);
+      }
+      // De uma mesa do térreo até cada spot de cima: caminho em cada perna.
+      const desk = plan.spots.find((s) => s.kind === 'desk') as Spot;
+      const a = (plan.stairs ?? []).find((s) => s.lower === 0) as StairLink;
+      expect(navs[0].findPath([desk.x, desk.z], a.bottom)).not.toBeNull();
+      for (const sp of plan.spots.filter((s) => (s.level ?? 0) > 0)) {
+        const l = sp.level ?? 0;
+        const arrive = (plan.stairs ?? []).find((s) => s.upper === l) as StairLink;
+        const dest = sp.approach ?? [sp.x, sp.z];
+        expect(navs[l].findPath(arrive.top, dest), `${n}x${per} ${sp.id}`).not.toBeNull();
+      }
+    }
+  });
+
+  it('simulação longa (3 seeds): por andar ninguém atravessa parede, sem salto, ninguém parado ou preso na escada; laje e treinamento acontecem', () => {
+    let roof = 0;
+    let training = 0;
+    for (const [n, per, seed] of [[6, 3, 7], [6, 3, 1250], [12, 4, 31]] as const) {
+      const { sim, plan, walkable, spotsAt } = makeRealSim(n, per, seed);
+      const spotById = new Map(plan.spots.map((s) => [s.id, s] as const));
+      const supId = 't0-0';
+      const w = stairWatcher(sim, plan);
+      const lastAt = new Map<string, string>();
+      const bad: string[] = [];
+      const steps = Math.round(1500 / LDT);
+      for (let i = 0; i < steps; i++) {
+        sim.update(LDT, i * LDT * 1000);
+        for (const e of sim.drainEvents()) if (e.type === 'feed' && e.text === 'Treinamento no auditório') training++;
+        w.tick();
+        const { at, reserved } = sim.debugOccupancy();
+        const used = new Set<string>();
+        for (const [agentId, spotId] of Object.entries(at)) {
+          if (!spotId) continue;
+          if (used.has(spotId) || reserved[spotId] !== agentId) bad.push(`${spotId} dividido`);
+          used.add(spotId);
+        }
+        for (const p of sim.poses()) {
+          const sid = at[p.id];
+          if (sid) lastAt.set(p.id, sid);
+          const s = sid ? spotById.get(sid) : undefined;
+          if (s && (s.kind === 'rooftopSeat' || s.kind === 'rooftopBar') && p.level === 2) roof++;
+          if (p.id === supId && sid && s?.kind === 'stage' && p.level !== 1) bad.push(`palco fora do 1º andar (${p.level})`);
+          if (!p.visible || walkable(p)) continue;
+          const pos: Vec2 = [p.x, p.z];
+          const lane = (id: string | undefined) => onSpotLane(pos, id ? spotById.get(id) : undefined);
+          if (lane(sid ?? undefined) || lane(lastAt.get(p.id))) continue;
+          if (Object.entries(reserved).some(([rid, aid]) => aid === p.id && lane(rid))) continue;
+          if (p.anim === 'sit' && spotsAt(p).some((x) => x.pose === 'sit' && onSpotLane(pos, x))) continue;
+          if (bad.length < 5) bad.push(`${n}x${per}/${seed} t=${(i * LDT).toFixed(2)} ${p.id} dentro de parede/móvel no andar ${p.level} (${p.x.toFixed(3)}, ${p.z.toFixed(3)}) ${p.activityLabel}`);
+        }
+        if (bad.length >= 5) break;
+      }
+      expect(bad).toEqual([]);
+      expect(w.bad).toEqual([]);
+      expect(w.runs.length).toBeGreaterThan(10);
+    }
+    expect(roof).toBeGreaterThan(0);
+    expect(training).toBeGreaterThan(0);
+  });
+
+  it('avatar vai à laje pela escada real e volta à própria mesa na Diretoria do 1º andar', () => {
+    const { sim, plan } = makeRealSim(6, 3, 3);
+    sim.setControlled(CEO_ID, true);
+    const seat = plan.spots.find((s) => s.kind === 'rooftopSeat') as Spot;
+    const desk = plan.spots.find((s) => s.id === plan.deskByAgent[CEO_ID]) ?? (plan.spots.find((s) => s.kind === 'ceoDesk') as Spot);
+    expect([desk.roomId, desk.level]).toEqual(['ceo', 1]);
+    expect(sim.getPose(CEO_ID)?.level).toBe(1);
+    const w = stairWatcher(sim, plan);
+    expect(sim.commandMove(CEO_ID, seat.x, seat.z, seat.x, seat.z, 2)).toBe(true);
+    runLevels(sim, 180, () => {
+      w.tick();
+      return sim.debugOccupancy().at[CEO_ID] === seat.id && (sim.getPose(CEO_ID)?.y ?? 0) > 0;
+    });
+    expect(sim.debugOccupancy().at[CEO_ID]).toBe(seat.id);
+    expect(sim.getPose(CEO_ID)?.level).toBe(2);
+    expect(sim.commandMove(CEO_ID, desk.x, desk.z, desk.x, desk.z, 1)).toBe(true);
+    runLevels(sim, 180, () => {
+      w.tick();
+      return sim.debugOccupancy().at[CEO_ID] === desk.id && (sim.getPose(CEO_ID)?.y ?? 0) > 0;
+    });
+    expect(sim.debugOccupancy().at[CEO_ID]).toBe(desk.id);
+    expect(sim.getPose(CEO_ID)?.level).toBe(1);
+    expect(w.bad).toEqual([]);
+    // Diretoria (1º andar) → laje → Diretoria: um lance para cada lado.
+    expect(w.runs.filter((r) => r.id === CEO_ID).map((r) => [r.stair, r.up])).toEqual([
+      ['stair-1-2', true],
+      ['stair-1-2', false],
+    ]);
+  });
+});
+
+describe.skipIf(!REAL_HAS_LEVELS)('OfficeSim com as suítes e a reunião geral da planta real', () => {
+  /** Lugares da mesa da reunião geral, da cabeceira (junto do telão) para a ponta leste. */
+  function meetingSeats(plan: FloorPlan): { head: Spot; sides: Spot[] } {
+    const seats = plan.spots.filter((s) => s.roomId === 'meeting' && s.kind === 'meeting');
+    const head = seats.find((s) => s.group === MEETING_HEAD_GROUP) as Spot;
+    const d = (s: Spot) => Math.hypot(s.x - head.x, s.z - head.z);
+    return { head, sides: seats.filter((s) => s !== head).sort((p, q) => d(p) - d(q)) };
+  }
+
+  it('CEO começa na Diretoria do 1º andar; na reunião geral desce e senta na cabeceira esquerda; todos sentam', () => {
+    const { sim, plan, ids } = makeRealSim(6, 3, 7);
+    const desk = plan.spots.find((s) => s.id === plan.deskByAgent[CEO_ID]) as Spot;
+    const start = sim.getPose(CEO_ID)!;
+    expect([desk.kind, desk.roomId, desk.level]).toEqual(['ceoDesk', 'ceo', 1]);
+    expect([start.level, start.floorY]).toEqual([1, LEVEL_H]);
+    expect(sim.debugOccupancy().at[CEO_ID]).toBe(desk.id);
+    const { head, sides } = meetingSeats(plan);
+    // Cabeceira do CEO: a da esquerda na vista padrão (oeste), olhando para o telão.
+    expect(head.agentId).toBe(CEO_ID);
+    expect(head.level ?? 0).toBe(0);
+    for (const s of sides) expect(head.x).toBeLessThan(s.x);
+    expect(sides.length).toBeGreaterThanOrEqual(ids.length);
+
+    const w = stairWatcher(sim, plan);
+    runLevels(sim, 20, () => w.tick());
+    expect(sim.callAllHands()).toBe(true);
+    const seated = () => {
+      const at = sim.debugOccupancy().at;
+      return [CEO_ID, ...ids].every((id) => {
+        const p = sim.getPose(id)!;
+        const spot = plan.spots.find((s) => s.id === at[id]);
+        return !p.visible || (spot?.roomId === 'meeting' && spot.kind === 'meeting' && p.y > 0);
+      });
+    };
+    expect(runLevels(sim, 300, () => (w.tick(), seated()))).toBe(true);
+    const at = sim.debugOccupancy().at;
+    expect(at[CEO_ID]).toBe(head.id);
+    expect(sim.getPose(CEO_ID)?.level).toBe(0);
+    // Ninguém em pé com cadeira sobrando: todos nos lugares da mesa, os mais perto da cabeceira.
+    const used = new Set(ids.filter((id) => sim.getPose(id)!.visible).map((id) => at[id]));
+    expect(used.size).toBe(ids.filter((id) => sim.getPose(id)!.visible).length);
+    for (const id of used) expect(String(id).startsWith('allhands-stand'), String(id)).toBe(false);
+    const ranks = [...used].map((id) => sides.findIndex((s) => s.id === id)).sort((a, b) => a - b);
+    expect(ranks[ranks.length - 1]).toBeLessThan(used.size + 2);
+    // O CEO desceu pela escada (lance 0-1 descendo) sem saltos.
+    expect(w.runs.some((r) => r.id === CEO_ID && r.stair === 'stair-0-1' && r.up === false)).toBe(true);
+    expect(w.bad).toEqual([]);
+
+    // Encerrada, ele volta para a Diretoria lá em cima.
+    sim.endAllHands();
+    expect(runLevels(sim, 240, () => (w.tick(), sim.debugOccupancy().at[CEO_ID] === desk.id))).toBe(true);
+    expect(sim.getPose(CEO_ID)?.level).toBe(1);
+    expect(w.bad).toEqual([]);
+  });
+
+  it('reunião pequena (kickoff) ocupa os lugares mais perto da cabeceira; quem conduz apresenta ao lado do telão', () => {
+    const { sim, plan, ids } = makeRealSim(6, 3, 11);
+    const { sides } = meetingSeats(plan);
+    const host = plan.spots.find((s) => s.roomId === 'meeting' && s.kind === 'meetingHost') as Spot;
+    const [lead, a, b] = [ids[3], ids[7], ids[12]];
+    runLevels(sim, 5);
+    sim.pushEvents([{ kind: 'kickoff', lead, members: [a, b], title: 'Lançamento', demandId: 'k1' }]);
+    runLevels(sim, 0.2);
+    const reserved = sim.debugOccupancy().reserved;
+    const mine = (id: string) => Object.entries(reserved).find(([rid, aid]) => aid === id && rid.startsWith('meeting.'))?.[0];
+    expect(mine(lead)).toBe(host.id);
+    expect([mine(a), mine(b)].sort()).toEqual([sides[0].id, sides[1].id].sort());
+  });
+
+  it('chamado do supervisor: quem recebe vai à suíte dele no térreo (lugar de visita da suíte)', () => {
+    const { sim, plan, ids } = makeRealSim(6, 3, 5);
+    const sup = ids[0];
+    const supDesk = plan.spots.find((s) => s.id === plan.deskByAgent[sup]) as Spot;
+    expect([supDesk.kind, supDesk.roomId, supDesk.level ?? 0]).toEqual(['cooDesk', 'coo', 0]);
+    const visitors = new Set(plan.spots.filter((s) => s.roomId === 'coo' && s.kind === 'visitor').map((s) => s.id));
+    runLevels(sim, 5);
+    const to = [ids[4], ids[9]];
+    sim.pushEvents(to.map((id, i) => ({ kind: 'delegation' as const, from: sup, to: id, title: `Pedido ${i}`, demandId: `dl${i}` })));
+    const reached = new Set<string>();
+    runLevels(sim, 240, () => {
+      const at = sim.debugOccupancy().at;
+      for (const id of to) if (at[id] && visitors.has(at[id]!) && (sim.getPose(id)?.level ?? 0) === 0) reached.add(id);
+      return reached.size === to.length;
+    });
+    expect([...reached].sort()).toEqual([...to].sort());
+    // Escalonamento (erro) também vai até a suíte.
+    const err = ids[14];
+    sim.setWork(new Map([[err, { doing: [], waiting: [], error: [{ id: 'e1', title: 'Falha' }], todo: [], doneToday: 0 }]]));
+    let escalated = false;
+    runLevels(sim, 240, () => {
+      const at = sim.debugOccupancy().at[err];
+      escalated = !!at && visitors.has(at);
+      return escalated;
+    });
+    expect(escalated).toBe(true);
   });
 });

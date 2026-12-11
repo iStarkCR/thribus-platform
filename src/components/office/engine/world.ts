@@ -13,12 +13,21 @@
  * Modo editável (decoração): cada móvel é um Group próprio (uma malha por móvel,
  * sem poças de luz) para mover/girar/remover ao vivo; custa ~250-350 draw calls
  * a mais e só vale enquanto edita.
+ *
+ * Andares: um grupo por andar (position.y = elevação) com piso, paredes, móveis mesclados
+ * e poças do andar; terreno, jardim e rua ficam no térreo. Andar de cima = laje com
+ * espessura (faixa no prumo da fachada + borda de concreto) e vão aberto na escada; a laje
+ * de cobertura leva placas solares, condensadoras e o nome pintado fora do deque.
+ * setActiveLevel: andares acima somem (sobem animados, como o telhado de antes), o andar
+ * em vista tem o corte de paredes, os de baixo viram casca (fachada inteira, sem móveis
+ * internos nem paredes internas; escada e jardim ficam). Vidro e lâmpadas dos móveis são
+ * mesclados por andar (guarda-corpos e arandelas não custam draw call cada).
  */
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { GeoBuilder, xfMatrix } from './geo';
 import { C, hashString, mix, safeHex, shade } from './palette';
-import { FURNITURE_SIZES } from './furniture-sizes';
+import { FURNITURE_SIZES, LEVEL_H, isVideoWall } from './furniture-sizes';
 import { NOC_WALL_MESH, RACK_LED_MESH, updateRackLeds } from './furniture';
 import { SURFACE_WORLD_SIZE, createSurfaceTexture, disposeSurfaceTexture } from './floor-textures';
 import type { FurnitureContext, RoomLabel, WorldBuildOptions, WorldHandles, WorldItems } from './contracts';
@@ -27,10 +36,12 @@ import type {
   FloorPlan,
   FurnitureSpec,
   FurnitureType,
+  LevelInfo,
   Opening,
   QualityMode,
   Rect,
   RoomSpec,
+  StairLink,
   SystemStatus,
   Vec2,
   WallMode,
@@ -138,6 +149,14 @@ function unionRect(a: Rect, b: Rect): Rect {
   const x = Math.min(a.x, b.x);
   const z = Math.min(a.z, b.z);
   return { x, z, w: Math.max(a.x + a.w, b.x + b.w) - x, d: Math.max(a.z + a.d, b.z + b.d) - z };
+}
+
+function intersectRect(a: Rect, b: Rect): Rect | null {
+  const x0 = Math.max(a.x, b.x);
+  const z0 = Math.max(a.z, b.z);
+  const x1 = Math.min(a.x + a.w, b.x + b.w);
+  const z1 = Math.min(a.z + a.d, b.z + b.d);
+  return x1 > x0 && z1 > z0 ? { x: x0, z: z0, w: x1 - x0, d: z1 - z0 } : null;
 }
 
 function rectFrom(x0: number, z0: number, x1: number, z1: number): Rect {
@@ -545,6 +564,8 @@ interface WallGroup {
   /** Altura atual da malha baixa (m). */
   h: number;
   showingFull: boolean;
+  /** Itens de parede só no andar em vista (na casca ficam escondidos). */
+  itemsOn: boolean;
 }
 
 function wallAlongX(w: WallSpec): boolean {
@@ -855,14 +876,46 @@ function emitLowWall(f: WallFrame, lb: GeoBuilder, sides: THREE.BufferGeometry, 
   if (end > cur) solid(cur, end);
 }
 
-/** Rodapé grafite nas duas faces (estático: fica abaixo de qualquer corte). */
-function emitBaseboards(gb: GeoBuilder, f: WallFrame): void {
+/**
+ * Trechos [s0, s1] ao longo da parede em que o lado `facing` dá para um vão (escada do andar
+ * de cima, sem piso): ali não há rodapé.
+ */
+function voidSpans(f: WallFrame, voids: readonly Rect[], facing: 1 | -1): [number, number][] {
+  const out: [number, number][] = [];
+  const line = f.alongX ? f.a[1] : f.a[0];
+  const face = line + facing * (f.t / 2);
+  const origin = f.alongX ? f.a[0] : f.a[1];
+  const dir = f.alongX ? f.u[0] : f.u[1];
+  for (const r of voids) {
+    const p0 = f.alongX ? r.z : r.x;
+    const p1 = p0 + (f.alongX ? r.d : r.w);
+    // O vão precisa encostar na face deste lado (ou passar por ela).
+    const touches = facing > 0 ? p0 <= face + 0.05 && p1 > face + 0.02 : p1 >= face - 0.05 && p0 < face - 0.02;
+    if (!touches) continue;
+    const a0 = f.alongX ? r.x : r.z;
+    const a1 = a0 + (f.alongX ? r.w : r.d);
+    out.push([Math.min((a0 - origin) * dir, (a1 - origin) * dir), Math.max((a0 - origin) * dir, (a1 - origin) * dir)]);
+  }
+  return out;
+}
+
+/** Rodapé grafite nas duas faces (estático: fica abaixo de qualquer corte). Sem rodapé sobre vão. */
+function emitBaseboards(gb: GeoBuilder, f: WallFrame, voids: readonly Rect[] = []): void {
   const hp = f.t / 2 + BASEBOARD_OUT;
+  const skip = voids.length > 0 ? { [1]: voidSpans(f, voids, 1), [-1]: voidSpans(f, voids, -1) } : null;
   // Em porta a guarnição cobre a ponta (recua 3 mm); nas demais pontas o rodapé contorna.
   const run = (s0: number, startDoor: boolean, s1: number, endDoor: boolean) => {
     const a = s0 + (startDoor ? 0.003 : -BASEBOARD_OUT);
     const b = s1 + (endDoor ? -0.003 : BASEBOARD_OUT);
-    if (b - a > 0.02) wBox(gb, f, a, b, 0, BASEBOARD_H, -hp, hp, C.baseboard);
+    if (b - a <= 0.02) return;
+    if (!skip || (skip[1].length === 0 && skip[-1].length === 0)) {
+      wBox(gb, f, a, b, 0, BASEBOARD_H, -hp, hp, C.baseboard);
+      return;
+    }
+    for (const side of [1, -1] as const) {
+      const [p0, p1] = side > 0 ? [0, hp] : [-hp, 0];
+      for (const [x0, x1] of freeIntervals(a, b, skip[side])) if (x1 - x0 > 0.02) wBox(gb, f, x0, x1, 0, BASEBOARD_H, p0, p1, C.baseboard);
+    }
   };
   let cur = -f.ext0;
   let prevDoor = false;
@@ -924,6 +977,8 @@ interface ItemEntry {
   pad: THREE.Mesh | null;
   /** Materiais originais enquanto o item está como fantasma. */
   ghost: Map<THREE.Mesh, GhostSlot> | null;
+  /** Andar do móvel (grupo de itens do andar onde ele mora). */
+  level: number;
 }
 
 const _box = new THREE.Box3();
@@ -995,9 +1050,362 @@ function lookSpec(spec: FurnitureSpec): FurnitureSpec {
   return id === spec.id ? spec : { ...spec, id };
 }
 
+// ─── Andares ─────────────────────────────────────────────────────────────────
+
+const GROUND_LEVEL: LevelInfo = { index: 0, label: 'Térreo', elevation: 0, kind: 'floor' };
+
+/** Andares da planta (térreo sozinho quando a planta não traz `levels`), em ordem de índice. */
+export function planLevels(plan: FloorPlan): LevelInfo[] {
+  if (!plan.levels || plan.levels.length === 0) return [GROUND_LEVEL];
+  return [...plan.levels].sort((a, b) => a.index - b.index);
+}
+
+/** Retângulo menos buracos, em faixas (grade pelas bordas dos buracos; células livres unidas em X). */
+export function subtractRects(outer: Rect, holes: readonly Rect[]): Rect[] {
+  const x1 = outer.x + outer.w;
+  const z1 = outer.z + outer.d;
+  const cut: Rect[] = [];
+  for (const h of holes) {
+    const c = intersectRect(outer, h);
+    if (c && c.w > 1e-3 && c.d > 1e-3) cut.push(c);
+  }
+  if (cut.length === 0) return [outer];
+  const uniq = (v: number[]) => [...new Set(v.map((n) => Math.round(n * 1e4) / 1e4))].sort((a, b) => a - b);
+  const xs = uniq([outer.x, x1, ...cut.flatMap((h) => [h.x, h.x + h.w])]);
+  const zs = uniq([outer.z, z1, ...cut.flatMap((h) => [h.z, h.z + h.d])]);
+  const out: Rect[] = [];
+  for (let j = 0; j < zs.length - 1; j++) {
+    let run: Rect | null = null;
+    const cz = (zs[j] + zs[j + 1]) / 2;
+    for (let i = 0; i < xs.length - 1; i++) {
+      const cx = (xs[i] + xs[i + 1]) / 2;
+      if (cut.some((h) => cx > h.x && cx < h.x + h.w && cz > h.z && cz < h.z + h.d)) {
+        if (run) out.push(run);
+        run = null;
+      } else if (run) {
+        run.w = xs[i + 1] - run.x;
+      } else {
+        run = { x: xs[i], z: zs[j], w: xs[i + 1] - xs[i], d: zs[j + 1] - zs[j] };
+      }
+    }
+    if (run) out.push(run);
+  }
+  return out;
+}
+
+/** Trechos livres de [lo, hi] depois de tirar os cortes. */
+function freeIntervals(lo: number, hi: number, cuts: readonly [number, number][]): [number, number][] {
+  const sorted = cuts.filter(([a, b]) => b > lo && a < hi).sort((a, b) => a[0] - b[0]);
+  const out: [number, number][] = [];
+  let cur = lo;
+  for (const [a, b] of sorted) {
+    if (a > cur) out.push([cur, Math.min(a, hi)]);
+    cur = Math.max(cur, b);
+  }
+  if (cur < hi) out.push([cur, hi]);
+  return out.filter(([a, b]) => b - a > 1e-3);
+}
+
+function wrapPi(a: number): number {
+  let r = a % (Math.PI * 2);
+  if (r > Math.PI) r -= Math.PI * 2;
+  if (r <= -Math.PI) r += Math.PI * 2;
+  return r;
+}
+
+/** Entre `rot` e `rot + π` (a pegada não muda), o que leva o +Z local mais perto de `dir`. */
+function facingRot(rot: number, dir: Vec2): number {
+  const score = (t: number) => Math.sin(t) * dir[0] + Math.cos(t) * dir[1];
+  const flip = wrapPi(rot + Math.PI);
+  return score(flip) > score(rot) + 1e-6 ? flip : rot;
+}
+
+function nearestLink(links: readonly StairLink[], x: number, z: number, ok: (l: StairLink) => boolean): StairLink | null {
+  let best: StairLink | null = null;
+  let bestD = Infinity;
+  for (const l of links) {
+    if (!ok(l) || l.path.length === 0) continue;
+    const mx = l.path.reduce((s, p) => s + p[0], 0) / l.path.length;
+    const mz = l.path.reduce((s, p) => s + p[1], 0) / l.path.length;
+    const dd = Math.hypot(mx - x, mz - z);
+    if (dd < bestD) {
+      bestD = dd;
+      best = l;
+    }
+  }
+  return best;
+}
+
+/**
+ * Escada e casinha seguem o lance de plan.stairs: o desenho (degrau alto, pista do lance, porta
+ * da casinha) precisa bater com o caminho que a simulação percorre. Só gira 180° e espelha a
+ * pista (variant + 2): a pegada no piso continua a mesma da planta.
+ */
+export function fitStructure(spec: FurnitureSpec, links: readonly StairLink[], level: number): FurnitureSpec {
+  if (links.length === 0) return spec;
+  if (spec.type === 'stairs') {
+    const link = nearestLink(links, spec.x, spec.z, (l) => l.lower === level);
+    if (!link) return spec;
+    const upper = (spec.variant ?? 0) % 2 === 1;
+    const rise: Vec2 = [link.top[0] - link.bottom[0], link.top[1] - link.bottom[1]];
+    // variant 0 sobe para +Z local; variant 1, para -Z.
+    const rot = facingRot(spec.rot, upper ? [-rise[0], -rise[1]] : rise);
+    const n = link.path.length;
+    const mx = link.path.reduce((s, p) => s + p[0], 0) / n - spec.x;
+    const mz = link.path.reduce((s, p) => s + p[1], 0) / n - spec.z;
+    const lx = mx * Math.cos(rot) - mz * Math.sin(rot);
+    const lane = upper ? 1 : -1;
+    const mirror = Math.abs(lx) > 0.1 && Math.sign(lx) !== lane;
+    const variant = (upper ? 1 : 0) + (mirror ? 2 : 0);
+    return rot === spec.rot && variant === spec.variant ? spec : { ...spec, rot, variant };
+  }
+  if (spec.type === 'stairHouse') {
+    const link = nearestLink(links, spec.x, spec.z, (l) => l.upper === level);
+    if (!link) return spec;
+    const rot = facingRot(spec.rot, [link.top[0] - spec.x, link.top[1] - spec.z]);
+    return rot === spec.rot ? spec : { ...spec, rot };
+  }
+  return spec;
+}
+
+// ─── Lajes e cobertura ───────────────────────────────────────────────────────
+
+/** Laje dos andares de cima: borda de concreto saliente; abaixo dela, faixa no prumo da fachada. */
+const UPPER_SLAB_T = 0.2;
+const UPPER_SLAB_MARGIN = 0.12;
+/** Beiral da cobertura (laje) — o mesmo do telhado de antes. */
+const ROOF_EAVE = 0.22;
+const ROOF_EDGE = '#3A3F3A';
+const ROOF_MEMBRANE = '#9A9E96';
+const ROOF_MEMBRANE_T = 0.012;
+/** Pé-direito das paredes externas quando o andar de baixo não tem parede. */
+const DEFAULT_WALL_H = 2.6;
+/** Troca de andar: o de cima desce/sobe como o telhado de antes. */
+const LEVEL_LIFT = 4.5;
+const LEVEL_ANIM_T = 0.7;
+
+/**
+ * Laje de um andar de cima (referencial do andar: y = 0 é o piso). Faixa creme do topo das
+ * paredes de baixo até a laje, borda de concreto saliente com filete ouro e, na cobertura,
+ * impermeabilização. Vãos (escada) ficam abertos e mostram a espessura.
+ */
+function emitUpperSlab(b: GeoBuilder, outer: Rect, voids: readonly Rect[], bandBottom: number, roof: boolean): void {
+  const slabBottom = -UPPER_SLAB_T;
+  if (slabBottom - bandBottom > 0.01) {
+    const h = slabBottom - bandBottom;
+    for (const r of subtractRects(outer, voids)) {
+      b.box(r.w, h, r.d, WALL_COLOR, { x: r.x + r.w / 2, y: bandBottom + h / 2, z: r.z + r.d / 2 }, { grad: 0.06 });
+    }
+  }
+  const edge = expandRect(outer, roof ? ROOF_EAVE : UPPER_SLAB_MARGIN);
+  const top = roof ? -ROOF_MEMBRANE_T : 0;
+  for (const r of subtractRects(edge, voids)) {
+    b.box(r.w, top - slabBottom, r.d, roof ? ROOF_EDGE : SLAB_COLOR, { x: r.x + r.w / 2, y: (top + slabBottom) / 2, z: r.z + r.d / 2 }, { grad: 0.12 });
+  }
+  if (roof) {
+    for (const r of subtractRects(expandRect(outer, ROOF_EAVE - 0.25), voids)) {
+      b.box(r.w, ROOF_MEMBRANE_T, r.d, ROOF_MEMBRANE, { x: r.x + r.w / 2, y: -ROOF_MEMBRANE_T / 2, z: r.z + r.d / 2 }, { grad: 0 });
+    }
+    return;
+  }
+  // Filete ouro na face da borda, perto do topo.
+  const fy = top - 0.03;
+  const o = 0.004;
+  const flat = { grad: 0 };
+  b.box(edge.w + 2 * o, 0.014, 0.008, C.gold, { x: edge.x + edge.w / 2, y: fy, z: edge.z - o }, flat);
+  b.box(edge.w + 2 * o, 0.014, 0.008, C.gold, { x: edge.x + edge.w / 2, y: fy, z: edge.z + edge.d + o }, flat);
+  b.box(0.008, 0.014, edge.d, C.gold, { x: edge.x - o, y: fy, z: edge.z + edge.d / 2 }, flat);
+  b.box(0.008, 0.014, edge.d, C.gold, { x: edge.x + edge.w + o, y: fy, z: edge.z + edge.d / 2 }, flat);
+}
+
+interface RoofSign {
+  x: number;
+  z: number;
+  w: number;
+  h: number;
+}
+
+/**
+ * Cobertura (referencial do andar da laje: y = 0 é o piso). Platibanda creme com filete ouro
+ * (onde o deque encosta na borda vira meio-fio baixo: o guarda-corpo de vidro fica por dentro),
+ * placas solares na faixa norte, condensadoras ao sul, jardineiras na borda livre e a área da
+ * pintura com o nome — tudo fora do deque. Retorna onde a pintura cabe (ou null).
+ */
+function emitRoofTop(rb: GeoBuilder, outer: Rect, decks: readonly Rect[]): RoofSign | null {
+  const o = expandRect(outer, ROOF_EAVE);
+  const pH = 0.4;
+  const pT = 0.25;
+  const curbH = 0.12;
+  const near = 0.45;
+  const flat = { grad: 0 };
+  const ox1 = o.x + o.w;
+  const oz1 = o.z + o.d;
+
+  const run = (alongX: boolean, fixed: number, a0: number, a1: number, covered: [number, number][]) => {
+    const free = freeIntervals(a0, a1, covered);
+    const draw = (a: number, b: number, h: number, color: string) => {
+      const len = b - a;
+      if (len < 0.02) return;
+      const c = (a + b) / 2;
+      if (alongX) {
+        rb.box(len, h, pT, color, { x: c, y: h / 2, z: fixed }, { grad: 0.12 });
+        rb.box(len + 0.02, 0.03, pT + 0.02, C.gold, { x: c, y: h, z: fixed }, flat);
+      } else {
+        rb.box(pT, h, len, color, { x: fixed, y: h / 2, z: c }, { grad: 0.12 });
+        rb.box(pT + 0.02, 0.03, len + 0.02, C.gold, { x: fixed, y: h, z: c }, flat);
+      }
+    };
+    for (const [a, b] of free) draw(a, b, pH, C.creme);
+    for (const [a, b] of freeIntervals(a0, a1, free)) draw(a, b, curbH, C.concreteLight);
+  };
+  const spanX = (d: Rect): [number, number] => [d.x <= outer.x + near ? o.x : d.x, d.x + d.w >= outer.x + outer.w - near ? ox1 : d.x + d.w];
+  const spanZ = (d: Rect): [number, number] => [d.z <= outer.z + near ? o.z : d.z, d.z + d.d >= outer.z + outer.d - near ? oz1 : d.z + d.d];
+  const touchN = decks.filter((d) => Math.abs(d.z - outer.z) < near).map(spanX);
+  const touchS = decks.filter((d) => Math.abs(d.z + d.d - (outer.z + outer.d)) < near).map(spanX);
+  const touchW = decks.filter((d) => Math.abs(d.x - outer.x) < near).map(spanZ);
+  const touchE = decks.filter((d) => Math.abs(d.x + d.w - (outer.x + outer.w)) < near).map(spanZ);
+  run(true, o.z + pT / 2, o.x, ox1, touchN);
+  run(true, oz1 - pT / 2, o.x, ox1, touchS);
+  run(false, o.x + pT / 2, o.z + pT, oz1 - pT, touchW);
+  run(false, ox1 - pT / 2, o.z + pT, oz1 - pT, touchE);
+
+  /** Faixas em X ocupadas por deques que cruzam [z0, z1] (com folga). */
+  const deckX = (z0: number, z1: number, pad: number): [number, number][] =>
+    decks.filter((d) => d.z - pad < z1 && d.z + d.d + pad > z0).map((d) => [d.x - pad, d.x + d.w + pad]);
+  const clearOf = (x: number, z: number, pad: number) => decks.every((d) => rectDist(d, x, z) > pad);
+
+  // Placas solares em fileiras na faixa norte.
+  const solarZ1 = o.z + 1.1 + 1.3 + 0.6;
+  for (let row = 0; row < 2; row++) {
+    const z = o.z + 1.1 + row * 1.3;
+    for (const [a, b] of freeIntervals(o.x + 0.7, ox1 - 0.7, deckX(z - 0.6, z + 0.6, 0.4))) {
+      const cols = Math.floor((b - a) / 1.15);
+      if (cols < 1) continue;
+      const pw = (b - a) / cols;
+      for (let i = 0; i < cols; i++) {
+        const x = a + pw * (i + 0.5);
+        rb.box(pw - 0.12, 0.05, 0.95, '#C9CCC8', { x, y: 0.32, z, rx: -0.32 }, flat);
+        rb.box(pw - 0.2, 0.06, 0.86, '#25313A', { x, y: 0.335, z: z + 0.005, rx: -0.32 }, flat);
+        rb.box(0.05, 0.3, 0.05, C.steel, { x: x - pw / 2 + 0.15, y: 0.15, z: z - 0.3 });
+        rb.box(0.05, 0.3, 0.05, C.steel, { x: x + pw / 2 - 0.15, y: 0.15, z: z - 0.3 });
+      }
+    }
+  }
+  // Condensadoras (ar-condicionado) na faixa sul.
+  const condZ = oz1 - 1.0;
+  for (let i = 0; i < 3; i++) {
+    const x = o.x + 1.2 + i * 1.1;
+    if (!clearOf(x, condZ, 0.8)) continue;
+    rb.box(0.9, 0.6, 0.55, '#D6D8D4', { x, y: 0.3, z: condZ }, { grad: 0.1 });
+    rb.cyl(0.2, 0.2, 0.02, '#3A3F3A', { x, y: 0.61, z: condZ }, 16);
+  }
+  // Jardineiras ao longo da borda leste (ou oeste, se o deque ocupa a leste), entre placas e condensadoras.
+  let planterX: number | null = null;
+  for (const gx of [ox1 - 0.9, o.x + 0.9]) {
+    const zs: number[] = [];
+    for (let z = solarZ1 + 0.4; z < condZ - 0.9; z += 1.6) if (clearOf(gx, z, 1.0)) zs.push(z);
+    if (zs.length < 2) continue;
+    planterX = gx;
+    for (const z of zs) {
+      rb.box(0.9, 0.3, 1.3, C.walnut, { x: gx, y: 0.15, z }, { grad: 0.1 });
+      rb.box(0.8, 0.02, 1.2, '#4A3626', { x: gx, y: 0.3, z }, flat);
+      rb.ico(0.32, C.foliage, { x: gx, y: 0.5, z: z - 0.25 });
+      rb.ico(0.26, C.foliageLight, { x: gx + 0.05, y: 0.45, z: z + 0.3 });
+    }
+    break;
+  }
+  // Pintura do nome: maior trecho livre entre as placas e as condensadoras.
+  const z0 = solarZ1 + 0.1;
+  const z1 = condZ - 0.5;
+  const cuts = deckX(z0, z1, 0.5);
+  if (planterX !== null) cuts.push([planterX - 0.7, planterX + 0.7]);
+  let best: [number, number] | null = null;
+  for (const iv of freeIntervals(o.x + pT + 0.3, ox1 - pT - 0.3, cuts)) if (!best || iv[1] - iv[0] > best[1] - best[0]) best = iv;
+  if (!best) return null;
+  const signW = Math.min(best[1] - best[0] - 1.2, 14);
+  const signH = signW * (5 / 16);
+  if (signW <= 3 || signH > z1 - z0) return null;
+  return { x: (best[0] + best[1]) / 2, z: (z0 + z1) / 2, w: signW, h: signH };
+}
+
+/** Especial (vidro/lâmpada) assado no referencial do andar, só com posição e normal, para mesclar. */
+function bakeSpecial(src: THREE.BufferGeometry, m: THREE.Matrix4): THREE.BufferGeometry {
+  const g = src.index ? src.toNonIndexed() : src.clone();
+  for (const name of Object.keys(g.attributes)) {
+    if (name !== 'position' && name !== 'normal') g.deleteAttribute(name);
+  }
+  g.morphAttributes = {};
+  if (!g.getAttribute('normal')) g.computeVertexNormals();
+  g.clearGroups();
+  g.applyMatrix4(m);
+  return g;
+}
+
+function mergedSpecial(parts: THREE.BufferGeometry[], mat: THREE.Material, name: string): THREE.Mesh | null {
+  if (parts.length === 0) return null;
+  const merged = mergeGeometries(parts, false);
+  for (const p of parts) p.dispose();
+  if (!merged) return null;
+  merged.computeBoundingBox();
+  merged.computeBoundingSphere();
+  return meshFrom(merged, mat, name, false, false);
+}
+
 // ─── buildWorld ──────────────────────────────────────────────────────────────
 
-export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandles {
+/** Mundo com andares: além do contrato, expõe ao engine a animação de troca de andar. */
+export interface LeveledWorld extends WorldHandles {
+  /** Deslocamento vertical atual do andar (animação de troca); null se o andar está escondido. */
+  levelLift(level: number): number | null;
+  /** Algum andar descendo/subindo agora. */
+  readonly levelAnimating: boolean;
+}
+
+type LevelMode = 'active' | 'shell' | 'hidden';
+
+/** Móveis de um andar mesclados: sólidos, vidro e lâmpadas (uma malha de cada). */
+interface Bucket {
+  solid: THREE.BufferGeometry[];
+  glass: THREE.BufferGeometry[];
+  glow: THREE.BufferGeometry[];
+}
+
+interface LevelNode {
+  info: LevelInfo;
+  index: number;
+  /** position.y = elevação + deslocamento da animação. */
+  group: THREE.Group;
+  /**
+   * Especiais soltos (telas, placas, impressos) e poças de dentro do prédio: somem quando o
+   * andar vira casca (andar de cima em vista). Pela janela ainda se veem os móveis mesclados.
+   */
+  interior: THREE.Group;
+  /** Móveis mesclados, escada e o que fica fora do prédio (jardim, terraço): sempre à vista. */
+  shell: THREE.Group;
+  /** Móveis editáveis (modo decoração). */
+  items: THREE.Group;
+  rooms: RoomSpec[];
+  walls: WallSpec[];
+  frames: WallFrame[];
+  groups: WallGroup[];
+  base: GeoBuilder;
+  merged: Bucket;
+  lamps: Lamp[];
+  outLamps: Lamp[];
+  floorMeshes: Map<FloorKind, THREE.Mesh>;
+  floorKey: string;
+  pools: THREE.Mesh[];
+  mode: LevelMode;
+  /** Casca aplicada (interior escondido): só depois que o andar de cima pousa. */
+  shelled: boolean;
+  /** Paredes entram direto no estado final na próxima updateWalls (andar que acabou de surgir). */
+  snapWalls: boolean;
+  /** 0 = recolhido acima (invisível), 1 = no lugar. */
+  t: number;
+  target: number;
+}
+
+export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): LeveledWorld {
   const { mats, tex } = opts;
   const quality = opts.quality;
   const shared = new Set<THREE.Material>([mats.solid, mats.glass, mats.lampGlow, mats.windowGlow, mats.lightPool, mats.blob]);
@@ -1006,25 +1414,111 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
 
   const root = new THREE.Group();
   root.name = 'office-world';
-  const specials = new THREE.Group();
-  specials.name = 'specials';
 
   const site = plan.site;
   const bounds = plan.bounds;
   const texSize = TEX_SIZE[quality] ?? 512;
   const sides = sidesOnlyBox();
   const vplane = new THREE.PlaneGeometry(1, 1);
+  const links = plan.stairs ?? [];
 
-  // ── Retângulos de referência ──
-  let slabRect: Rect = bounds;
-  for (const w of plan.walls) {
+  // ── Andares ──
+  const levels = planLevels(plan);
+  const roomLevel = new Map(plan.rooms.map((r) => [r.id, r.level ?? 0]));
+  const nodes = new Map<number, LevelNode>();
+
+  const placeNode = (n: LevelNode) => {
+    const e = n.t * n.t * (3 - 2 * n.t);
+    n.group.position.y = n.info.elevation + (1 - e) * LEVEL_LIFT;
+    n.group.visible = n.t > 0;
+    n.group.updateMatrix();
+  };
+  const makeNode = (info: LevelInfo, rooms: RoomSpec[], walls: WallSpec[]): LevelNode => {
+    const group = new THREE.Group();
+    group.name = `level-${info.index}`;
+    group.matrixAutoUpdate = false;
+    const interior = new THREE.Group();
+    interior.name = 'interior';
+    const shell = new THREE.Group();
+    shell.name = 'shell';
+    const items = new THREE.Group();
+    items.name = 'furniture-items';
+    // Congelado: só os grupos movidos recalculam a matriz (updateMatrix em placeEntry).
+    items.matrixAutoUpdate = false;
+    group.add(interior, shell, items);
+    root.add(group);
+    const visible = info.index === 0;
+    const n: LevelNode = {
+      info,
+      index: info.index,
+      group,
+      interior,
+      shell,
+      items,
+      rooms,
+      walls,
+      frames: [],
+      groups: [],
+      base: new GeoBuilder(),
+      merged: { solid: [], glass: [], glow: [] },
+      lamps: [],
+      outLamps: [],
+      floorMeshes: new Map(),
+      floorKey: '',
+      pools: [],
+      mode: visible ? 'active' : 'hidden',
+      shelled: false,
+      snapWalls: false,
+      t: visible ? 1 : 0,
+      target: visible ? 1 : 0,
+    };
+    placeNode(n);
+    return n;
+  };
+  for (const info of levels) {
+    nodes.set(
+      info.index,
+      makeNode(
+        info,
+        plan.rooms.filter((r) => (r.level ?? 0) === info.index),
+        plan.walls.filter((w) => (w.level ?? 0) === info.index),
+      ),
+    );
+  }
+  const node0 = nodes.get(0) ?? nodes.get(levels[0].index)!;
+  const levelOf = (spec: FurnitureSpec): number => {
+    const l = spec.level ?? roomLevel.get(spec.roomId) ?? 0;
+    return nodes.has(l) ? l : node0.index;
+  };
+  const roofNode = [...nodes.values()].find((n) => n.info.kind === 'roof') ?? null;
+  // Planta sem laje: telhado de cobertura sobre o andar mais alto (o "ver com telhado" de antes).
+  const topNode = nodes.get(levels[levels.length - 1].index)!;
+  const virtualRoof = roofNode
+    ? null
+    : makeNode({ index: topNode.index + 1, label: 'Telhado', elevation: topNode.info.elevation + LEVEL_H, kind: 'roof' }, [], []);
+  const allNodes = [...nodes.values(), ...(virtualRoof ? [virtualRoof] : [])];
+  let active = node0.index;
+  let levelsDirty = false;
+
+  // ── Retângulos de referência (térreo) ──
+  let outer: Rect | null = null;
+  for (const w of node0.walls) {
     if (!w.exterior) continue;
     const ht = (w.thickness || 0.18) / 2;
-    slabRect = unionRect(slabRect, rectFrom(Math.min(w.a[0], w.b[0]) - ht, Math.min(w.a[1], w.b[1]) - ht, Math.max(w.a[0], w.b[0]) + ht, Math.max(w.a[1], w.b[1]) + ht));
+    const r = rectFrom(Math.min(w.a[0], w.b[0]) - ht, Math.min(w.a[1], w.b[1]) - ht, Math.max(w.a[0], w.b[0]) + ht, Math.max(w.a[1], w.b[1]) + ht);
+    outer = outer ? unionRect(outer, r) : r;
   }
-  slabRect = expandRect(slabRect, SLAB_MARGIN);
-  const decks = plan.rooms.filter((r) => r.outdoor || r.kind === 'terrace');
-  const corridors = plan.rooms.filter((r) => r.kind === 'corridor');
+  const outerRect: Rect = outer ?? bounds;
+  /** Faces internas das paredes externas: o vão da escada não corta a laje sob a parede. */
+  const extT = node0.walls.find((w) => w.exterior)?.thickness || 0.18;
+  const innerRect = expandRect(outerRect, -extT);
+  const voidsOf = (n: LevelNode): Rect[] =>
+    n.rooms.flatMap((r) => {
+      const v = r.kind === 'stairwell' ? intersectRect(r.rect, innerRect) : null;
+      return v && v.w > 0.05 && v.d > 0.05 ? [v] : [];
+    });
+  const slabRect: Rect = expandRect(unionRect(bounds, outerRect), SLAB_MARGIN);
+  const decks = node0.rooms.filter((r) => r.outdoor || r.kind === 'terrace');
 
   const siteS = site.z + site.d;
   const southMargin = siteS - (slabRect.z + slabRect.d);
@@ -1040,12 +1534,12 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
   const groundY = (x: number, z: number): number => {
     if (inRect(slabRect, x, z)) return 0;
     for (const r of raised) if (inRect(r, x, z)) return 0;
-    for (const r of plan.rooms) if (inRect(r.rect, x, z)) return 0;
+    for (const r of node0.rooms) if (inRect(r.rect, x, z)) return 0;
     if (z >= sidewalkN - 0.05 && inRect(site, x, z)) return 0;
     return GRASS_Y;
   };
 
-  const gb = new GeoBuilder(); // chão: sem sombra projetada, recebe sombra
+  const gb = node0.base; // chão do térreo: sem sombra projetada, recebe sombra
   const rng = mulberry32(hashString(`${plan.companyName}|terrain`));
 
   // ── Diorama: plinto grafite, friso ouro, estratos de terra ──
@@ -1141,7 +1635,7 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
     gb.box(0.02, 0.04, e.d, C.charcoal, { x: e.x + e.w, y: ey, z: e.z + e.d / 2 }, { grad: 0 });
   }
 
-  // ── Terraço / áreas externas: plataforma elevada com borda ──
+  // ── Terraço / áreas externas do térreo: plataforma elevada com borda ──
   const emitDecks = (b: GeoBuilder, list: readonly RoomSpec[]) => {
     for (const r of list) {
       const rr = r.rect;
@@ -1177,31 +1671,36 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
   const deckCount = deckGeo ? deckGeo.getAttribute('position').count : 0;
   let deckKey = decks.map((r) => (r.floor === 'deck' ? 1 : 0)).join('');
 
-  // ── Faixa de cor do setor no piso (perto do corredor) ──
-  const corridorZ = corridors.length
-    ? corridors.reduce((s, r) => s + r.rect.z + r.rect.d / 2, 0) / corridors.length
-    : bounds.z + bounds.d / 2;
-  for (const r of plan.rooms) {
-    const accent = r.kind === 'sector' || r.kind === 'ceo' ? safeHex(r.accent) : r.kind === 'coo' ? C.gold : null;
-    if (!accent || r.rect.w < 1.6 || r.rect.d < 1.6) continue;
-    const corridorIsSouth = r.rect.z + r.rect.d / 2 < corridorZ;
-    const z = corridorIsSouth ? r.rect.z + r.rect.d - 0.45 : r.rect.z + 0.45;
-    const h = STRIPE_TOP - FLOOR_Y + 0.002;
-    gb.box(r.rect.w - 0.9, h, 0.1, accent, { x: r.rect.x + r.rect.w / 2, y: FLOOR_Y - 0.002 + h / 2, z }, { grad: 0 });
+  // ── Faixa de cor do setor no piso (perto do corredor), por andar ──
+  for (const n of nodes.values()) {
+    const corridors = n.rooms.filter((r) => r.kind === 'corridor');
+    const corridorZ = corridors.length
+      ? corridors.reduce((s, r) => s + r.rect.z + r.rect.d / 2, 0) / corridors.length
+      : bounds.z + bounds.d / 2;
+    for (const r of n.rooms) {
+      // Diretoria, suíte do supervisor e salas de setor: faixa na cor da sala (equipe da supervisão sem cor: ouro).
+      const accent = r.kind === 'sector' || r.kind === 'ceo' ? safeHex(r.accent) : r.kind === 'coo' ? safeHex(r.accent, C.gold) : null;
+      if (!accent || r.rect.w < 1.6 || r.rect.d < 1.6) continue;
+      const corridorIsSouth = r.rect.z + r.rect.d / 2 < corridorZ;
+      const z = corridorIsSouth ? r.rect.z + r.rect.d - 0.45 : r.rect.z + 0.45;
+      const h = STRIPE_TOP - FLOOR_Y + 0.002;
+      n.base.box(r.rect.w - 0.9, h, 0.1, accent, { x: r.rect.x + r.rect.w / 2, y: FLOOR_Y - 0.002 + h / 2, z }, { grad: 0 });
+    }
   }
 
-  // ── Paredes ──
-  const frames: WallFrame[] = [];
-  for (const w of plan.walls) {
-    const f = makeFrame(w, plan.walls, bounds);
-    if (!f) continue;
-    f.paint = paintSpans(f, plan.rooms);
-    frames.push(f);
+  // ── Paredes (por andar: quinas e pintura só com as do mesmo andar) ──
+  for (const n of nodes.values()) {
+    for (const w of n.walls) {
+      const f = makeFrame(w, n.walls, bounds);
+      if (!f) continue;
+      f.paint = paintSpans(f, n.rooms);
+      n.frames.push(f);
+    }
   }
 
-  // Porta principal: externa mais próxima de plan.entrance.
+  // Porta principal: externa do térreo mais próxima de plan.entrance.
   let mainDoor: { f: WallFrame; o: Opening; dist: number } | null = null;
-  for (const f of frames) {
+  for (const f of node0.frames) {
     if (!f.w.exterior) continue;
     for (const o of f.openings) {
       if (o.kind !== 'door') continue;
@@ -1264,138 +1763,71 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
     }
   }
 
-  // Grupos de parede.
-  const groups: WallGroup[] = [];
-  for (const key of GROUP_KEYS) {
-    const list = frames.filter((f) => f.key === key);
-    if (list.length === 0) continue;
-    const exterior = key.startsWith('ext');
-    const fullH = Math.max(...list.map((f) => f.H));
-    const fb: FullBuilders = { b: new GeoBuilder(), glass: new GeoBuilder(), glow: exterior ? new GeoBuilder() : null };
-    const lb = new GeoBuilder();
-    for (const f of list) {
-      emitFullWall(f, fb, sides, vplane);
-      emitLowWall(f, lb, sides, vplane, fullH);
-      emitBaseboards(gb, f);
-    }
-    const fullGeo = fb.b.build();
-    toneByNormal(fullGeo);
-    const lowGeo = lb.build();
-    toneByNormal(lowGeo);
-    const full = meshFrom(fullGeo, mats.solid, `walls-${key}`, true, true);
-    const low = meshFrom(lowGeo, mats.solid, `walls-${key}-low`, true, true);
-    const glass = fb.glass.toMesh(mats.glass, { castShadow: false, receiveShadow: false, name: `glass-${key}` });
-    const glow = fb.glow ? fb.glow.toMesh(mats.windowGlow, { castShadow: false, receiveShadow: false, name: `glow-${key}` }) : null;
-    if (low) low.visible = false;
-    if (glow) glow.visible = false;
-    for (const m of [full, low, glass, glow]) if (m) root.add(m);
-    groups.push({ key, frames: list, exterior, normal: GROUP_NORMAL[key], fullH, full, low, glass, glow, items: [], h: fullH, showingFull: true });
-  }
-
-  // ── Telhado (opcional): laje com beiral, platibanda, placas solares, condensadoras, jardim e o Δ no centro ──
-  const roof = new THREE.Group();
-  roof.name = 'roof';
-  roof.visible = false;
-  {
-    let outer: Rect | null = null;
-    let roofY = 0;
-    for (const w of plan.walls) {
-      if (!w.exterior) continue;
-      const ht = (w.thickness || 0.18) / 2;
-      const r = rectFrom(Math.min(w.a[0], w.b[0]) - ht, Math.min(w.a[1], w.b[1]) - ht, Math.max(w.a[0], w.b[0]) + ht, Math.max(w.a[1], w.b[1]) + ht);
-      outer = outer ? unionRect(outer, r) : r;
-      roofY = Math.max(roofY, w.height > 0.5 ? w.height : 2.6);
-    }
-    if (outer && outer.w > 2 && outer.d > 2) {
-      const rb = new GeoBuilder();
-      const o = expandRect(outer, 0.22);
-      const cx = o.x + o.w / 2;
-      const cz = o.z + o.d / 2;
-      const top = roofY + 0.16;
-      rb.box(o.w, 0.16, o.d, '#3A3F3A', { x: cx, y: roofY + 0.08, z: cz }, { grad: 0 });
-      rb.box(o.w - 0.5, 0.02, o.d - 0.5, '#9A9E96', { x: cx, y: top + 0.01, z: cz }, { grad: 0 });
-      const pH = 0.4;
-      const pT = 0.25;
-      for (const sz of [-1, 1]) {
-        rb.box(o.w, pH, pT, C.creme, { x: cx, y: top + pH / 2, z: cz + sz * (o.d / 2 - pT / 2) }, { grad: 0.12 });
-        rb.box(o.w + 0.02, 0.03, pT + 0.02, C.gold, { x: cx, y: top + pH, z: cz + sz * (o.d / 2 - pT / 2) }, { grad: 0 });
+  // Grupos de parede, por andar. Nomes do térreo como antes; andares de cima com sufixo.
+  for (const n of nodes.values()) {
+    const tag = n.index === 0 ? '' : `@${n.index}`;
+    for (const key of GROUP_KEYS) {
+      const list = n.frames.filter((f) => f.key === key);
+      if (list.length === 0) continue;
+      const exterior = key.startsWith('ext');
+      const fullH = Math.max(...list.map((f) => f.H));
+      const fb: FullBuilders = { b: new GeoBuilder(), glass: new GeoBuilder(), glow: exterior ? new GeoBuilder() : null };
+      const lb = new GeoBuilder();
+      for (const f of list) {
+        emitFullWall(f, fb, sides, vplane);
+        emitLowWall(f, lb, sides, vplane, fullH);
+        emitBaseboards(n.base, f, voidsOf(n));
       }
-      for (const sx of [-1, 1]) {
-        rb.box(pT, pH, o.d - pT * 2, C.creme, { x: cx + sx * (o.w / 2 - pT / 2), y: top + pH / 2, z: cz }, { grad: 0.12 });
-        rb.box(pT + 0.02, 0.03, o.d, C.gold, { x: cx + sx * (o.w / 2 - pT / 2), y: top + pH, z: cz }, { grad: 0 });
-      }
-      // Placas solares em fileiras na faixa norte.
-      const inW = o.w - 1.4;
-      const cols = Math.max(2, Math.floor(inW / 1.15));
-      const pw = inW / cols;
-      for (let row = 0; row < 2; row++) {
-        const z = o.z + 1.1 + row * 1.3;
-        for (let i = 0; i < cols; i++) {
-          const x = o.x + 0.7 + pw * (i + 0.5);
-          rb.box(pw - 0.12, 0.05, 0.95, '#C9CCC8', { x, y: top + 0.32, z, rx: -0.32 }, { grad: 0 });
-          rb.box(pw - 0.2, 0.06, 0.86, '#25313A', { x, y: top + 0.335, z: z + 0.005, rx: -0.32 }, { grad: 0 });
-          rb.box(0.05, 0.3, 0.05, C.steel, { x: x - pw / 2 + 0.15, y: top + 0.15, z: z - 0.3 }, { grad: 0 });
-          rb.box(0.05, 0.3, 0.05, C.steel, { x: x + pw / 2 - 0.15, y: top + 0.15, z: z - 0.3 }, { grad: 0 });
-        }
-      }
-      // Condensadoras (ar-condicionado) na faixa sul.
-      for (let i = 0; i < 3; i++) {
-        const x = o.x + 1.2 + i * 1.1;
-        const z = o.z + o.d - 1.0;
-        rb.box(0.9, 0.6, 0.55, '#D6D8D4', { x, y: top + 0.3, z }, { grad: 0.1 });
-        rb.cyl(0.2, 0.2, 0.02, '#3A3F3A', { x, y: top + 0.61, z }, 16);
-      }
-      // Jardim: canteiros com arbustos ao longo da platibanda leste.
-      const gx = o.x + o.w - 0.9;
-      for (let z = o.z + 1.0; z < o.z + o.d - 1.0; z += 1.6) {
-        rb.box(0.9, 0.3, 1.3, C.walnut, { x: gx, y: top + 0.15, z }, { grad: 0.1 });
-        rb.box(0.8, 0.02, 1.2, '#4A3626', { x: gx, y: top + 0.3, z }, { grad: 0 });
-        rb.ico(0.32, C.foliage, { x: gx, y: top + 0.5, z: z - 0.25 });
-        rb.ico(0.26, C.foliageLight, { x: gx + 0.05, y: top + 0.45, z: z + 0.3 });
-      }
-      const roofMesh = rb.toMesh(mats.solid, { castShadow: true, receiveShadow: true, name: 'roof' });
-      if (roofMesh) roof.add(roofMesh);
-      // Pintura no centro: Δ + nome da empresa (lido de frente pela rua, ao sul).
-      const signW = Math.min(o.w - 5, 14);
-      const signH = signW * (5 / 16);
-      if (signW > 3 && signH < o.d - 4.4) {
-        const signMat = new THREE.MeshStandardMaterial({ map: tex.roofSign(plan.companyName), roughness: 0.85 });
-        signMat.polygonOffset = true;
-        signMat.polygonOffsetFactor = -2;
-        signMat.polygonOffsetUnits = -2;
-        const sign = new THREE.Mesh(new THREE.PlaneGeometry(signW, signH), signMat);
-        sign.rotation.x = -Math.PI / 2;
-        sign.position.set(cx, top + 0.03, cz + 0.4);
-        sign.receiveShadow = true;
-        roof.add(sign);
-      }
+      const fullGeo = fb.b.build();
+      toneByNormal(fullGeo);
+      const lowGeo = lb.build();
+      toneByNormal(lowGeo);
+      const full = meshFrom(fullGeo, mats.solid, `walls-${key}${tag}`, true, true);
+      const low = meshFrom(lowGeo, mats.solid, `walls-${key}-low${tag}`, true, true);
+      const glass = fb.glass.toMesh(mats.glass, { castShadow: false, receiveShadow: false, name: `glass-${key}${tag}` });
+      const glow = fb.glow ? fb.glow.toMesh(mats.windowGlow, { castShadow: false, receiveShadow: false, name: `glow-${key}${tag}` }) : null;
+      if (low) low.visible = false;
+      if (glow) glow.visible = false;
+      for (const m of [full, low, glass, glow]) if (m) n.group.add(m);
+      n.groups.push({ key, frames: list, exterior, normal: GROUP_NORMAL[key], fullH, full, low, glass, glow, items: [], h: fullH, showingFull: true, itemsOn: true });
     }
   }
-  root.add(roof);
-  const ROOF_LIFT = 4.5;
-  let roofTarget = 0;
-  let roofT = 0;
-  roof.position.y = ROOF_LIFT;
 
-  function setRoof(on: boolean): void {
-    roofTarget = on && roof.children.length > 0 ? 1 : 0;
+  // ── Lajes dos andares de cima e cobertura (laje com placas solares, condensadoras e o Δ) ──
+  const signs: { node: LevelNode; sign: RoofSign }[] = [];
+  for (const n of allNodes) {
+    if (n.index === node0.index) continue;
+    const below = [...nodes.values()].filter((m) => m.index < n.index).sort((a, b) => b.index - a.index)[0];
+    const wallH = below && below.walls.length > 0 ? Math.max(...below.walls.map((w) => (w.height > 0.5 ? w.height : DEFAULT_WALL_H))) : DEFAULT_WALL_H;
+    const baseElev = below ? below.info.elevation : n.info.elevation - LEVEL_H;
+    const bandBottom = Math.min(-UPPER_SLAB_T, baseElev + wallH - n.info.elevation);
+    const roof = n.info.kind === 'roof';
+    emitUpperSlab(n.base, outerRect, voidsOf(n), bandBottom, roof);
+    if (roof && outerRect.w > 2 && outerRect.d > 2) {
+      const deckRects = n.rooms.filter((r) => r.kind !== 'stairwell').map((r) => r.rect);
+      const sign = emitRoofTop(n.base, outerRect, deckRects);
+      if (sign) signs.push({ node: n, sign });
+    }
+  }
+  for (const { node, sign } of signs) {
+    // Pintura: Δ + nome da empresa (lido de frente pela rua, ao sul).
+    const signMat = new THREE.MeshStandardMaterial({ map: tex.roofSign(plan.companyName), roughness: 0.85 });
+    signMat.polygonOffset = true;
+    signMat.polygonOffsetFactor = -2;
+    signMat.polygonOffsetUnits = -2;
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(sign.w, sign.h), signMat);
+    mesh.name = 'roof-sign';
+    mesh.rotation.x = -Math.PI / 2;
+    mesh.position.set(sign.x, 0.012, sign.z);
+    mesh.receiveShadow = true;
+    freeze(mesh);
+    node.group.add(mesh);
   }
 
-  function updateRoof(dt: number): boolean {
-    if (roofT === roofTarget) return false;
-    const step = Math.max(0, dt) / 0.7;
-    roofT = roofTarget > roofT ? Math.min(roofTarget, roofT + step) : Math.max(roofTarget, roofT - step);
-    const e = roofT * roofT * (3 - 2 * roofT);
-    roof.position.y = (1 - e) * ROOF_LIFT;
-    roof.visible = roofT > 0;
-    return true;
-  }
-
-  // ── Pisos (uma malha por FloorKind, UV em world-space) ──
+  // ── Pisos (por andar, uma malha por FloorKind, UV em world-space; vão da escada sem piso) ──
   // Material + textura por tipo ficam em cache pela vida do mundo: trocar o piso no
   // modo decoração não redesenha o canvas (caro) a cada clique.
   const floorMats = new Map<FloorKind, THREE.MeshStandardMaterial>();
-  const floorMeshes = new Map<FloorKind, THREE.Mesh>();
   const floorMat = (kind: FloorKind): THREE.MeshStandardMaterial => {
     let mat = floorMats.get(kind);
     if (!mat) {
@@ -1409,7 +1841,9 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
   const floorGeos = (rooms: readonly RoomSpec[]): Map<FloorKind, THREE.BufferGeometry> => {
     const floorAcc = new Map<FloorKind, QuadAcc>();
     const tint = new THREE.Color();
+    const voids = rooms.filter((r) => r.kind === 'stairwell').map((r) => r.rect);
     for (const r of rooms) {
+      if (r.kind === 'stairwell') continue;
       const kind = r.floor;
       const S = SURFACE_WORLD_SIZE[kind];
       let acc = floorAcc.get(kind);
@@ -1421,7 +1855,7 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
       if (kind === 'carpet') tint.set(mix('#ffffff', safeHex(r.accent), 0.28)).multiplyScalar(v);
       else tint.setRGB(v, v, v);
       const swap = r.rect.d > r.rect.w * 1.15;
-      pushQuad(acc, r.rect, r.kind === 'corridor' ? CORRIDOR_FLOOR_Y : FLOOR_Y, S, swap, tint);
+      for (const piece of subtractRects(r.rect, voids)) pushQuad(acc, piece, r.kind === 'corridor' ? CORRIDOR_FLOOR_Y : FLOOR_Y, S, swap, tint);
     }
     const out = new Map<FloorKind, THREE.BufferGeometry>();
     for (const [kind, acc] of floorAcc) {
@@ -1431,31 +1865,33 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
     return out;
   };
   const floorKeyOf = (rooms: readonly RoomSpec[]) => rooms.map((r) => `${r.id}:${r.floor}`).join('|');
-  let floorKey = floorKeyOf(plan.rooms);
-  for (const [kind, geo] of floorGeos(plan.rooms)) {
-    const m = meshFrom(geo, floorMat(kind), `floor-${kind}`, false, true);
-    if (!m) continue;
-    root.add(m);
-    floorMeshes.set(kind, m);
+  const floorName = (n: LevelNode, kind: FloorKind) => (n.index === 0 ? `floor-${kind}` : `floor-${kind}@${n.index}`);
+  for (const n of nodes.values()) {
+    n.floorKey = floorKeyOf(n.rooms);
+    for (const [kind, geo] of floorGeos(n.rooms)) {
+      const m = meshFrom(geo, floorMat(kind), floorName(n, kind), false, true);
+      if (!m) continue;
+      n.group.add(m);
+      n.floorMeshes.set(kind, m);
+    }
   }
 
   // ── Móveis ──
-  const furnitureParts: THREE.BufferGeometry[] = [];
   const screens = new Map<string, Screen[]>();
   const screenList: Screen[] = [];
-  const lamps: Lamp[] = [];
   const darkeners: Darkener[] = [];
-  const wallItemParts = new Map<GroupKey, THREE.BufferGeometry[]>();
-  const wallItemNodes = new Map<GroupKey, THREE.Group>();
+  const wallItemParts = new Map<WallGroup, THREE.BufferGeometry[]>();
+  const wallItemNodes = new Map<WallGroup, THREE.Group>();
   let warned = false;
 
-  /** Grupo de parede que hospeda um item de parede acima do corte (null = móvel comum). */
-  const hostGroup = (spec: { type: FurnitureType; x: number; z: number }): GroupKey | null => {
+  /** Grupo de parede (do mesmo andar) que hospeda um item de parede acima do corte (null = móvel comum). */
+  const hostGroup = (spec: { type: FurnitureType; x: number; z: number; size?: { h?: number } }, n: LevelNode): WallGroup | null => {
     const size = FURNITURE_SIZES[spec.type];
-    if (!size.wall || (size.mount ?? 0) < 0.5) return null;
+    // Telão fica de pé e à vista no corte (é o fundo da reunião geral na vista padrão).
+    if (!size.wall || (size.mount ?? 0) < 0.5 || isVideoWall(spec)) return null;
     let best: GroupKey | null = null;
     let bestD = Infinity;
-    for (const f of frames) {
+    for (const f of n.frames) {
       const along = f.alongX ? (spec.x - f.a[0]) * f.u[0] : (spec.z - f.a[1]) * f.u[1];
       if (along < -f.ext0 - 0.1 || along > f.L + f.ext1 + 0.1) continue;
       const d = Math.abs(f.alongX ? spec.z - f.a[1] : spec.x - f.a[0]);
@@ -1464,7 +1900,7 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
         best = f.key;
       }
     }
-    return best && groups.some((g) => g.key === best) ? best : null;
+    return best ? (n.groups.find((g) => g.key === best) ?? null) : null;
   };
 
   const registerScreen = (agentId: string, mesh: Screen['mesh'], owner: THREE.Object3D): Screen => {
@@ -1492,10 +1928,6 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
   };
 
   const editable = opts.editable === true;
-  const furnitureRoot = new THREE.Group();
-  furnitureRoot.name = 'furniture-items';
-  // Congelado: só os grupos movidos recalculam a matriz (updateMatrix em placeEntry).
-  furnitureRoot.matrixAutoUpdate = false;
   const entries = new Map<string, ItemEntry>();
   let highlight: { id: string; mode: 'selected' | 'invalid'; line: THREE.LineSegments } | null = null;
   const highlightMats = new Map<'selected' | 'invalid', THREE.LineBasicMaterial>();
@@ -1615,8 +2047,9 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
 
   /** Posição/rotação + altura do jardim (e o piso de pedra) a partir do spec atual. */
   const placeEntry = (e: ItemEntry) => {
-    const { spec, group } = e;
-    const inGarden = groundY(spec.x, spec.z) < 0;
+    const { group } = e;
+    const spec = fitStructure(e.spec, links, e.level);
+    const inGarden = e.level === node0.index && groundY(spec.x, spec.z) < 0;
     const needPad = inGarden && PAD_TYPES.has(spec.type);
     group.position.set(spec.x, inGarden && !needPad ? GRASS_Y : 0, spec.z);
     group.rotation.set(0, spec.rot, 0);
@@ -1678,8 +2111,11 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
     dropNoc(e.spec.id);
   };
 
+  /** Especiais que seguem à vista na casca do andar: escada e o que está fora do prédio (jardim, terraço). */
+  const keepsInShell = (spec: { type: FurnitureType; x: number; z: number }): boolean => spec.type === 'stairs' || !inRect(bounds, spec.x, spec.z);
+
   /** Móvel no referencial LOCAL dentro de um Group próprio (null se o furnish falhar). */
-  const buildEntry = (spec: FurnitureSpec): ItemEntry | null => {
+  const buildEntry = (spec: FurnitureSpec, level: number): ItemEntry | null => {
     const item = new GeoBuilder();
     const local: THREE.Object3D[] = [];
     const localScreens: [string, Screen['mesh']][] = [];
@@ -1698,7 +2134,7 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
     };
     let geo: THREE.BufferGeometry | null = null;
     try {
-      opts.furnish(lookSpec(spec), ctx);
+      opts.furnish(lookSpec(fitStructure(spec, links, level)), ctx);
       geo = item.build();
     } catch (err) {
       if (!warned) {
@@ -1717,7 +2153,7 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
     const body = meshFrom(geo, mats.solid, 'body', true, true);
     if (body) group.add(body);
     for (const o of local) group.add(o);
-    const e: ItemEntry = { spec, group, screens: [], pad: null, ghost: null };
+    const e: ItemEntry = { spec, group, screens: [], pad: null, ghost: null, level };
     for (const [agentId, mesh] of localScreens) e.screens.push(registerScreen(agentId, mesh, group));
     collectServerRoom(local, spec.id);
     freeze(group);
@@ -1761,10 +2197,11 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
     const wasGhost = prev?.ghost != null;
     const mode = highlight?.id === spec.id ? highlight.mode : null;
     if (prev) dropEntry(prev);
-    const e = buildEntry(spec);
+    const level = levelOf(spec);
+    const e = buildEntry(spec, level);
     if (!e) return;
     entries.set(spec.id, e);
-    furnitureRoot.add(e.group);
+    nodes.get(level)!.items.add(e.group);
     e.group.updateMatrixWorld(true);
     if (mode) setHighlight(spec.id, mode);
     if (wasGhost) applyGhost(e);
@@ -1774,17 +2211,19 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
 
   const itemsApi: WorldItems = {
     pick(raycaster) {
-      // Parede opaca visível na frente esconde o móvel: sem isso o raio a atravessa e pega
-      // o que está atrás. Vidro não conta (dá para pegar o que se vê pela janela).
+      // Só o andar em vista. Parede opaca visível na frente esconde o móvel: sem isso o raio a
+      // atravessa e pega o que está atrás. Vidro não conta (dá para pegar o que se vê pela janela).
+      const n = nodes.get(active);
+      if (!n) return null;
       wallBlockers.length = 0;
-      for (const g of groups) {
+      for (const g of n.groups) {
         const m = g.showingFull ? g.full : g.low;
         if (m?.visible) wallBlockers.push(m);
       }
       const wall = wallBlockers.length > 0 ? raycaster.intersectObjects(wallBlockers, false)[0] : undefined;
       // Folga: itens de parede (TV, quadro, placas) ficam rente à face e devem ganhar dela.
       const maxDist = wall ? wall.distance + WALL_PICK_TOL : Infinity;
-      for (const hit of raycaster.intersectObject(furnitureRoot, true)) {
+      for (const hit of raycaster.intersectObject(n.items, true)) {
         if (hit.distance > maxDist) return null;
         let o: THREE.Object3D | null = hit.object;
         while (o && typeof o.userData.furnitureId !== 'string') o = o.parent;
@@ -1799,6 +2238,11 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
       const e = entries.get(spec.id);
       if (!e) return;
       e.spec = spec;
+      const level = levelOf(spec);
+      if (level !== e.level) {
+        e.level = level;
+        nodes.get(level)!.items.add(e.group);
+      }
       placeEntry(e);
     },
     remove(id) {
@@ -1818,15 +2262,18 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
   if (editable) {
     for (const spec of plan.furniture) {
       addItem(spec);
+      if (levelOf(spec) !== node0.index) continue;
       if (spec.type === 'tree') darkeners.push({ x: spec.x, z: spec.z, r: 2.2, k: 0.2 });
       else if (spec.type === 'bush') darkeners.push({ x: spec.x, z: spec.z, r: 0.9, k: 0.15 });
     }
-    root.add(furnitureRoot);
   }
 
   if (!editable) {
-    for (const spec of plan.furniture) {
-      const inGarden = groundY(spec.x, spec.z) < 0;
+    for (const raw of plan.furniture) {
+      const level = levelOf(raw);
+      const n = nodes.get(level)!;
+      const spec = fitStructure(raw, links, level);
+      const inGarden = level === node0.index && groundY(spec.x, spec.z) < 0;
       const pad = inGarden && PAD_TYPES.has(spec.type);
       const yOff = inGarden && !pad ? GRASS_Y : 0;
       const item = new GeoBuilder();
@@ -1864,7 +2311,9 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
         }
         continue;
       }
-      const host = hostGroup(spec);
+      const host = hostGroup(spec, n);
+      const outside = keepsInShell(spec);
+      const bucket = n.merged;
       if (geo) {
         const clean = sanitize(geo);
         if (host) {
@@ -1872,35 +2321,50 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
           if (list) list.push(clean);
           else wallItemParts.set(host, [clean]);
         } else {
-          furnitureParts.push(clean);
+          bucket.solid.push(clean);
         }
       }
 
       const matrix = xfMatrix(xf);
-      if (local.length > 0 || localScreens.length > 0) {
+      // Vidro e lâmpadas (materiais compartilhados) entram numa malha só por andar: guarda-corpos,
+      // arandelas e luminárias não custam uma draw call cada.
+      const loose: THREE.Object3D[] = [];
+      for (const o of local) {
+        const mesh = o as THREE.Mesh;
+        const mat = mesh.isMesh && !Array.isArray(mesh.material) ? mesh.material : null;
+        if (!host && mat && mesh.children.length === 0 && (mat === mats.glass || mat === mats.lampGlow)) {
+          mesh.updateMatrix();
+          const baked = bakeSpecial(mesh.geometry, matrix.clone().multiply(mesh.matrix));
+          (mat === mats.glass ? bucket.glass : bucket.glow).push(baked);
+          mesh.geometry.dispose();
+          continue;
+        }
+        loose.push(o);
+      }
+      if (loose.length > 0 || localScreens.length > 0) {
         const grp = new THREE.Group();
         grp.name = `f:${spec.id}`;
         grp.position.set(spec.x, yOff, spec.z);
         grp.rotation.y = spec.rot;
-        for (const o of local) grp.add(o);
+        for (const o of loose) grp.add(o);
         for (const [id, mesh] of localScreens) registerScreen(id, mesh, grp);
-        collectServerRoom(local, spec.id);
+        collectServerRoom(loose, spec.id);
         freeze(grp);
         if (host) {
           let node = wallItemNodes.get(host);
           if (!node) {
             node = new THREE.Group();
-            node.name = `wall-items-${host}`;
+            node.name = `wall-items-${host.key}`;
             wallItemNodes.set(host, node);
           }
           node.add(grp);
         } else {
-          specials.add(grp);
+          (outside ? n.shell : n.interior).add(grp);
         }
       }
       for (const [p, radius] of localLamps) {
         const w = p.applyMatrix4(matrix);
-        lamps.push({ x: w.x, y: yOff + POOL_LIFT, z: w.z, r: Math.max(0.2, radius) });
+        (outside ? n.outLamps : n.lamps).push({ x: w.x, y: yOff + POOL_LIFT, z: w.z, r: Math.max(0.2, radius) });
       }
       if (pad) {
         const size = spec.size ?? FURNITURE_SIZES[spec.type];
@@ -1908,25 +2372,37 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
           gb.box(size.w + 0.5, 0 - (GRASS_Y - 0.02), size.d + 0.5, mix(C.stone, C.sidewalk, 0.5), { y: (GRASS_Y - 0.02) / 2 }, { grad: 0 });
         });
       }
+      if (level !== node0.index) continue;
       if (spec.type === 'tree') darkeners.push({ x: spec.x, z: spec.z, r: 2.2, k: 0.2 });
       else if (spec.type === 'bush') darkeners.push({ x: spec.x, z: spec.z, r: 0.9, k: 0.15 });
     }
   }
 
-  for (const m of mergedMeshes(furnitureParts, mats.solid, 'furniture')) root.add(m);
-  for (const g of groups) {
-    const parts = wallItemParts.get(g.key);
-    if (parts) {
-      for (const m of mergedMeshes(parts, mats.solid, `wall-items-${g.key}`)) {
-        root.add(m);
-        g.items.push(m);
+  for (const n of allNodes) {
+    const tag = n.index === 0 ? '' : `@${n.index}`;
+    const bucket = n.merged;
+    for (const m of mergedMeshes(bucket.solid, mats.solid, `furniture${tag}`)) n.shell.add(m);
+    const glass = mergedSpecial(bucket.glass, mats.glass, `furniture-glass${tag}`);
+    if (glass) n.shell.add(glass);
+    const glow = mergedSpecial(bucket.glow, mats.lampGlow, `furniture-lamps${tag}`);
+    if (glow) n.shell.add(glow);
+    bucket.solid.length = 0;
+    bucket.glass.length = 0;
+    bucket.glow.length = 0;
+    for (const g of n.groups) {
+      const parts = wallItemParts.get(g);
+      if (parts) {
+        for (const m of mergedMeshes(parts, mats.solid, `wall-items-${g.key}${tag}`)) {
+          n.group.add(m);
+          g.items.push(m);
+        }
       }
-    }
-    const node = wallItemNodes.get(g.key);
-    if (node) {
-      freeze(node);
-      specials.add(node);
-      g.items.push(node);
+      const node = wallItemNodes.get(g);
+      if (node) {
+        freeze(node);
+        n.group.add(node);
+        g.items.push(node);
+      }
     }
   }
 
@@ -1938,10 +2414,10 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
     surfaceTextures.push(map);
     const mat = new THREE.MeshStandardMaterial({ map, vertexColors: true, roughness: 0.96, metalness: 0 });
     const m = meshFrom(geo, mat, 'grass', false, true);
-    if (m) root.add(m);
+    if (m) node0.group.add(m);
   }
 
-  // ── Chão estático (terreno, laje, deck, rodapés, calçada) ──
+  // ── Chão estático do térreo (terreno, laje, deck, rodapés, calçada) e base dos andares de cima ──
   const ground = (() => {
     const parts = [groundHead, deckGeo, gb.build()].filter((g): g is THREE.BufferGeometry => g !== null);
     if (parts.length <= 1) return meshFrom(parts[0] ?? null, mats.solid, 'ground', false, true);
@@ -1951,7 +2427,12 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
     geo.computeBoundingSphere();
     return meshFrom(geo, mats.solid, 'ground', false, true);
   })();
-  if (ground) root.add(ground);
+  if (ground) node0.group.add(ground);
+  for (const n of allNodes) {
+    if (n === node0) continue;
+    const m = meshFrom(n.base.build(), mats.solid, n.info.kind === 'roof' ? `roof@${n.index}` : `slab@${n.index}`, true, true);
+    if (m) n.group.add(m);
+  }
 
   // ── Placa da marca no plinto (frente sul do diorama) ──
   {
@@ -1967,28 +2448,42 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
     plaque.position.set(tile.x + tile.w / 2, cy, faceZ + 0.0085);
     frame.name = 'plinth-plaque-frame';
     plaque.name = 'plinth-plaque';
-    specials.add(frame, plaque);
+    node0.group.add(frame, plaque);
     freeze(frame);
     freeze(plaque);
   }
 
-  // ── Poças de luz (acesas à noite) ──
-  const pools = meshFrom(buildPools(lamps), mats.lightPool, 'light-pools', false, false);
-  if (pools) {
-    pools.renderOrder = 2;
-    pools.visible = false;
-    root.add(pools);
+  // ── Poças de luz (acesas à noite), por andar; as de fora do prédio ficam na casca ──
+  for (const n of allNodes) {
+    const tag = n.index === 0 ? '' : `@${n.index}`;
+    for (const [list, parent, name] of [
+      [n.lamps, n.interior, `light-pools${tag}`],
+      [n.outLamps, n.shell, `light-pools-out${tag}`],
+    ] as const) {
+      const pools = meshFrom(buildPools(list), mats.lightPool, name, false, false);
+      if (!pools) continue;
+      pools.renderOrder = 2;
+      pools.visible = false;
+      parent.add(pools);
+      n.pools.push(pools);
+    }
   }
 
-  root.add(specials);
   root.matrixAutoUpdate = false;
   root.updateMatrix();
+  for (const n of allNodes) {
+    n.interior.updateMatrix();
+    n.shell.updateMatrix();
+    n.items.updateMatrix();
+    n.interior.matrixAutoUpdate = false;
+    n.shell.matrixAutoUpdate = false;
+  }
   root.updateMatrixWorld(true);
   sides.dispose();
   vplane.dispose();
 
   const roomLabels: RoomLabel[] = plan.rooms
-    .filter((r: RoomSpec) => r.kind !== 'corridor')
+    .filter((r: RoomSpec) => r.kind !== 'corridor' && r.kind !== 'stairwell')
     .map((r) => ({
       roomId: r.id,
       text: r.label,
@@ -2009,26 +2504,31 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
     else s.mat.color.copy(SCREEN_OFF);
   }
 
+  /** Visibilidade das malhas de um grupo de parede (cheia/baixa, itens, janelas acesas). */
+  function syncGroup(g: WallGroup): void {
+    if (g.full) g.full.visible = g.showingFull;
+    if (g.glass) g.glass.visible = g.showingFull;
+    if (g.low) g.low.visible = !g.showingFull;
+    for (const o of g.items) o.visible = g.itemsOn && g.showingFull;
+    if (g.glow) g.glow.visible = g.showingFull && night > 0.01;
+  }
+
   function syncGlow(): void {
     const lit = night > 0.01;
-    for (const g of groups) if (g.glow) g.glow.visible = lit && g.showingFull;
-    if (pools) pools.visible = lit;
+    for (const n of allNodes) {
+      for (const g of n.groups) if (g.glow) g.glow.visible = lit && g.showingFull;
+      for (const p of n.pools) p.visible = lit;
+    }
   }
 
   function showFull(g: WallGroup): void {
     g.showingFull = true;
-    if (g.full) g.full.visible = true;
-    if (g.glass) g.glass.visible = true;
-    if (g.low) g.low.visible = false;
-    for (const o of g.items) o.visible = true;
+    syncGroup(g);
   }
 
   function showLow(g: WallGroup): void {
     g.showingFull = false;
-    if (g.full) g.full.visible = false;
-    if (g.glass) g.glass.visible = false;
-    if (g.low) g.low.visible = true;
-    for (const o of g.items) o.visible = false;
+    syncGroup(g);
   }
 
   function applyLowScale(g: WallGroup): void {
@@ -2050,55 +2550,134 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
     let changed = false;
     const k = 1 - Math.exp(-WALL_DAMP * Math.max(0, dt));
     const [vx, vz] = viewDir;
-    for (const g of groups) {
-      const target = targetFor(g, mode, vx, vz);
-      const wantLow = target < g.fullH - WALL_EPS;
-      if (!wallsInit) {
-        // Primeira chamada: entra direto no estado final, sem animação.
-        if (wantLow) {
-          showLow(g);
-          g.h = target;
-        } else {
-          showFull(g);
-          g.h = g.fullH;
-        }
-        applyLowScale(g);
-        changed = true;
-        continue;
-      }
-      if (wantLow) {
-        if (g.showingFull) {
-          // Ao baixar: troca na hora para a malha baixa e anima a partir da altura cheia.
-          showLow(g);
-          g.h = g.fullH;
+    for (const n of allNodes) {
+      // Andar escondido (ou subindo para sumir) fica como está; a casca tem as paredes inteiras.
+      if (n.mode === 'hidden') continue;
+      const snap = !wallsInit || n.snapWalls;
+      n.snapWalls = false;
+      for (const g of n.groups) {
+        const target = n.mode === 'active' ? targetFor(g, mode, vx, vz) : g.fullH;
+        const wantLow = target < g.fullH - WALL_EPS;
+        if (snap) {
+          // Primeira chamada (ou andar que acabou de surgir): entra direto no estado final.
+          if (wantLow) {
+            g.h = target;
+            showLow(g);
+          } else {
+            g.h = g.fullH;
+            showFull(g);
+          }
+          applyLowScale(g);
           changed = true;
+          continue;
         }
-        if (g.h !== target) {
-          const next = Math.abs(target - g.h) <= WALL_EPS ? target : g.h + (target - g.h) * k;
-          if (next !== g.h) {
-            g.h = Math.abs(target - next) <= WALL_EPS ? target : next;
+        if (wantLow) {
+          if (g.showingFull) {
+            // Ao baixar: troca na hora para a malha baixa e anima a partir da altura cheia.
+            g.h = g.fullH;
+            showLow(g);
+            changed = true;
+          }
+          if (g.h !== target) {
+            const next = Math.abs(target - g.h) <= WALL_EPS ? target : g.h + (target - g.h) * k;
+            if (next !== g.h) {
+              g.h = Math.abs(target - next) <= WALL_EPS ? target : next;
+              applyLowScale(g);
+              changed = true;
+            }
+          }
+        } else if (!g.showingFull) {
+          // Ao subir: anima a baixa até a altura cheia e só então troca para a cheia.
+          const next = g.h + (g.fullH - g.h) * k;
+          if (Math.abs(g.fullH - next) <= WALL_EPS || !g.low) {
+            g.h = g.fullH;
+            applyLowScale(g);
+            showFull(g);
+            changed = true;
+          } else if (next !== g.h) {
+            g.h = next;
             applyLowScale(g);
             changed = true;
           }
         }
-      } else if (!g.showingFull) {
-        // Ao subir: anima a baixa até a altura cheia e só então troca para a cheia.
-        const next = g.h + (g.fullH - g.h) * k;
-        if (Math.abs(g.fullH - next) <= WALL_EPS || !g.low) {
-          g.h = g.fullH;
-          applyLowScale(g);
-          showFull(g);
-          changed = true;
-        } else if (next !== g.h) {
-          g.h = next;
-          applyLowScale(g);
-          changed = true;
-        }
       }
     }
-    if (changed) syncGlow();
     wallsInit = true;
     return changed;
+  }
+
+  // ── Andares em vista ──
+
+  /**
+   * Casca: telas, impressos, itens de parede e poças de dentro somem (a laje de cima cobre);
+   * paredes (inteiras, ver updateWalls), móveis mesclados, escada e jardim ficam: pela janela
+   * o andar continua mobiliado.
+   */
+  function applyShell(n: LevelNode, on: boolean): void {
+    n.shelled = on;
+    n.interior.visible = !on;
+    // Modo editável: um grupo por móvel (centenas de malhas). Na casca ficam fora para não
+    // dobrar o custo de desenho enquanto se decora outro andar.
+    if (editable) n.items.visible = !on;
+    for (const g of n.groups) {
+      g.itemsOn = !on;
+      syncGroup(g);
+    }
+  }
+
+  function setActiveLevel(level: number): void {
+    if (!nodes.has(level)) return;
+    active = level;
+    for (const n of nodes.values()) {
+      const mode: LevelMode = n.index === level ? 'active' : n.index < level ? 'shell' : 'hidden';
+      if (mode === n.mode) continue;
+      const prev = n.mode;
+      n.mode = mode;
+      n.target = mode === 'hidden' ? 0 : 1;
+      // A casca entra no tick, quando o andar de cima pousar (até lá o interior segue à vista).
+      if (mode !== 'shell' && n.shelled) applyShell(n, false);
+      if (mode === 'active' && prev === 'hidden' && n.t === 0) n.snapWalls = true;
+    }
+    levelsDirty = true;
+  }
+
+  let beforeRoof: number | null = null;
+
+  function setRoof(on: boolean): void {
+    if (roofNode) {
+      if (on && active !== roofNode.index) {
+        beforeRoof = active;
+        setActiveLevel(roofNode.index);
+      } else if (!on && active === roofNode.index) {
+        const below = [...nodes.keys()].filter((i) => i < roofNode.index);
+        const back = beforeRoof !== null && below.includes(beforeRoof) ? beforeRoof : below.length > 0 ? Math.max(...below) : roofNode.index;
+        setActiveLevel(back);
+      }
+      return;
+    }
+    if (virtualRoof) virtualRoof.target = on ? 1 : 0;
+  }
+
+  /** Anima a troca de andar (e o telhado da planta sem laje). true se algo mudou (o engine refaz a sombra). */
+  function updateRoof(dt: number): boolean {
+    let moved = levelsDirty;
+    levelsDirty = false;
+    const step = Math.max(0, dt) / LEVEL_ANIM_T;
+    for (const n of allNodes) {
+      if (n.t === n.target) continue;
+      n.t = n.target > n.t ? Math.min(n.target, n.t + step) : Math.max(n.target, n.t - step);
+      placeNode(n);
+      moved = true;
+    }
+    for (const n of nodes.values()) {
+      if (n.mode !== 'shell' || n.shelled) continue;
+      const above = [...nodes.values()].filter((m) => m.index > n.index && m.mode !== 'hidden');
+      if (above.every((m) => m.t >= 1)) {
+        applyShell(n, true);
+        moved = true;
+      }
+    }
+    return moved;
   }
 
   function setMonitor(agentId: string, on: boolean, activity: number): void {
@@ -2146,7 +2725,9 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
     // Sem monitor registrado: usa a mesa da planta como referência.
     const spotId = plan.deskByAgent[agentId];
     const spot = spotId ? plan.spots.find((s) => s.id === spotId) : undefined;
-    return spot ? new THREE.Vector3(spot.x, 1.25, spot.z) : null;
+    if (!spot) return null;
+    const elev = nodes.get(spot.level ?? 0)?.info.elevation ?? 0;
+    return new THREE.Vector3(spot.x, elev + 1.25, spot.z);
   }
 
   /** Troca a geometria no lugar: mantém escala (g.h), visibilidade e posição na cena. */
@@ -2160,10 +2741,10 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
     mesh.geometry = geo;
   }
 
-  function restyleWalls(rooms: readonly RoomSpec[]): void {
+  function restyleWalls(n: LevelNode, rooms: readonly RoomSpec[]): void {
     let sidesGeo: THREE.BufferGeometry | null = null;
     let planeGeo: THREE.BufferGeometry | null = null;
-    for (const g of groups) {
+    for (const g of n.groups) {
       let changed = false;
       for (const f of g.frames) {
         const next = paintSpans(f, rooms);
@@ -2174,7 +2755,7 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
       if (!changed) continue;
       sidesGeo ??= sidesOnlyBox();
       planeGeo ??= new THREE.PlaneGeometry(1, 1);
-      // Vidro/brilho não dependem da pintura e rodapés moram no chão: só cheia e baixa são refeitas.
+      // Vidro/brilho não dependem da pintura e rodapés moram na base: só cheia e baixa são refeitas.
       const fb: FullBuilders = { b: new GeoBuilder(), glass: new GeoBuilder(), glow: null };
       const lb = new GeoBuilder();
       for (const f of g.frames) {
@@ -2193,27 +2774,27 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
     planeGeo?.dispose();
   }
 
-  function restyleFloors(rooms: readonly RoomSpec[]): void {
+  function restyleFloors(n: LevelNode, rooms: readonly RoomSpec[]): void {
     const key = floorKeyOf(rooms);
-    if (key === floorKey) return;
-    floorKey = key;
+    if (key === n.floorKey) return;
+    n.floorKey = key;
     const geos = floorGeos(rooms);
-    for (const [kind, mesh] of floorMeshes) {
+    for (const [kind, mesh] of n.floorMeshes) {
       if (geos.has(kind)) continue;
       mesh.removeFromParent();
       mesh.geometry.dispose();
-      floorMeshes.delete(kind);
+      n.floorMeshes.delete(kind);
     }
     for (const [kind, geo] of geos) {
-      const mesh = floorMeshes.get(kind);
+      const mesh = n.floorMeshes.get(kind);
       if (mesh) {
         swapGeometry(mesh, geo);
         continue;
       }
-      const m = meshFrom(geo, floorMat(kind), `floor-${kind}`, false, true);
+      const m = meshFrom(geo, floorMat(kind), floorName(n, kind), false, true);
       if (!m) continue;
-      root.add(m);
-      floorMeshes.set(kind, m);
+      n.group.add(m);
+      n.floorMeshes.set(kind, m);
     }
   }
 
@@ -2236,10 +2817,19 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
   }
 
   function restyleRooms(rooms: RoomSpec[]): boolean {
-    restyleWalls(rooms);
-    restyleFloors(rooms);
+    for (const n of nodes.values()) {
+      const mine = rooms.filter((r) => (r.level ?? 0) === n.index);
+      restyleWalls(n, mine);
+      restyleFloors(n, mine);
+    }
     restyleDecks(rooms);
     return true;
+  }
+
+  function levelLift(level: number): number | null {
+    const n = nodes.get(level);
+    if (!n || !n.group.visible) return null;
+    return n.group.position.y - n.info.elevation;
   }
 
   function dispose(): void {
@@ -2253,14 +2843,16 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
       for (const mat of list) if (mat && !shared.has(mat)) mat.dispose();
     });
     // Pisos fora de uso, contornos e fantasmas não estão (mais) na cena.
-    for (const [kind, mat] of floorMats) if (!floorMeshes.has(kind)) mat.dispose();
+    const usedFloors = new Set<FloorKind>();
+    for (const n of allNodes) for (const kind of n.floorMeshes.keys()) usedFloors.add(kind);
+    for (const [kind, mat] of floorMats) if (!usedFloors.has(kind)) mat.dispose();
     for (const mat of highlightMats.values()) mat.dispose();
     for (const pair of ghostMats.values()) {
       pair.plain?.dispose();
       pair.invalid?.dispose();
     }
     floorMats.clear();
-    floorMeshes.clear();
+    for (const n of allNodes) n.floorMeshes.clear();
     highlightMats.clear();
     ghostMats.clear();
     entries.clear();
@@ -2281,6 +2873,7 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
     setMonitor,
     setNight,
     update,
+    setActiveLevel,
     setRoof,
     items: editable ? itemsApi : null,
     setSystemStatus,
@@ -2291,5 +2884,9 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): WorldHandl
     bounds,
     site,
     dispose,
+    levelLift,
+    get levelAnimating() {
+      return allNodes.some((n) => n.t !== n.target);
+    },
   };
 }

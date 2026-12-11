@@ -81,6 +81,7 @@ import {
   type DecorState,
   type FeedEntry,
   type FeedKind,
+  type LevelInfo,
   type OfficeAgent,
   type OfficeInput,
   type OfficeSector,
@@ -279,6 +280,16 @@ function sameStatus(a: SystemStatus | null, b: SystemStatus | null): boolean {
   return a.openIncidents === b.openIncidents && JSON.stringify(a.components) === JSON.stringify(b.components);
 }
 
+// ─── Andares ─────────────────────────────────────────────────────────────────
+
+function sameLevels(a: LevelInfo[], b: LevelInfo[]): boolean {
+  return a.length === b.length && a.every((l, i) => l.index === b[i].index && l.label === b[i].label && l.kind === b[i].kind && l.elevation === b[i].elevation);
+}
+
+function isTextField(t: HTMLElement | null): boolean {
+  return !!t && (t.isContentEditable || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT');
+}
+
 // ─── Componente ──────────────────────────────────────────────────────────────
 
 export interface OfficeViewProps {
@@ -330,7 +341,9 @@ export function OfficeView({
   const [following, setFollowing] = useState(false);
   const [controlling, setControlling] = useState(false);
   const [allHands, setAllHands] = useState(false);
-  const [roof, setRoof] = useState(false);
+  // Andares: o motor manda (seletor, seguir alguém, foco em sala de outro andar); a UI espelha.
+  const [levels, setLevels] = useState<LevelInfo[]>([]);
+  const [level, setLevel] = useState(0);
   const [hintDismissed, setHintDismissed] = useState(readHintDismissed);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const fullscreenEnabled = typeof document !== 'undefined' && !!document.fullscreenEnabled;
@@ -339,6 +352,8 @@ export function OfficeView({
   const [decorState, setDecorState] = useState<DecorState>(DECOR_IDLE);
   const [decorSel, setDecorSel] = useState<DecorSelection | null>(null);
   const [decorRoom, setDecorRoom] = useState<DecorRoomInfo | null>(null);
+  /** Salas editáveis do andar em vista (lista do painel). */
+  const [decorRoomList, setDecorRoomList] = useState<DecorRoomInfo[]>([]);
   const [decorConfirm, setDecorConfirm] = useState<DecorConfirm>(null);
   const [layoutNotice, setLayoutNotice] = useState<LayoutNotice | null>(null);
   /** Layout salvo da empresa atual já carregado (antes disso decorar partiria de uma base velha). */
@@ -419,6 +434,7 @@ export function OfficeView({
     onDecorSelect: (_sel: DecorSelection | null) => {},
     onDecorRoom: (_room: DecorRoomInfo | null) => {},
     onDecorState: (_s: DecorState) => {},
+    onLevelChange: (_level: number) => {},
   });
   cbRef.current.onSelect = (id) => {
     if (decoratingRef.current) return;
@@ -429,6 +445,7 @@ export function OfficeView({
   cbRef.current.onDecorSelect = (sel) => setDecorSel(sel);
   cbRef.current.onDecorRoom = (room) => setDecorRoom(room);
   cbRef.current.onDecorState = (s) => setDecorState(s);
+  cbRef.current.onLevelChange = (l) => setLevel(l);
 
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
@@ -439,13 +456,24 @@ export function OfficeView({
     let alive = true;
     let api: OfficeEngineApi;
     const p = prefsRef.current;
+    /** Andares da planta montada (trocar de empresa remonta). */
+    const readLevels = () => {
+      const next = api.getLevels();
+      setLevels((prev) => (sameLevels(prev, next) ? prev : next));
+      setLevel(api.getLevel());
+    };
     try {
       api = createOfficeEngine(
         host,
         {
           onSelect: (id) => alive && cbRef.current.onSelect(id),
           onFeed: (entry) => alive && cbRef.current.onFeed(entry),
-          onReady: () => alive && setPhase('ready'),
+          onReady: () => {
+            if (!alive) return;
+            setPhase('ready');
+            readLevels();
+          },
+          onLevelChange: (l) => alive && cbRef.current.onLevelChange(l),
           onFollowChange: (f) => alive && setFollowing(f),
           onAllHandsChange: (on) => alive && setAllHands(on),
           onDecorSelect: (sel) => alive && cbRef.current.onDecorSelect(sel),
@@ -636,9 +664,6 @@ export function OfficeView({
   }, [engine, prefs.wallMode]);
 
   useEffect(() => {
-    engine?.setRoof(roof);
-  }, [engine, roof]);
-  useEffect(() => {
     engine?.setTimeOfDay(prefs.timeOfDay);
   }, [engine, prefs.timeOfDay]);
   useEffect(() => {
@@ -662,6 +687,50 @@ export function OfficeView({
     if (document.fullscreenElement) exitFullscreen();
     else void rootRef.current?.requestFullscreen().catch(() => {});
   };
+
+  // ─── Andares ───────────────────────────────────────────────────────────────
+  const multiLevel = levels.length > 1;
+  const roofLevel = levels.find((l) => l.kind === 'roof') ?? null;
+  /** O botão de telhado equivale à laje em vista. */
+  const roof = roofLevel !== null && level === roofLevel.index;
+
+  const goLevel = useCallback(
+    (l: number) => {
+      if (!engine) return;
+      engine.setLevel(l);
+      setLevel(engine.getLevel());
+    },
+    [engine],
+  );
+
+  const toggleRoof = () => {
+    if (!engine) return;
+    // Ligar põe a laje em vista; desligar volta ao andar de antes (o motor lembra qual).
+    engine.setRoof(!roof);
+    setLevel(engine.getLevel());
+  };
+
+  // PageUp/PageDown sobem/descem um andar. Fora de campos de texto e sem Ctrl/Cmd/Alt
+  // (Ctrl+PageUp/PageDown trocam a aba do navegador).
+  useEffect(() => {
+    if (!engine || levels.length < 2) return;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.key !== 'PageUp' && e.key !== 'PageDown') || e.ctrlKey || e.metaKey || e.altKey) return;
+      const t = e.target instanceof HTMLElement ? e.target : null;
+      if (isTextField(t)) return;
+      // Painéis com rolagem (feed, inspetor, catálogo): PageUp/PageDown rolam o painel.
+      if (t?.closest('.overflow-y-auto')) return;
+      const inOffice = !t || t === document.body || t === document.documentElement || !!rootRef.current?.contains(t);
+      if (!inOffice) return;
+      e.preventDefault();
+      if (e.repeat) return;
+      const i = levels.findIndex((l) => l.index === level);
+      const next = levels[i + (e.key === 'PageUp' ? 1 : -1)];
+      if (next) goLevel(next.index);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [engine, levels, level, goLevel]);
 
   // ─── Dica de controles ─────────────────────────────────────────────────────
   const dismissHint = useCallback(() => {
@@ -746,7 +815,6 @@ export function OfficeView({
       engine.endAllHands();
       setAllHands(false);
     }
-    setRoof(false);
     pendingRemoteRef.current = null;
     recoverBaseRef.current = null;
     draftTouchedRef.current = false;
@@ -768,6 +836,8 @@ export function OfficeView({
     // "Concluir" não reenvia nada.
     setLayoutNotice((n) => (n?.retry ? n : null));
     engine.setDecorMode(true);
+    // Decora o andar em vista; o motor pode ter trocado ao entrar no modo.
+    setLevel(engine.getLevel());
   };
 
   /** Troca a sessão atual (ainda sem alterações) pelo rascunho guardado. */
@@ -869,6 +939,18 @@ export function OfficeView({
     engine.decorSetRoomStyle(roomId, style);
     setDecorRoom(engine.decorRooms().find((r) => r.id === roomId) ?? null);
   };
+
+  /** Lista do painel: estilo vazio só seleciona a sala; a câmera vai até ela. */
+  const pickDecorRoom = (roomId: string) => {
+    if (!engine) return;
+    setRoomStyle(roomId, {});
+    engine.focusRoom(roomId);
+  };
+
+  // Salas da lista: só as do andar em vista (relidas ao trocar de andar ou remontar a cena).
+  useEffect(() => {
+    setDecorRoomList(engine && decorating ? engine.decorRooms() : []);
+  }, [engine, decorating, level, phase]);
 
   // Desfazer/refazer também mudam a sala aberta no painel: relê do motor.
   const decorRoomId = decorRoom?.id ?? null;
@@ -1067,6 +1149,12 @@ export function OfficeView({
               >
                 <Focus size={15} />
               </ToolButton>
+              {multiLevel && (
+                <>
+                  <Divider />
+                  <LevelSwitch levels={levels} value={level} onChange={goLevel} />
+                </>
+              )}
               <Divider />
               {ceoName && (
                 <ToolButton
@@ -1075,10 +1163,7 @@ export function OfficeView({
                   disabled={decorating}
                   onClick={() => {
                     const next = !controlling;
-                    if (engine?.setAvatarControl(next)) {
-                      setControlling(next);
-                      if (next) setRoof(false);
-                    }
+                    if (engine?.setAvatarControl(next)) setControlling(next);
                   }}
                 >
                   <Gamepad2 size={15} />
@@ -1094,14 +1179,15 @@ export function OfficeView({
                     engine.endAllHands();
                     setAllHands(false);
                   } else if (engine.callAllHands()) {
+                    // O motor põe em vista o andar da sala de reunião (o seletor segue por onLevelChange).
                     setAllHands(true);
-                    setRoof(false);
                   }
                 }}
               >
                 <Presentation size={15} />
               </ToolButton>
-              <ToolButton title={roof ? 'Tirar o telhado' : 'Ver com telhado'} active={roof} disabled={decorating} onClick={() => setRoof((v) => !v)}>
+              {/* Telhado = laje em vista (prédio inteiro e o terraço da laje); também na decoração. */}
+              <ToolButton title={roof ? 'Sair da laje' : 'Ver a laje'} active={roof} disabled={!roofLevel} onClick={toggleRoof}>
                 <House size={15} />
               </ToolButton>
               <ToolButton
@@ -1196,7 +1282,10 @@ export function OfficeView({
           {!hintDismissed && phase === 'ready' && !decorating && (
             <div className="absolute left-1/2 -translate-x-1/2 bottom-[68px] z-20 pointer-events-none max-w-[calc(100%-24px)] hidden md:block">
               <div className="office-fade-up office-hud glass-panel pointer-events-auto flex items-center gap-2 bg-surface-2/80 border border-default rounded-full pl-3.5 pr-1.5 py-1 text-[11.5px] text-creme-mute">
-                <span className="truncate">Arraste para mover · botão direito gira · Q/E giram 90° · role para aproximar · clique num colaborador</span>
+                <span className="truncate">
+                  Arraste para mover · botão direito gira · Q/E giram 90° · role para aproximar · clique num colaborador
+                  {multiLevel && ' · PageUp/PageDown trocam o andar'}
+                </span>
                 <button
                   type="button"
                   onClick={dismissHint}
@@ -1284,6 +1373,11 @@ export function OfficeView({
               state={decorDirty && !decorState.dirty ? { ...decorState, dirty: true } : decorState}
               selection={decorSel}
               room={decorRoom}
+              rooms={decorRoomList}
+              onPickRoom={pickDecorRoom}
+              levels={levels}
+              level={level}
+              onLevel={goLevel}
               confirm={decorConfirm}
               onConfirmChange={setDecorConfirm}
               onRoomStyle={setRoomStyle}
@@ -1358,6 +1452,32 @@ function ToolButton({
     >
       {children}
     </button>
+  );
+}
+
+/** Seletor de andar (segmentado, do térreo à laje), no mesmo estilo dos botões da barra. */
+function LevelSwitch({ levels, value, onChange }: { levels: LevelInfo[]; value: number; onChange: (level: number) => void }) {
+  return (
+    <div className="flex items-center gap-0.5" role="group" aria-label="Andar">
+      {levels.map((l) => {
+        const on = l.index === value;
+        return (
+          <button
+            key={l.index}
+            type="button"
+            title={`${l.label} · PageUp/PageDown trocam o andar`}
+            aria-pressed={on}
+            onClick={() => onChange(l.index)}
+            className={clsx(
+              'h-8 px-2.5 rounded-lg flex items-center justify-center shrink-0 whitespace-nowrap text-[11.5px] font-semibold transition-colors',
+              on ? 'bg-brand/15 text-brand-bright' : 'text-creme-mute hover:text-creme hover:bg-surface-hover',
+            )}
+          >
+            {l.label}
+          </button>
+        );
+      })}
+    </div>
   );
 }
 

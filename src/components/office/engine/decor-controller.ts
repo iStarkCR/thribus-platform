@@ -8,6 +8,10 @@
  *
  * Os listeners ficam em FASE DE CAPTURA no container do engine: rodam antes dos da
  * câmera (no canvas), então arrastar um móvel ou um atalho tratado não vira pan/reset.
+ *
+ * Só o andar em vista (DecorSceneRef.level) é editável: pick, arraste e posicionamento no
+ * plano y = elevation, salas e colisões daquele andar. Trocar de andar no meio de um arraste
+ * o cancela; o fantasma do catálogo recomeça no andar novo.
  */
 import * as THREE from 'three';
 import {
@@ -19,6 +23,7 @@ import {
   decorLock,
   emptyDecor,
   furnitureLabel,
+  levelOf,
   makeAddedSpec,
   newUserId,
   roomAt,
@@ -59,6 +64,9 @@ export interface DecorSceneRef {
   /** Planta em vigor; o controller troca a cada edição. */
   plan: FloorPlan;
   readonly world: WorldHandles;
+  /** Andar em vista: só ele é editável (pick, arraste e posicionar no plano y = elevation). */
+  level: number;
+  elevation: number;
 }
 
 export interface DecorHost {
@@ -85,8 +93,13 @@ export interface DecorController {
   cancel(): void;
   undo(): void;
   redo(): void;
+  /**
+   * Pinta/troca o piso de uma sala do andar em vista (entra no desfazer) e a seleciona.
+   * Estilo vazio só seleciona (lista de salas do painel). Sala de outro andar: ignorado.
+   */
   setRoomStyle(roomId: string, style: DecorRoomStyle): void;
   resetAll(): void;
+  /** Salas editáveis do andar em vista. */
   rooms(): DecorRoomInfo[];
   /** Remove listeners e timers. Não mexe no mundo (o engine reconstrói a cena). */
   dispose(): void;
@@ -190,13 +203,14 @@ function roomLabelOf(plan: FloorPlan, roomId: string): string {
   return plan.rooms.find((r) => r.id === roomId)?.label ?? '';
 }
 
-function roomIdAt(plan: FloorPlan, x: number, z: number, fallback: string): string {
-  const r = roomAt(plan, x, z);
+function roomIdAt(plan: FloorPlan, x: number, z: number, level: number, fallback: string): string {
+  const r = roomAt(plan, x, z, level);
   return r === 'site' ? 'site' : r ? r.id : fallback;
 }
 
+/** O móvel na pose nova, no mesmo andar (nada troca de andar arrastando). */
 function posed(f: FurnitureSpec, p: Pose, plan: FloorPlan): FurnitureSpec {
-  return { ...f, x: p.x, z: p.z, rot: p.rot, roomId: roomIdAt(plan, p.x, p.z, f.roomId) };
+  return { ...f, x: p.x, z: p.z, rot: p.rot, roomId: roomIdAt(plan, p.x, p.z, levelOf(f), f.roomId) };
 }
 
 /** DecorAdded não guarda size/label: a cópia de um item com tamanho ou rótulo próprios sairia diferente. */
@@ -219,6 +233,8 @@ export function createDecorController(host: DecorHost, initial: DecorOverrides):
   const redoStack: DecorOverrides[] = [];
 
   let scene: DecorSceneRef | null = null;
+  /** Andar em vista na última vez que a cena foi lida (a troca chega pelo DecorSceneRef). */
+  let viewLevel = 0;
   let byId = new Map<string, FurnitureSpec>();
   const locks = new Map<string, DecorLock>();
 
@@ -308,7 +324,7 @@ export function createDecorController(host: DecorHost, initial: DecorOverrides):
 
   function emitRoom(): void {
     if (!scene) return;
-    const info = selectedRoomId ? (roomInfos(scene.plan).find((r) => r.id === selectedRoomId) ?? null) : null;
+    const info = selectedRoomId ? (roomInfos(scene.plan, scene.level).find((r) => r.id === selectedRoomId) ?? null) : null;
     if (!info) selectedRoomId = null;
     const key = info ? JSON.stringify(info) : '';
     if (key === lastRoom) return;
@@ -376,18 +392,21 @@ export function createDecorController(host: DecorHost, initial: DecorOverrides):
     return true;
   }
 
+  /** Ponto do piso do andar em vista sob o ponteiro. */
   function floorAt(cx: number, cy: number): [number, number] | null {
+    ground.constant = -(scene?.elevation ?? 0);
     if (!aim(cx, cy) || !raycaster.ray.intersectPlane(ground, hit)) return null;
     return [hit.x, hit.z];
   }
 
-  /** Móvel sob o ponteiro, já resolvido para o dono (cadeira presa → mesa). */
+  /** Móvel do andar em vista sob o ponteiro, já resolvido para o dono (cadeira presa → mesa). */
   function pickAt(cx: number, cy: number): FurnitureSpec | null {
     const items = scene?.world.items;
-    if (!items || !aim(cx, cy)) return null;
+    if (!scene || !items || !aim(cx, cy)) return null;
     const id = items.pick(raycaster);
     const f = id ? byId.get(id) : undefined;
-    if (!f) return null;
+    // Andar de baixo visto pelo vão da escada ou pela borda do prédio: não é editável daqui.
+    if (!f || levelOf(f) !== scene.level) return null;
     return (f.attachedTo ? byId.get(f.attachedTo) : undefined) ?? f;
   }
 
@@ -559,7 +578,7 @@ export function createDecorController(host: DecorHost, initial: DecorOverrides):
     if (!placing || !scene || !items) return;
     if (placing.pose && samePose(p, placing.pose)) return;
     // Id definitivo (a aparência sai do id); o pick ignora itens em fantasma.
-    const ghost = makeAddedSpec(scene.plan, placing.type, placing.id, p.x, p.z, p.rot);
+    const ghost = makeAddedSpec(scene.plan, placing.type, placing.id, p.x, p.z, p.rot, scene.level);
     placing.reason = checkPlacement(scene.plan, ghost, NO_IGNORE);
     if (placing.pose) {
       items.update(ghost);
@@ -595,7 +614,7 @@ export function createDecorController(host: DecorHost, initial: DecorOverrides):
     placingTo(pt);
     const cur = placing;
     if (!cur.pose || cur.reason) return;
-    const f = makeAddedSpec(scene.plan, cur.type, cur.id, cur.pose.x, cur.pose.z, cur.pose.rot);
+    const f = makeAddedSpec(scene.plan, cur.type, cur.id, cur.pose.x, cur.pose.z, cur.pose.rot, scene.level);
     const entry = addedEntry(scene.plan, f);
     if (!entry) return;
     stopPlacing();
@@ -613,7 +632,38 @@ export function createDecorController(host: DecorHost, initial: DecorOverrides):
     clearFlash();
   }
 
+  // ─── Andar ────────────────────────────────────────────────────────────────
+
+  /**
+   * O andar em vista mudou: o arraste volta à origem, o fantasma do catálogo recomeça no andar
+   * novo (no próximo update) e a seleção de outro andar cai.
+   */
+  function levelChanged(): void {
+    if (!scene) return;
+    viewLevel = scene.level;
+    endDrag(null);
+    if (placing?.pose) {
+      scene.world.items?.remove(placing.id);
+      placing.pose = null;
+      placing.reason = null;
+    }
+    clearFlash();
+    const f = selectedId ? byId.get(selectedId) : undefined;
+    if (f && levelOf(f) !== viewLevel) selectedId = null;
+    press = null;
+    hoverDirty = true;
+    refreshHighlight();
+    // A sala selecionada de outro andar sai em emitRoom (só lista as do andar em vista).
+    emitAll();
+  }
+
+  /** A troca de andar é vista no update; ações e gestos entre dois frames conferem antes. */
+  function syncLevel(): void {
+    if (scene && scene.level !== viewLevel) levelChanged();
+  }
+
   function rotate(dir: 1 | -1): void {
+    syncLevel();
     if (!scene) return;
     // 1 = horário visto de cima; rotação positiva em Y é anti-horária vista de cima.
     const delta = -dir * HALF_PI;
@@ -645,6 +695,7 @@ export function createDecorController(host: DecorHost, initial: DecorOverrides):
   }
 
   function remove(): void {
+    syncLevel();
     if (!scene || drag || placing) return;
     const f = selectedId ? byId.get(selectedId) : undefined;
     if (!f) return;
@@ -666,6 +717,7 @@ export function createDecorController(host: DecorHost, initial: DecorOverrides):
   }
 
   function duplicate(): void {
+    syncLevel();
     if (!scene || drag || placing) return;
     const src = selectedId ? byId.get(selectedId) : undefined;
     if (!src) return;
@@ -678,7 +730,8 @@ export function createDecorController(host: DecorHost, initial: DecorOverrides):
     // num item gerado ela vem do hash do id, que mudaria com o id novo.
     const id = copyId(newUserId(), src.id);
     const variant = src.variant ?? hashString(lookId(src.id)) % 12;
-    const room = roomIdAt(plan, src.x, src.z, src.roomId);
+    const level = levelOf(src);
+    const room = roomIdAt(plan, src.x, src.z, level, src.roomId);
     const size = FURNITURE_SIZES[src.type];
     const c = Math.cos(src.rot);
     const s = Math.sin(src.rot);
@@ -695,8 +748,8 @@ export function createDecorController(host: DecorHost, initial: DecorOverrides):
       const [x, z] = snapXZ(src.x + ox, src.z + oz, false, [src.x, src.z]);
       // checkPlacement só testa o centro de quem não bloqueia (tapete, cadeira): sem isso a
       // cópia pularia a parede para a sala vizinha.
-      if (roomIdAt(plan, x, z, '') !== room) continue;
-      const f = makeAddedSpec(plan, src.type, id, x, z, src.rot);
+      if (roomIdAt(plan, x, z, level, '') !== room) continue;
+      const f = makeAddedSpec(plan, src.type, id, x, z, src.rot, level);
       if (checkPlacement(plan, f, NO_IGNORE)) continue;
       const entry = addedEntry(plan, f, src.color, variant);
       if (!entry) continue;
@@ -711,6 +764,7 @@ export function createDecorController(host: DecorHost, initial: DecorOverrides):
   }
 
   function startPlacing(type: FurnitureType): void {
+    syncLevel();
     endDrag(null);
     stopPlacing();
     select(null);
@@ -723,6 +777,7 @@ export function createDecorController(host: DecorHost, initial: DecorOverrides):
   }
 
   function undo(): void {
+    syncLevel();
     cancelTransient();
     const prev = undoStack.pop();
     if (!prev) return;
@@ -732,6 +787,7 @@ export function createDecorController(host: DecorHost, initial: DecorOverrides):
   }
 
   function redo(): void {
+    syncLevel();
     cancelTransient();
     const next = redoStack.pop();
     if (!next) return;
@@ -741,7 +797,9 @@ export function createDecorController(host: DecorHost, initial: DecorOverrides):
   }
 
   function setRoomStyle(roomId: string, style: DecorRoomStyle): void {
-    const base = scene?.basePlan.rooms.find((r) => r.id === roomId);
+    syncLevel();
+    if (!scene || !roomInfos(scene.plan, scene.level).some((r) => r.id === roomId)) return;
+    const base = scene.basePlan.rooms.find((r) => r.id === roomId);
     if (!base) return;
     // Igual ao gerado = sem override (null e ausente dão no mesmo sobre a planta base).
     const next = cloneDecor(session);
@@ -791,6 +849,7 @@ export function createDecorController(host: DecorHost, initial: DecorOverrides):
 
   const onPointerDown = (e: PointerEvent) => {
     if (e.target !== canvas) return;
+    syncLevel();
     if (drag) {
       // Segundo dedo durante o arraste: não vira pan da câmera.
       e.preventDefault();
@@ -870,6 +929,7 @@ export function createDecorController(host: DecorHost, initial: DecorOverrides):
 
   const onClick = (e: MouseEvent) => {
     if (e.target !== canvas) return;
+    syncLevel();
     const p = press;
     press = null;
     if (swallowClick) {
@@ -895,13 +955,14 @@ export function createDecorController(host: DecorHost, initial: DecorOverrides):
     }
     select(null);
     const at = floorAt(pt.x, pt.y);
-    const room = at ? roomAt(scene.plan, at[0], at[1]) : null;
+    const room = at ? roomAt(scene.plan, at[0], at[1], scene.level) : null;
     selectedRoomId = room && room !== 'site' ? room.id : null;
     emitRoom();
   };
 
   const onKeyDown = (e: KeyboardEvent) => {
     if (isEditable(e.target)) return;
+    syncLevel();
     const key = e.key.toLowerCase();
     const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
     let handled = true;
@@ -958,9 +1019,11 @@ export function createDecorController(host: DecorHost, initial: DecorOverrides):
       swallowClick = false;
       scene = next;
       if (!next || disposed) return;
+      viewLevel = next.level;
       setPlan(next.plan);
       if (placing) placing.pose = null;
-      if (selectedId && !byId.has(selectedId)) selectedId = null;
+      const sel = selectedId ? byId.get(selectedId) : undefined;
+      if (!sel || levelOf(sel) !== viewLevel) selectedId = null;
       setCursor(placing ? 'copy' : '');
       hoverDirty = true;
       refreshHighlight();
@@ -968,6 +1031,7 @@ export function createDecorController(host: DecorHost, initial: DecorOverrides):
     },
     update() {
       if (!scene || disposed) return;
+      syncLevel();
       if (drag) {
         if (pointer) dragTo(pointer);
         return;
@@ -997,7 +1061,7 @@ export function createDecorController(host: DecorHost, initial: DecorOverrides):
     setRoomStyle,
     resetAll,
     rooms() {
-      return scene ? roomInfos(scene.plan) : [];
+      return scene ? roomInfos(scene.plan, scene.level) : [];
     },
     dispose() {
       if (disposed) return;

@@ -12,7 +12,7 @@ import * as THREE from 'three';
 import type { FurnitureContext, MonitorScreenKind } from './contracts';
 import { GeoBuilder } from './geo';
 import type { Xf } from './geo';
-import { COUNTER_H, DESK_H, FURNITURE_SIZES, SEAT_Y } from './furniture-sizes';
+import { COUNTER_H, DESK_H, FURNITURE_SIZES, SEAT_Y, isVideoWall, tvMount } from './furniture-sizes';
 import { C, hashString, mix, safeHex, shade } from './palette';
 import type { Materials } from './palette';
 import type { FurnitureSpec, FurnitureType } from './types';
@@ -799,18 +799,31 @@ function standaloneMonitor(k: Kit): void {
 
 // ─── paredes: TV, quadro, logo, placa ────────────────────────────────────────
 
+/**
+ * TV de parede na medida do spec (`size`, senão FURNITURE_SIZES). A tela usa a proporção do
+ * painel (até 16:9 de altura); mais larga que 16:9, pede a textura na mesma proporção (o
+ * desenho se espalha em vez de esticar a marca). Telão (isVideoWall): dois montantes e um trilho
+ * até o piso, rentes à parede, para ficar de pé quando a parede está no corte.
+ */
 function tvScreen(k: Kit): void {
   const { b, w, d, h, ctx } = k;
-  const mount = FURNITURE_SIZES.tvScreen.mount ?? 0.85;
+  const mount = tvMount(h);
   const back = -d / 2;
   const cy = mount + h / 2;
+  if (isVideoWall(k.spec)) {
+    for (const sx of [-1, 1]) b.box(0.08, mount + h * 0.5, 0.05, C.charcoal, { x: sx * (w / 2 - 0.45), y: (mount + h * 0.5) / 2, z: back + 0.025 });
+    b.box(w - 0.7, 0.05, 0.06, C.charcoal, { y: 0.025, z: back + 0.03 });
+  }
   b.box(w * 0.3, h * 0.4, 0.03, C.charcoal, { y: cy, z: back + 0.015 });
   rb(b, w, h, 0.035, 0.01, '#111311', { y: cy, z: back + 0.0475 });
   const sw = w - 0.04;
   const sh = Math.min(h - 0.04, (sw * 9) / 16);
-  const tex = ctx.tex.tvScreen(k.spec.label ?? 'Reunião geral');
+  const aspect = sw / sh;
+  const title = k.spec.label ?? 'Reunião geral';
+  const tex = aspect > 16 / 9 + 0.01 ? ctx.tex.tvScreen(title, aspect) : ctx.tex.tvScreen(title);
   place(ctx, new THREE.Mesh(new THREE.PlaneGeometry(sw, sh), screenMaterial(tex)), { y: cy, z: back + 0.068 });
-  rb(b, w * 0.45, 0.06, 0.075, 0.02, '#1E211E', { y: mount - 0.08, z: back + 0.0375 });
+  // Barra de som sob a tela comum; o telão vai quase até o piso e dispensa.
+  if (mount >= 0.5) rb(b, w * 0.45, 0.06, 0.075, 0.02, '#1E211E', { y: mount - 0.08, z: back + 0.0375 });
 }
 
 function whiteboard(k: Kit): void {
@@ -2466,6 +2479,399 @@ function microwave(k: Kit): void {
   b.cyl(0.022, 0.022, 0.01, C.charcoal, { x: px, y: cy - 0.075, z: fz + 0.004, rx: Math.PI / 2 }, 12);
 }
 
+// ─── andares: escada, casinha da escada e laje ───────────────────────────────
+
+/** Quadrilátero plano a partir de 4 cantos locais (vidro inclinado do guarda-corpo). */
+function quadPanel(ctx: FurnitureContext, mat: THREE.Material, pts: readonly [V3, V3, V3, V3]): void {
+  const [a, b, c, d] = pts;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute([...a, ...b, ...c, ...a, ...c, ...d], 3));
+  geo.computeVertexNormals();
+  place(ctx, new THREE.Mesh(geo, mat), {});
+}
+
+/** Lance da escada: s = distância em planta a partir do pé do lance, y = altura. */
+interface Flight {
+  /** Centro da pista em X local. */
+  x: number;
+  /** +1 sobe para +Z, -1 sobe para -Z. */
+  dir: number;
+  len: number;
+  rise: number;
+}
+
+function flightZ(f: Flight, s: number): number {
+  return f.dir * (s - f.len / 2);
+}
+
+/** Perfil (s, y) do lance virado para o eixo Z local, extrudado em X com a espessura dada. */
+function flightSlab(f: Flight, pts: readonly (readonly [number, number])[], thickness: number): THREE.BufferGeometry {
+  return profileSlab(
+    pts.map(([s, y]) => [flightZ(f, s), y] as const),
+    thickness,
+  );
+}
+
+/**
+ * Escada de um lance por andar (núcleo em U: duas pistas lado a lado em X, comprimento em Z).
+ * Convenção local: variant 0 (térreo) = lance na pista -X subindo de z = -d/2 (piso) a z = +d/2
+ * (piso do andar de cima), com fechamento (depósito) na pista +X, sob o lance de cima; variant 1
+ * = lance na pista +X subindo de z = +d/2 a z = -d/2, e a pista -X fica livre (é o vão).
+ * variant + 2 espelha as pistas. O world ajusta rot/variant a partir de plan.stairs para o
+ * desenho coincidir com o caminho da simulação. Degraus de carvalho sobre vigas grafite,
+ * corrimão ouro e guarda-corpo de vidro no lado aberto.
+ */
+function stairs(k: Kit): void {
+  const { b, w, d, h, ctx } = k;
+  const upper = k.v % 2 === 1;
+  const mirror = Math.floor(k.v / 2) % 2 === 1;
+  const side = (upper ? 1 : -1) * (mirror ? -1 : 1);
+  const lane = w / 2;
+  const f: Flight = { x: (side * lane) / 2, dir: upper ? -1 : 1, len: d, rise: h };
+  const n = Math.max(8, Math.round(h / 0.17));
+  const rise = h / n;
+  const run = d / n;
+  const slope = h / d;
+  const cosA = d / Math.hypot(d, h);
+  const treadW = lane - 0.16;
+  const stringerT = 0.06;
+  const depthV = 0.26 / cosA;
+  const lip = 0.06;
+  // O topo do lance fica rente ao piso de cima: recua alguns milímetros para não brigar com ele.
+  const topY = h - 0.006;
+  const flat = { grad: 0 };
+
+  // Degraus (espelho aberto) com faixa escura no bocel.
+  for (let i = 0; i < n; i++) {
+    const top = Math.min(topY, (i + 1) * rise);
+    const z = flightZ(f, (i + 0.5) * run);
+    const tone = i % 2 === 0 ? C.oak : shade(C.oak, -0.05);
+    rb(b, treadW, 0.045, run + 0.03, 0.008, tone, { x: f.x, y: top - 0.0225, z });
+    b.box(treadW - 0.02, 0.006, 0.03, shade(C.oak, -0.32), { x: f.x, y: top + 0.001, z: flightZ(f, i * run + 0.02) }, flat);
+  }
+
+  // Vigas laterais grafite acompanhando a inclinação (topo um pouco acima da linha dos degraus).
+  const s3 = Math.min(d, (topY - lip) / slope);
+  const s6 = Math.max(0, (depthV - lip) / slope);
+  const lowEnd = Math.max(0, h - depthV + lip);
+  const stringer: [number, number][] = [
+    [0, 0],
+    [0, lip],
+    [s3, topY],
+    [d, topY],
+    [d, lowEnd],
+    [s6, 0],
+  ];
+  const sGeo = flightSlab(f, stringer, stringerT);
+  for (const sx of [-1, 1]) b.add(sGeo, C.charcoal, { x: f.x + sx * (treadW / 2 + stringerT / 2) }, { grad: 0.05 });
+  sGeo.dispose();
+
+  // Lado aberto: no térreo é a borda de fora da pista; no andar de cima, a borda do vão.
+  const edge = treadW / 2 + stringerT / 2;
+  const openX = upper ? f.x - side * edge : f.x + side * edge;
+
+  // Fechamento creme sob a viga do lado aberto: o lance lê como um volume sólido.
+  if (lowEnd > 0.1) {
+    const pGeo = flightSlab(
+      f,
+      [
+        [s6, 0],
+        [d, lowEnd],
+        [d, 0],
+      ],
+      0.05,
+    );
+    b.add(pGeo, C.cremeWarm, { x: openX }, { grad: 0.12 });
+    pGeo.dispose();
+    const kick = 0.08;
+    const baseGeo = flightSlab(
+      f,
+      [
+        [s6, 0],
+        [d, 0],
+        [d, kick],
+        [Math.min(d, s6 + kick / slope), kick],
+      ],
+      0.06,
+    );
+    b.add(baseGeo, C.baseboard, { x: openX }, flat);
+    baseGeo.dispose();
+  }
+
+  // Guarda-corpo de vidro com montantes e corrimão ouro sobre a viga do lado aberto.
+  const g0 = lip + 0.05;
+  const g1 = 0.88;
+  const s0 = 0.12;
+  const s1 = d - 0.05;
+  const P = (s: number, dy: number): V3 => [openX, slope * s + dy, flightZ(f, s)];
+  quadPanel(ctx, ctx.mats.glass, [P(s0, g0), P(s1, g0), P(s1, g1), P(s0, g1)]);
+  const posts = Math.max(2, Math.round((s1 - s0) / 1.5));
+  const postH = g1 + 0.02 - lip;
+  for (let i = 0; i <= posts; i++) {
+    const s = s0 + ((s1 - s0) * i) / posts;
+    b.box(0.04, postH, 0.04, C.charcoal, { x: openX, y: slope * s + lip + postH / 2, z: flightZ(f, s) });
+  }
+  const r0 = P(0.04, g1 + 0.04);
+  const r1 = P(d - 0.03, g1 + 0.04);
+  stick(b, r0, r1, 0.024, 0.024, C.gold, 8);
+  b.sphere(0.034, C.goldBright, { x: r0[0], y: r0[1], z: r0[2] }, 10, 8);
+  b.box(0.05, g1 + 0.06, 0.05, C.charcoal, { x: openX, y: (g1 + 0.06) / 2, z: flightZ(f, 0.04) });
+
+  // Corrimão de parede ouro em mãos-francesas: no térreo preso ao depósito, em cima à parede.
+  const railX = upper ? f.x + side * (treadW / 2 - 0.06) : f.x - side * (treadW / 2 - 0.06);
+  const faceX = upper ? side * (w / 2 - 0.02) : -side * 0.02;
+  const H = (s: number): V3 => [railX, slope * s + 0.86, flightZ(f, s)];
+  stick(b, H(0.3), H(d - 0.3), 0.02, 0.02, C.gold, 8);
+  for (const s of [0.5, d / 2, d - 0.5]) stick(b, H(s), [faceX, slope * s + 0.82, flightZ(f, s)], 0.008, 0.008, C.gold, 5);
+
+  if (upper) return;
+
+  // Térreo: depósito fechado na outra pista, sob o lance de cima. Sobe até o piso de cima (o vão
+  // da escada no andar de cima deixa ver o topo): parede creme e, no alto, a laje em concreto.
+  const cx = -side * (lane / 2);
+  const cw = lane - 0.04;
+  const slabT = Math.min(0.2, h * 0.1);
+  const ch = Math.max(1.8, topY - slabT);
+  b.boxOn(cw, ch, d, C.wall, { x: cx }, { grad: 0.08 });
+  b.boxOn(cw, topY - ch, d, C.concreteLight, { x: cx, y: ch }, { grad: 0.1 });
+  b.box(cw + 0.024, 0.1, d + 0.024, C.baseboard, { x: cx, y: 0.05 }, flat);
+  b.box(cw + 0.01, 0.014, d + 0.01, C.gold, { x: cx, y: ch - 0.03 }, flat);
+  // Porta do depósito no pé da escada, com puxador ouro (rente à face do depósito).
+  const out = -f.dir;
+  const faceZ = flightZ(f, 0);
+  const dw = Math.min(0.8, cw - 0.3);
+  const dh = Math.min(2.0, ch - 0.3);
+  b.box(dw + 0.1, dh + 0.05, 0.02, C.frame, { x: cx, y: (dh + 0.05) / 2, z: faceZ + out * 0.01 });
+  b.box(dw, dh, 0.012, shade(C.wall, -0.04), { x: cx, y: dh / 2, z: faceZ + out * 0.02 });
+  b.box(0.02, 0.24, 0.016, C.gold, { x: cx + side * (dw / 2 - 0.09), y: 1.0, z: faceZ + out * 0.032 });
+}
+
+/**
+ * Casinha da escada na laje: paredes creme com rodapé grafite, laje plana com beiral e filete
+ * ouro, e um vão largo de porta na frente (+Z) com as duas folhas de vidro abertas para dentro
+ * (qualquer pista sai por ele). Arandelas acesas à noite ao lado da porta. Tudo dentro de w x d:
+ * o corpo recua `inset` e o beiral vai até a borda.
+ */
+function stairHouse(k: Kit): void {
+  const { b, w, d, h, ctx } = k;
+  const inset = 0.1;
+  const t = 0.18;
+  const roofT = 0.2;
+  const wallH = h - roofT;
+  const bw = w - 2 * inset;
+  const front = d / 2 - inset;
+  const back = -d / 2 + inset;
+  const flat = { grad: 0 };
+  const doorW = Math.min(2.2, bw - 2 * t - 0.3);
+  const doorH = Math.min(2.05, wallH - 0.25);
+  const pier = (bw - doorW) / 2;
+
+  // Paredes: fundo, laterais e os dois pilares + verga da frente.
+  b.boxOn(bw, wallH, t, C.wall, { z: back + t / 2 }, { grad: 0.08 });
+  for (const sx of [-1, 1]) b.boxOn(t, wallH, front - back - 2 * t, C.wall, { x: sx * (bw / 2 - t / 2), z: (front + back) / 2 }, { grad: 0.08 });
+  for (const sx of [-1, 1]) b.boxOn(pier, wallH, t, C.wall, { x: sx * (bw / 2 - pier / 2), z: front - t / 2 }, { grad: 0.08 });
+  b.box(doorW, wallH - doorH, t, C.wall, { y: doorH + (wallH - doorH) / 2, z: front - t / 2 });
+  // Rodapé grafite por fora.
+  b.box(bw + 0.024, 0.1, 0.012, C.baseboard, { y: 0.05, z: back - 0.006 }, flat);
+  for (const sx of [-1, 1]) {
+    b.box(0.012, 0.1, front - back, C.baseboard, { x: sx * (bw / 2 + 0.006), y: 0.05, z: (front + back) / 2 }, flat);
+    b.box(pier + 0.012, 0.1, 0.012, C.baseboard, { x: sx * (bw / 2 - pier / 2 + 0.006), y: 0.05, z: front + 0.006 }, flat);
+  }
+
+  // Laje com beiral e filete ouro.
+  b.box(w, roofT, d, '#3A3F3A', { y: wallH + roofT / 2 }, { grad: 0.1 });
+  b.box(w - 0.3, 0.02, d - 0.3, '#9A9E96', { y: h + 0.01 }, flat);
+  // Filete ouro na borda do beiral, saliente (não fica no mesmo plano das faces da laje).
+  const fy = wallH + roofT - 0.03;
+  b.box(w + 0.02, 0.014, 0.012, C.gold, { y: fy, z: d / 2 + 0.004 }, flat);
+  for (const sx of [-1, 1]) b.box(0.012, 0.014, d + 0.02, C.gold, { x: sx * (w / 2 + 0.004), y: fy }, flat);
+
+  // Batentes e soleira da porta.
+  const fd = t + 0.03;
+  for (const sx of [-1, 1]) b.boxOn(0.06, doorH, fd, C.frame, { x: sx * (doorW / 2 - 0.03), z: front - t / 2 });
+  b.box(doorW, 0.06, fd, C.frame, { y: doorH - 0.03, z: front - t / 2 });
+  b.boxOn(doorW, 0.012, fd, C.gold, { z: front - t / 2 }, flat);
+
+  // Folhas de vidro abertas para dentro, encostadas nas laterais.
+  const leaf = doorW / 2 - 0.06;
+  for (const sx of [-1, 1]) {
+    const x = sx * (doorW / 2 - 0.06);
+    const z = front - t - leaf / 2 - 0.02;
+    b.boxOn(0.045, doorH - 0.08, leaf, C.frame, { x, z });
+    b.box(0.03, 0.3, 0.02, C.gold, { x: x - sx * 0.03, y: 1.0, z: z + leaf / 2 - 0.08 });
+    place(ctx, new THREE.Mesh(new THREE.PlaneGeometry(leaf - 0.1, doorH - 0.26), ctx.mats.glass), { x: x - sx * 0.025, y: (doorH - 0.08) / 2, z, ry: Math.PI / 2 });
+  }
+
+  // Interior escuro: pela porta só se vê o começo da descida.
+  const inW = bw - 2 * t;
+  b.box(inW, 0.01, front - back - 2 * t, '#2A2D29', { y: 0.005, z: (front + back) / 2 }, flat);
+  for (let i = 0; i < 4; i++) {
+    b.box(inW - 0.2, 0.012, 0.3, shade(C.oak, -0.35 - i * 0.12), { y: 0.008, z: front - t - 0.9 - i * 0.3 }, flat);
+  }
+
+  // Arandelas ao lado da porta.
+  for (const sx of [-1, 1]) {
+    const x = sx * (doorW / 2 + pier / 2);
+    rb(b, 0.1, 0.22, 0.06, 0.02, C.charcoal, { x, y: 1.85, z: front + 0.03 });
+    place(ctx, new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.16, 0.02), ctx.mats.lampGlow), { x, y: 1.85, z: front + 0.065 });
+    ctx.registerLamp(new THREE.Vector3(x, 1.85, front + 0.3), 1.1);
+  }
+}
+
+/** Guarda-corpo de vidro: perfil de base grafite, montantes e corrimão com filete ouro. Comprimento = size.w. */
+function railing(k: Kit): void {
+  const { b, w, h, ctx } = k;
+  const base = 0.07;
+  const cap = 0.04;
+  const flat = { grad: 0 };
+  b.boxOn(w, base, 0.08, C.charcoal);
+  b.box(w, 0.006, 0.086, shade(C.charcoal, 0.15), { y: base - 0.003 }, flat);
+  const n = Math.max(1, Math.ceil(w / 1.25));
+  for (let i = 0; i <= n; i++) {
+    const x = Math.max(-w / 2 + 0.025, Math.min(w / 2 - 0.025, -w / 2 + (w * i) / n));
+    b.boxOn(0.04, h - cap - base, 0.04, C.charcoal, { x, y: base });
+  }
+  rb(b, w, cap, 0.06, 0.012, C.charcoal, { y: h - cap / 2 });
+  // Filete ouro embutido no topo do corrimão (sobressai 4 mm: sem brigar com a face de cima).
+  b.box(w - 0.01, 0.008, 0.02, C.gold, { y: h }, flat);
+  place(ctx, new THREE.Mesh(new THREE.PlaneGeometry(Math.max(0.05, w - 0.04), h - cap - base - 0.02), ctx.mats.glass), { y: base + (h - cap - base) / 2 });
+}
+
+/** Balcão de bar da laje: frente ripada com o Δ, tampo de mármore, apoio de pés ouro e garrafas atrás. */
+function barCounter(k: Kit): void {
+  const { b, w, d, h, r } = k;
+  const top = 0.05;
+  const over = 0.14;
+  const bodyD = d - over;
+  const bodyZ = -over / 2;
+  const bodyH = h - top;
+  const wood = C.walnut;
+  const flat = { grad: 0 };
+  b.boxOn(w - 0.08, 0.1, bodyD - 0.08, C.charcoal, { z: bodyZ });
+  rbOn(b, w, bodyH - 0.1, bodyD, 0.01, shade(wood, -0.08), { y: 0.1, z: bodyZ });
+  // Ripado vertical na frente (+Z) e faixa floresta com filete ouro no alto.
+  const fz = bodyZ + bodyD / 2;
+  const slats = Math.max(6, Math.round((w - 0.06) / 0.075));
+  const sw = (w - 0.06) / slats;
+  for (let i = 0; i < slats; i++) {
+    b.box(sw - 0.014, bodyH - 0.3, 0.022, i % 2 ? C.oak : shade(C.oak, -0.06), { x: -w / 2 + 0.03 + sw * (i + 0.5), y: 0.1 + (bodyH - 0.3) / 2 + 0.02, z: fz + 0.011 });
+  }
+  b.box(w, 0.13, 0.026, C.forest, { y: bodyH - 0.09, z: fz + 0.013 });
+  b.box(w + 0.004, 0.01, 0.03, C.gold, { y: bodyH - 0.155, z: fz + 0.014 }, flat);
+  b.push({ z: fz + 0.03 }, () => deltaGlyph(b, 0, bodyH - 0.09, 0.09, 0.012, 0));
+  // Apoio de pés ouro sobre mãos-francesas.
+  const railZ = fz + 0.12;
+  stick(b, [-w / 2 + 0.12, 0.2, railZ], [w / 2 - 0.12, 0.2, railZ], 0.018, 0.018, C.gold, 8);
+  for (const x of [-w / 2 + 0.2, 0, w / 2 - 0.2]) stick(b, [x, 0.2, railZ], [x, 0.2, fz + 0.02], 0.01, 0.01, C.gold, 5);
+  // Tampo de mármore com quina ouro na frente.
+  b.boxOn(w + 0.04, top, d, C.marble, { y: h - top }, { grad: 0.04 });
+  b.box(w + 0.04, 0.012, 0.012, C.gold, { y: h - top / 2, z: d / 2 + 0.006 }, flat);
+  // Lado de trás: degrau de nogueira sobre o tampo com garrafas.
+  const ledgeH = 0.06;
+  const ledgeZ = -d / 2 + 0.09;
+  rbOn(b, w - 0.1, ledgeH, 0.15, 0.01, C.walnutDark, { y: h, z: ledgeZ });
+  const bottles = ['#6E3B1F', '#2F5A35', '#C9D6D0', '#7A2E2A', MUSTARD, '#3A4A5E'];
+  const nb = Math.max(4, Math.round(w / 0.28));
+  for (let i = 0; i < nb; i++) {
+    const x = -w / 2 + 0.18 + ((w - 0.36) * i) / Math.max(1, nb - 1);
+    const bh = 0.16 + r() * 0.08;
+    const col = pick(bottles, i + k.v);
+    const y0 = h + ledgeH;
+    b.cyl(0.032, 0.034, bh, col, { x, y: y0 + bh / 2, z: ledgeZ }, 8);
+    b.cyl(0.011, 0.014, 0.07, col, { x, y: y0 + bh + 0.035, z: ledgeZ }, 6);
+  }
+  // Bandeja com copos, planta e luminária no tampo.
+  b.box(0.32, 0.012, 0.2, C.walnutDark, { x: -w / 2 + 0.35, y: h + 0.006, z: -0.05 }, flat);
+  for (let i = 0; i < 3; i++) b.cyl(0.028, 0.022, 0.11, '#D9E6E0', { x: -w / 2 + 0.26 + i * 0.09, y: h + 0.067, z: -0.05 }, 8);
+  sprig(b, r, w / 2 - 0.55, h, -0.08, 1.1, pick(POTS, k.v));
+  tableLamp(k, w / 2 - 0.22, h, -0.1, C.creme);
+}
+
+/** Guarda-sol: base pesada, haste, lona em gomos creme/sage com babado e ponteira ouro. */
+function parasol(k: Kit): void {
+  const { b, w, h } = k;
+  const R = Math.min(w, k.d) / 2;
+  const tip = h - 0.06;
+  const rimY = h - 0.52;
+  const panels = 8;
+  const fabricA = C.creme;
+  const fabricB = k.tinted ? k.accent : C.sage;
+  b.cyl(0.2, 0.24, 0.05, C.charcoal, { y: 0.025 }, 16);
+  b.cyl(0.05, 0.07, 0.08, C.charcoal, { y: 0.09 }, 10);
+  b.cyl(0.024, 0.024, tip - 0.1, C.walnut, { y: 0.1 + (tip - 0.1) / 2 }, 8);
+  b.cyl(0.032, 0.032, 0.1, C.gold, { y: 1.05 }, 10);
+  stick(b, [0.03, 1.08, 0], [0.12, 1.02, 0], 0.008, 0.008, C.gold, 5);
+  // Gomos: cada um é uma fatia de cone (com fundo) para projetar sombra.
+  for (let i = 0; i < panels; i++) {
+    const t0 = (i / panels) * Math.PI * 2;
+    const g = new THREE.ConeGeometry(R, tip - rimY, 2, 1, false, t0, (Math.PI * 2) / panels);
+    b.add(g, i % 2 === 0 ? fabricA : fabricB, { y: rimY + (tip - rimY) / 2 }, { grad: 0.06 });
+    g.dispose();
+    // Babado na borda.
+    const tm = t0 + Math.PI / panels;
+    const chord = 2 * R * Math.sin(Math.PI / panels);
+    b.box(chord, 0.09, 0.012, i % 2 === 0 ? fabricB : fabricA, { x: Math.sin(tm) * R * Math.cos(Math.PI / panels), y: rimY - 0.045, z: Math.cos(tm) * R * Math.cos(Math.PI / panels), ry: tm }, { grad: 0 });
+    // Varetas por baixo.
+    const rx = Math.sin(t0) * R * 0.96;
+    const rz = Math.cos(t0) * R * 0.96;
+    stick(b, [0, rimY - 0.32, 0], [rx, rimY + 0.01, rz], 0.007, 0.007, C.walnutDark, 4);
+  }
+  b.sphere(0.045, C.goldBright, { y: tip + 0.02 }, 10, 8);
+  b.cone(0.03, 0.08, C.gold, { y: tip + 0.08 }, 8);
+}
+
+/** Floreira retangular (madeira, concreto ou aço corten) com capins, arbustos e flores. */
+function planter(k: Kit): void {
+  const { b, w, d, h, r } = k;
+  const kind = k.v % 3;
+  const flat = { grad: 0 };
+  // Corpo até h - rimH; por cima, moldura (4 réguas) e a terra por dentro dela.
+  const rimH = 0.03;
+  const bodyH = h - rimH;
+  let rim: string;
+  if (kind === 0) {
+    const slats = Math.max(3, Math.round(bodyH / 0.12));
+    const sh = bodyH / slats;
+    for (let i = 0; i < slats; i++) {
+      rb(b, w, sh - 0.012, d, 0.01, i % 2 ? C.deck : shade(C.deck, -0.08), { y: sh * (i + 0.5) });
+    }
+    rim = shade(C.deck, 0.06);
+  } else if (kind === 1) {
+    rbOn(b, w, bodyH, d, 0.03, C.concreteLight, {}, 2);
+    b.box(w + 0.006, 0.012, d + 0.006, C.gold, { y: bodyH - 0.04 }, flat);
+    rim = C.concreteLight;
+  } else {
+    b.boxOn(w, bodyH, d, '#8A4B2A', {}, { grad: 0.18 });
+    rim = '#6F3A20';
+  }
+  const rw = 0.045;
+  for (const sz of [-1, 1]) b.boxOn(w + 0.02, rimH, rw, rim, { y: bodyH, z: sz * (d / 2 + 0.01 - rw / 2) }, flat);
+  for (const sx of [-1, 1]) b.boxOn(rw, rimH, d + 0.02 - 2 * rw, rim, { x: sx * (w / 2 + 0.01 - rw / 2), y: bodyH }, flat);
+  b.boxOn(w - 2 * rw + 0.02, rimH * 0.6, d - 2 * rw + 0.02, SOIL, { y: bodyH }, flat);
+  // Capins em tufos, arbustos e flores ao longo da floreira.
+  const spots = Math.max(2, Math.round(w / 0.38));
+  const grass = ['#8A9A5B', OLIVE, '#B8A86A', C.foliageLight];
+  for (let i = 0; i < spots; i++) {
+    const x = -w / 2 + (w * (i + 0.5)) / spots + (r() - 0.5) * 0.06;
+    const z = (r() - 0.5) * (d - 0.2);
+    if ((i + k.v) % 3 === 1) {
+      b.ico(0.13 + r() * 0.05, pick(LEAF, i + k.v), { x, y: h + 0.1, z, sy: 0.85, ry: r() * 3 });
+      b.ico(0.09, pick(LEAF, i + 1), { x: x + 0.07, y: h + 0.17, z: z * 0.5 });
+    } else {
+      const col = pick(grass, i + k.v);
+      for (let j = 0; j < 5; j++) {
+        const a = (j / 5) * Math.PI * 2 + r();
+        const bh = 0.28 + r() * 0.2;
+        b.cone(0.022, bh, col, { x: x + Math.cos(a) * 0.035, y: h + bh / 2 - 0.02, z: z + Math.sin(a) * 0.035, rx: Math.sin(a) * 0.25, rz: -Math.cos(a) * 0.25 }, 4);
+      }
+    }
+    if (r() < 0.5) {
+      const flower = pick([C.creme, MUSTARD, '#D98FA0', '#E8E1F0'], i + k.v);
+      b.sphere(0.032, flower, { x: x + 0.05, y: h + 0.22 + r() * 0.08, z: z - 0.04 }, 6, 4);
+    }
+  }
+}
+
 // ─── despacho ────────────────────────────────────────────────────────────────
 
 const BUILDERS: Record<FurnitureType, (k: Kit) => void> = {
@@ -2529,6 +2935,12 @@ const BUILDERS: Record<FurnitureType, (k: Kit) => void> = {
   consoleStand,
   dartboard,
   microwave,
+  stairs,
+  stairHouse,
+  railing,
+  barCounter,
+  parasol,
+  planter,
 };
 
 /** Constrói um móvel no referencial local do contexto (ver FurnitureContext). */

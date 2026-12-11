@@ -1,10 +1,14 @@
 /**
  * OfficeEngine — cola entre planta, simulação e render.
  *
- * Ciclo: setInput() monta planta → navegação → mundo → personagens → simulação.
- * Loop rAF (pausa fora da tela/aba oculta): câmera → paredes → simulação → poses
+ * Ciclo: setInput() monta planta → navegação (uma grade por andar) → mundo → personagens →
+ * simulação. Loop rAF (pausa fora da tela/aba oculta): câmera → paredes → simulação → poses
  * dos personagens → eventos (balões, pacotes, feed, monitores) → render.
- * Sombras são estáticas: o shadow map só é refeito quando paredes/hora mudam.
+ * Sombras são estáticas: o shadow map só é refeito quando paredes/hora/andar mudam.
+ *
+ * Andares: um andar fica em vista (setLevel). O mundo mostra os de baixo como casca e esconde
+ * os de cima; personagens, balões, rótulos de sala e cliques valem só para o andar em vista;
+ * a câmera mira o piso dele. Seguir alguém troca o andar quando a pessoa troca.
  */
 import * as THREE from 'three';
 import { CSS2DObject, CSS2DRenderer } from 'three/examples/jsm/renderers/CSS2DRenderer.js';
@@ -16,10 +20,10 @@ import { NavGrid } from './nav';
 import { OfficeSim } from './sim';
 import { deriveWork, diffDemands } from './live';
 import { dialogue } from './dialogue';
-import { buildWorld } from './world';
+import { buildWorld, planLevels, type LeveledWorld } from './world';
 import { buildFurniture } from './furniture';
 import { createTextureKit } from './textures';
-import { createCharacter, lookForAgent } from './character';
+import { createCharacter, lookForAgent, type LevelCharacterHandle } from './character';
 import { createCameraController } from './camera';
 import { C, createMaterials, hashString, safeHex } from './palette';
 import { CEO_ID } from './types';
@@ -30,6 +34,7 @@ import type {
   DemandLike,
   FeedEntry,
   FloorPlan,
+  LevelInfo,
   OfficeAgent,
   OfficeEngineCallbacks,
   OfficeInput,
@@ -40,7 +45,7 @@ import type {
   TimeOfDayMode,
   WallMode,
 } from './types';
-import type { CharacterHandle, OfficeEngineApi, OfficeStats, WorldHandles } from './contracts';
+import type { OfficeEngineApi, OfficeStats } from './contracts';
 
 // ─── Constantes ──────────────────────────────────────────────────────────────
 
@@ -59,6 +64,10 @@ const LABEL_TARGET_Y = 0.6;
 const PIXEL_RATIO: Record<QualityMode, number> = { high: 2, balanced: 1.5, low: 1 };
 const SHADOW_SIZE: Record<QualityMode, number> = { high: 2048, balanced: 1024, low: 0 };
 const BR_TZ = 'America/Sao_Paulo';
+/** Altura dos assentos para o clique "sentar aqui" (acima do piso do andar). */
+const SEAT_PICK_Y = 0.38;
+/** Rebuild/troca instantânea: avança a animação de andar até o fim de uma vez. */
+const SETTLE_DT = 10;
 
 interface LightPreset {
   sun: string;
@@ -213,7 +222,7 @@ function el(tag: string, className: string, text?: string): HTMLElement {
 interface Actor {
   agent: OfficeAgent;
   color: string;
-  char: CharacterHandle;
+  char: LevelCharacterHandle;
   name: CSS2DObject;
   nameEl: HTMLElement;
   bubble: CSS2DObject;
@@ -245,11 +254,18 @@ interface Scene3D {
   basePlan: FloorPlan;
   /** Planta em vigor (base + overrides); o controller de decoração troca a cada edição. */
   plan: FloorPlan;
-  world: WorldHandles;
+  world: LeveledWorld;
   sim: OfficeSim;
   actors: Map<string, Actor>;
   hitboxes: THREE.Object3D[];
+  /** userData.level = andar da sala (só os do andar em vista aparecem). */
   roomLabels: CSS2DObject[];
+  levels: LevelInfo[];
+  /** Elevação por índice de andar. */
+  elevations: number[];
+  /** Andar em vista e a altura do piso dele (o controller de decoração edita só este andar). */
+  level: number;
+  elevation: number;
   agentIds: Set<string>;
   supervisorId: string | null;
   ceoId: string | null;
@@ -346,7 +362,19 @@ export function createOfficeEngine(
   let builtCompany: string | null = null;
   let lastFollowing = false;
   let avatarControl = false;
-  let roofOn = false;
+  /** Telhado da planta sem laje (comportamento antigo). Com laje, o "telhado" é o andar da laje. */
+  let legacyRoofOn = false;
+  /** Andar em vista (sobrevive aos rebuilds enquanto existir na planta). */
+  let activeLevel = 0;
+  /** Andar anterior: os personagens dele seguem à vista enquanto a troca anima. */
+  let prevLevel = 0;
+  /** Andar a que "tirar o telhado" volta quando a laje está em vista. */
+  let levelBeforeRoof: number | null = null;
+  /** Quem a câmera segue (para trocar de andar junto) e o último andar visto dele. */
+  let followId: string | null = null;
+  let followSeenLevel = 0;
+  /** Avatar mandado a outro andar: a câmera passa a segui-lo quando ele chega ao andar em vista. */
+  let pendingCeoFollow = false;
   let lastAllHands = false;
   let decorOverrides: DecorOverrides = emptyDecor();
   /** Presente só no modo decoração. */
@@ -370,6 +398,88 @@ export function createOfficeEngine(
   const feed: FeedEntry[] = [];
   const packets: Packet[] = [];
 
+  // ─── Andares ──────────────────────────────────────────────────────────────
+
+  const GROUND_INFO: LevelInfo = { index: 0, label: 'Térreo', elevation: 0, kind: 'floor' };
+
+  function levelList(): LevelInfo[] {
+    return current?.levels ?? [GROUND_INFO];
+  }
+
+  function roofLevel(): number | null {
+    return levelList().find((l) => l.kind === 'roof')?.index ?? null;
+  }
+
+  /** Altura `y` (na escada) fica entre o andar `level` e um vizinho dele: o lance liga esse andar. */
+  function onStairOf(y: number, level: number): boolean {
+    const list = levelList();
+    const e = list.find((l) => l.index === level)?.elevation;
+    if (e === undefined) return false;
+    if (y >= e) return !list.some((l) => l.elevation > e && l.elevation < y);
+    return !list.some((l) => l.elevation < e && l.elevation > y);
+  }
+
+  /** Põe um andar em vista: mundo (casca/escondidos), câmera, decoração e aviso à UI. */
+  function showLevel(level: number): void {
+    if (level === activeLevel) return;
+    const info = levelList().find((l) => l.index === level);
+    if (!info) return;
+    if (level === roofLevel() && activeLevel !== level) levelBeforeRoof = activeLevel;
+    prevLevel = activeLevel;
+    activeLevel = level;
+    if (current) {
+      current.level = level;
+      current.elevation = info.elevation;
+      current.world.setActiveLevel(level);
+    }
+    cam.setElevation(info.elevation);
+    shadowDirty = true;
+    // Pacotes em voo ligam pontas do andar anterior: ficariam soltos no ar.
+    for (const p of packets) {
+      if (!p.active) continue;
+      p.active = false;
+      p.group.visible = false;
+      p.label.visible = false;
+    }
+    // Decorando: o controller vê a troca (DecorSceneRef.level) e cancela arraste/seleção do
+    // andar anterior, mantendo o item do catálogo em posicionamento no andar novo.
+    cb.onLevelChange?.(level);
+  }
+
+  /** A câmera segue alguém; se a pessoa trocar de andar (escada), o andar em vista vai junto. */
+  function startFollow(id: string): void {
+    followId = id;
+    followSeenLevel = current?.sim.getPose(id)?.level ?? 0;
+    pendingCeoFollow = false;
+    cam.follow(() => {
+      const p = current?.sim.getPose(id);
+      return p && p.visible ? [p.x, p.z] : null;
+    });
+  }
+
+  function stopFollow(): void {
+    followId = null;
+    cam.follow(null);
+  }
+
+  /** Por frame: troca de andar seguindo alguém e o avatar que chegou ao andar em vista. */
+  function trackFollowLevel(): void {
+    if (!current) return;
+    if (!cam.following) followId = null;
+    else if (followId) {
+      const p = current.sim.getPose(followId);
+      const lv = p?.level ?? 0;
+      if (p && p.visible && lv !== followSeenLevel) {
+        followSeenLevel = lv;
+        showLevel(lv);
+      }
+    }
+    if (!pendingCeoFollow) return;
+    const ceo = current.sim.getPose(CEO_ID);
+    if (!avatarControl || !ceo || (cam.following && followId !== CEO_ID)) pendingCeoFollow = false;
+    else if (ceo.visible && (ceo.level ?? 0) === activeLevel) startFollow(CEO_ID);
+  }
+
   // ─── Tamanho / pixel ratio ────────────────────────────────────────────────
 
   function applySize(): void {
@@ -390,7 +500,7 @@ export function createOfficeEngine(
   function screenPpm(): number {
     const camObj = cam.camera;
     camObj.getWorldDirection(_fwd);
-    const dist = _fwd.y < -0.05 ? (camObj.position.y - LABEL_TARGET_Y) / -_fwd.y : camObj.position.length();
+    const dist = _fwd.y < -0.05 ? (camObj.position.y - (cam.elevation + LABEL_TARGET_Y)) / -_fwd.y : camObj.position.length();
     const h = container.clientHeight || 1;
     return h / (2 * Math.max(0.1, dist) * Math.tan(THREE.MathUtils.degToRad(camObj.fov) / 2));
   }
@@ -546,9 +656,22 @@ export function createOfficeEngine(
   function build(input: OfficeInput): void {
     const basePlan = buildFloorPlan(input);
     const plan = applyDecor(basePlan, decor ? decor.session : decorOverrides);
-    const nav = NavGrid.fromPlan(plan);
+    const levels = planLevels(plan);
+    // Uma grade por andar (índice = andar), como a simulação espera.
+    const navs = NavGrid.forLevels(plan, 0.25);
     const world = buildWorld(plan, { quality, furnish: buildFurniture, mats, tex, editable: decor !== null });
     scene.add(world.root);
+    const levelChanged = !levels.some((l) => l.index === activeLevel);
+    if (levelChanged) activeLevel = levels[0].index;
+    prevLevel = activeLevel;
+    if (levelBeforeRoof !== null && !levels.some((l) => l.index === levelBeforeRoof)) levelBeforeRoof = null;
+    const elevation = levels.find((l) => l.index === activeLevel)?.elevation ?? 0;
+    // Rebuild entra direto no andar em vista (sem a animação de troca).
+    world.setActiveLevel(activeLevel);
+    world.updateRoof(SETTLE_DT);
+    cam.setElevation(elevation, true);
+    const roomLevel = new Map(plan.rooms.map((r) => [r.id, r.level ?? 0]));
+    const elevOf = (lv: number) => levels.find((l) => l.index === lv)?.elevation ?? 0;
 
     const sectorColor = new Map(input.sectors.map((s) => [s.id, safeHex(s.color)]));
     const supervisor = input.agents.find((a) => a.isSupervisor) ?? null;
@@ -599,13 +722,15 @@ export function createOfficeEngine(
       label.style.setProperty('--accent', r.color);
       anchor.appendChild(label);
       const obj = new CSS2DObject(anchor);
-      obj.position.set(r.x, 0.05, r.z);
-      obj.visible = showRoomLabels;
+      const lv = roomLevel.get(r.roomId) ?? 0;
+      obj.userData.level = lv;
+      obj.position.set(r.x, elevOf(lv) + 0.05, r.z);
+      obj.visible = showRoomLabels && lv === activeLevel;
       scene.add(obj);
       roomLabels.push(obj);
     }
 
-    const sim = new OfficeSim(plan, nav, people, input.sectors, {
+    const sim = new OfficeSim(plan, navs, people, input.sectors, {
       seed: hashString(input.companyName),
       dialogue,
       ceoId,
@@ -621,6 +746,10 @@ export function createOfficeEngine(
       actors,
       hitboxes,
       roomLabels,
+      levels,
+      elevations: levels.reduce<number[]>((acc, l) => ((acc[l.index] = l.elevation), acc), []),
+      level: activeLevel,
+      elevation,
       agentIds: new Set(input.agents.map((a) => a.id)),
       supervisorId: supervisor?.id ?? null,
       ceoId,
@@ -644,7 +773,8 @@ export function createOfficeEngine(
     if (selectedId) actors.get(selectedId)?.char.setHighlight('selected', actors.get(selectedId)!.color);
     applyLighting();
     shadowDirty = true;
-    world.setRoof(roofOn);
+    if (roofLevel() === null) world.setRoof(legacyRoofOn);
+    else legacyRoofOn = false;
     world.setSystemStatus(systemStatus);
     sim.setIncidents(incidentNames, maintenanceNames);
     steerSent = [0, 0];
@@ -653,6 +783,7 @@ export function createOfficeEngine(
       else avatarControl = false;
     }
     decor?.bind(current);
+    if (levelChanged) cb.onLevelChange?.(activeLevel);
   }
 
   function scheduleBuild(input: OfficeInput): void {
@@ -713,7 +844,8 @@ export function createOfficeEngine(
     const now = performance.now();
     // Limita balões de conversa simultâneos (trabalho/pensamento têm prioridade).
     if (kind === 'chat') {
-      const active = [...current.actors.values()].filter((a) => a.bubbleKind === 'chat' && a.bubbleUntil > now && a !== actor);
+      // Só os balões à vista contam: conversa em andar escondido não derruba a do andar em vista.
+      const active = [...current.actors.values()].filter((a) => a.visible && a.bubbleKind === 'chat' && a.bubbleUntil > now && a !== actor);
       if (active.length >= (labelsFar ? MAX_CHAT_BUBBLES_FAR : MAX_CHAT_BUBBLES)) {
         active.sort((a, b) => a.bubbleShownAt - b.bubbleShownAt);
         hideBubble(active[0], true);
@@ -797,6 +929,7 @@ export function createOfficeEngine(
     return p;
   }
 
+  /** Ponta do pacote: o personagem (se à vista) ou a mesa dele, desde que no andar em vista. */
   function actorPoint(id: string, out: THREE.Vector3): boolean {
     if (!current) return false;
     const a = current.actors.get(id);
@@ -805,6 +938,9 @@ export function createOfficeEngine(
       out.y -= 0.25;
       return true;
     }
+    const spotId = current.plan.deskByAgent[id];
+    const deskLevel = current.plan.spots.find((s) => s.id === spotId)?.level ?? 0;
+    if (deskLevel !== activeLevel) return false;
     const desk = current.world.deskAnchor(id);
     if (desk) {
       out.copy(desk);
@@ -901,14 +1037,35 @@ export function createOfficeEngine(
   function updateActors(dt: number, t: number): void {
     if (!current) return;
     const now = performance.now();
+    const { world } = current;
+    // Durante a troca de andar, quem está no andar anterior continua à vista até ser coberto
+    // (subindo) ou ir embora junto com o andar (descendo).
+    const crossFade = world.levelAnimating && prevLevel !== activeLevel;
     for (const pose of current.sim.poses()) {
       const a = current.actors.get(pose.id);
       if (!a) continue;
-      a.char.apply(pose, dt, t);
-      a.char.setIndicator(pose.indicator, pose.visible);
-      if (a.visible !== pose.visible) {
-        a.visible = pose.visible;
-        if (!pose.visible) {
+      const lv = pose.level ?? 0;
+      const lift = world.levelLift(lv);
+      // Desce/sobe junto com o andar quem está no piso dele; na escada (geometria do andar de
+      // baixo) fica onde está.
+      const elev = current.elevations[lv] ?? 0;
+      const floorY = pose.floorY ?? elev;
+      const onFloor = Math.abs(floorY - elev) < 0.05;
+      // Na escada: à vista nos dois andares que o lance liga (sobe até o patamar, aparece pelo
+      // vão), em vez de sumir no meio do lance quando o andar troca.
+      const shown = onFloor
+        ? lift !== null && (lv === activeLevel || (crossFade && lv === prevLevel))
+        : onStairOf(floorY, activeLevel) || (crossFade && onStairOf(floorY, prevLevel));
+      // Na escada, acompanha o andar dono do lance (o mais alto cuja elevação não passa dos pés):
+      // o lance B mora no 1º andar, que sobe/desce na troca.
+      let stairLv = 0;
+      if (!onFloor) for (let i = 0; i < current.elevations.length; i++) if (current.elevations[i] <= floorY + 1e-3) stairLv = i;
+      a.char.apply(pose, dt, t, onFloor ? (lift ?? 0) : (world.levelLift(stairLv) ?? 0), shown);
+      const vis = pose.visible && shown;
+      a.char.setIndicator(pose.indicator, vis);
+      if (a.visible !== vis) {
+        a.visible = vis;
+        if (!vis) {
           a.bubble.visible = false;
           if (hoveredId === pose.id) setHovered(null);
         } else if (a.bubbleKind) {
@@ -961,7 +1118,7 @@ export function createOfficeEngine(
   let lastPointer: { x: number; y: number } | null = null;
 
   function pick(clientX: number, clientY: number): string | null {
-    if (!current || roofOn || decor) return null;
+    if (!current || legacyRoofOn || decor) return null;
     const rect = canvas.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return null;
     ndc.set(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
@@ -986,14 +1143,17 @@ export function createOfficeEngine(
     setHovered(null);
   };
   const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
-  const seatPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -0.38);
+  const seatPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -SEAT_PICK_Y);
   const _hit = new THREE.Vector3();
   const _seatHit = new THREE.Vector3();
 
-  /** Ponto do clique no piso (y=0) e na altura dos assentos (para sentar em sofá/cadeira). */
+  /** Ponto do clique no piso do andar em vista e na altura dos assentos (para sentar em sofá/cadeira). */
   function floorPoint(clientX: number, clientY: number): { x: number; z: number; sx: number; sz: number } | null {
     const rect = canvas.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return null;
+    const elev = current?.elevation ?? 0;
+    groundPlane.constant = -elev;
+    seatPlane.constant = -(elev + SEAT_PICK_Y);
     ndc.set(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
     raycaster.setFromCamera(ndc, cam.camera);
     if (!raycaster.ray.intersectPlane(groundPlane, _hit)) return null;
@@ -1002,24 +1162,28 @@ export function createOfficeEngine(
   }
 
   function followCeo(): void {
-    cam.follow(() => {
-      const p = current?.sim.getPose(CEO_ID);
-      return p && p.visible ? [p.x, p.z] : null;
-    });
+    startFollow(CEO_ID);
   }
 
   const onClick = (e: MouseEvent) => {
     if (cam.consumeDrag() || decor) return;
     const id = pick(e.clientX, e.clientY);
-    if (!id && avatarControl && current && !roofOn) {
+    if (!id && avatarControl && current && !legacyRoofOn) {
       const fp = floorPoint(e.clientX, e.clientY);
-      if (fp && current.sim.commandMove(CEO_ID, fp.x, fp.z, fp.sx, fp.sz)) {
+      // Destino no andar em vista; de outro andar o avatar vai pela escada.
+      if (fp && current.sim.commandMove(CEO_ID, fp.x, fp.z, fp.sx, fp.sz, activeLevel)) {
         setSelected(null, true);
-        if (!cam.following) followCeo();
+        if ((current.sim.getPose(CEO_ID)?.level ?? 0) === activeLevel) {
+          if (!cam.following) followCeo();
+        } else {
+          // A câmera fica no destino e passa a seguir quando ele chegar a este andar.
+          if (followId === CEO_ID) stopFollow();
+          pendingCeoFollow = true;
+        }
         return;
       }
     }
-    if (!id) cam.follow(null);
+    if (!id) stopFollow();
     setSelected(id, true);
     if (id && current) {
       const pose = current.sim.getPose(id);
@@ -1059,7 +1223,12 @@ export function createOfficeEngine(
     if (x === steerSent[0] && z === steerSent[1]) return;
     steerSent = [x, z];
     current.sim.steer(CEO_ID, x, z);
-    if ((x !== 0 || z !== 0) && !cam.following) followCeo();
+    if ((x !== 0 || z !== 0) && !cam.following) {
+      // Pilotar mostra o andar onde o avatar está.
+      const ceo = current.sim.getPose(CEO_ID);
+      if (ceo) showLevel(ceo.level ?? 0);
+      followCeo();
+    }
   }
 
   canvas.addEventListener('pointermove', onPointerMove);
@@ -1095,12 +1264,13 @@ export function createOfficeEngine(
       }
       if (current) {
         // Decorando, 'up' vira corte (sem tocar na preferência) para ver dentro das salas.
-        const walls: WallMode = roofOn ? 'up' : decor && wallMode === 'up' ? 'cutaway' : wallMode;
+        const walls: WallMode = legacyRoofOn ? 'up' : decor && wallMode === 'up' ? 'cutaway' : wallMode;
         if (current.world.updateWalls(walls, cam.viewDir, dt)) shadowDirty = true;
         if (current.world.updateRoof(dt)) shadowDirty = true;
         if (!decor) {
           updateSteer();
           current.sim.update(dt, Date.now());
+          trackFollowLevel();
         }
         const allHands = current.sim.allHandsActive();
         if (allHands !== lastAllHands) {
@@ -1131,9 +1301,12 @@ export function createOfficeEngine(
           labelsTiny = tiny;
           labels.domElement.classList.toggle('is-tiny', tiny);
         }
-        // Rótulos de sala somem de perto (poluem a cena).
-        const showRooms = showRoomLabels && ppm < ROOM_LABEL_MAX_PPM;
-        for (const l of current.roomLabels) if (l.visible !== showRooms) l.visible = showRooms;
+        // Rótulos de sala: só os do andar em vista; somem de perto (poluem a cena) e durante a troca.
+        const showRooms = showRoomLabels && ppm < ROOM_LABEL_MAX_PPM && !current.world.levelAnimating;
+        for (const l of current.roomLabels) {
+          const want = showRooms && l.userData.level === activeLevel;
+          if (l.visible !== want) l.visible = want;
+        }
       }
       updatePackets(dt);
 
@@ -1207,24 +1380,22 @@ export function createOfficeEngine(
       cam.zoomBy(factor);
     },
     resetView() {
-      cam.follow(null);
+      stopFollow();
       cam.reset();
     },
     focusAgent(id, follow = false) {
       if (!current) return;
       const pose = current.sim.getPose(id);
       if (!pose) return;
+      // Colaborador de outro andar: o andar dele entra em vista.
+      showLevel(pose.level ?? 0);
       cam.focus(pose.x, pose.z, 9);
-      if (follow) {
-        cam.follow(() => {
-          const p = current?.sim.getPose(id);
-          return p && p.visible ? [p.x, p.z] : null;
-        });
-      }
+      if (follow) startFollow(id);
     },
     focusRoom(roomId) {
       const room = current?.plan.rooms.find((r) => r.id === roomId);
       if (!room) return;
+      showLevel(room.level ?? 0);
       const { x, z, w, d } = room.rect;
       cam.focus(x + w / 2, z + d / 2, Math.max(11, Math.max(w, d) * 2.6));
     },
@@ -1233,11 +1404,12 @@ export function createOfficeEngine(
       const roomId = current.plan.roomBySector[sectorId];
       const room = current.plan.rooms.find((r) => r.id === roomId);
       if (!room) return;
+      showLevel(room.level ?? 0);
       const { x, z, w, d } = room.rect;
       cam.focus(x + w / 2, z + d / 2, Math.max(11, Math.max(w, d) * 2.6));
     },
     select(id) {
-      if (id !== selectedId) cam.follow(null);
+      if (id !== selectedId) stopFollow();
       setSelected(id, false);
     },
     say(agentId, text, kind = 'chat') {
@@ -1250,6 +1422,7 @@ export function createOfficeEngine(
       }
       if (on === avatarControl) return true;
       avatarControl = on;
+      pendingCeoFollow = false;
       steerKeys.clear();
       steerSent = [0, 0];
       cam.setKeyPan(!on);
@@ -1265,6 +1438,8 @@ export function createOfficeEngine(
       const ok = current.sim.callAllHands();
       const room = current.plan.rooms.find((r) => r.kind === 'meeting');
       if (ok && room) {
+        // Quem chama a reunião vai junto com a câmera até a sala (no andar dela).
+        showLevel(room.level ?? 0);
         const { x, z, w, d } = room.rect;
         cam.focus(x + w / 2, z + d / 2, Math.max(12, Math.max(w, d) * 2.2));
       }
@@ -1273,14 +1448,41 @@ export function createOfficeEngine(
     endAllHands() {
       current?.sim.endAllHands();
     },
+    setLevel(level) {
+      if (!Number.isInteger(level) || level === activeLevel || !levelList().some((l) => l.index === level)) return;
+      // Seguir alguém que ficou em outro andar não faz mais sentido.
+      if (followId && (current?.sim.getPose(followId)?.level ?? 0) !== level) stopFollow();
+      pendingCeoFollow = false;
+      showLevel(level);
+    },
+    getLevel() {
+      return activeLevel;
+    },
+    getLevels() {
+      return levelList().map((l) => ({ ...l }));
+    },
     setRoof(on) {
-      if (on === roofOn || (on && decor)) return;
-      roofOn = on;
+      // Com laje: "ver com telhado" = pôr a laje em vista; tirar = voltar ao andar de antes.
+      const roof = roofLevel();
+      if (roof !== null) {
+        if (on) api.setLevel(roof);
+        else if (activeLevel === roof) {
+          const below = levelList()
+            .filter((l) => l.index < roof)
+            .map((l) => l.index);
+          const back = levelBeforeRoof !== null && below.includes(levelBeforeRoof) ? levelBeforeRoof : below.length > 0 ? Math.max(...below) : roof;
+          api.setLevel(back);
+        }
+        return;
+      }
+      // Planta sem laje: telhado de cobertura (paredes inteiras, sem clique em personagens).
+      if (on === legacyRoofOn || (on && decor)) return;
+      legacyRoofOn = on;
       current?.world.setRoof(on);
       labels.domElement.classList.toggle('is-roof', on);
       if (on) {
         setHovered(null);
-        cam.follow(null);
+        stopFollow();
       }
     },
     setDecorOverrides(ov) {
@@ -1306,9 +1508,10 @@ export function createOfficeEngine(
         if (decor || !current || !lastInput) return cloneDecor(decorOverrides);
         api.setAvatarControl(false);
         api.endAllHands();
-        api.setRoof(false);
+        // A laje (andar) pode ser decorada; só o telhado de cobertura da planta sem laje sai.
+        if (legacyRoofOn) api.setRoof(false);
         api.select(null);
-        cam.follow(null);
+        stopFollow();
         setHovered(null);
         steerKeys.clear();
         decorTime = time;
