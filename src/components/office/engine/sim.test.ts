@@ -703,6 +703,94 @@ function observeRooms(sim: OfficeSim, seconds: number, seen: Seen): void {
   });
 }
 
+describe('OfficeSim: reuniões do supervisor na suíte dele', () => {
+  /** Planta mínima + mesa privativa na sala do supervisor: a cabeceira é dele, mais 2 lugares. */
+  function makeSuiteSim(seed = 7): { sim: OfficeSim; plan: FloorPlan } {
+    const plan = makePlan();
+    plan.spots.push(
+      sit('coo-head', 'visitor', 5, 7.4, 0, 'coo', { agentId: 'sup', group: 'coo-meeting' }),
+      sit('coo-m1', 'visitor', 4.4, 8.6, Math.PI / 2, 'coo', { group: 'coo-meeting' }),
+      sit('coo-m2', 'visitor', 5.6, 8.6, -Math.PI / 2, 'coo', { group: 'coo-meeting' }),
+    );
+    const sim = new OfficeSim(plan, straightNav, makeAgents(), SECTORS, { seed, dialogue: fakeDialogue, ceoId: CEO_ID, supervisorId: 'sup', ceoName: 'Charles' });
+    return { sim, plan };
+  }
+  const SUITE = new Set(['coo-head', 'coo-m1', 'coo-m2']);
+  const ROOM = new Set(['meet-host', 'meet-1', 'meet-2', 'meet-3']);
+  /** Lugares reservados por `id` (a mesa dele e o que mais tiver pegado). */
+  const reservedBy = (sim: OfficeSim, id: string): string[] =>
+    Object.entries(sim.debugOccupancy().reserved)
+      .filter(([, aid]) => aid === id)
+      .map(([sid]) => sid);
+  const meetingFeeds = (events: SimEvent[]): string[] => events.filter((e): e is Extract<SimEvent, { type: 'feed' }> => e.type === 'feed' && e.kind === 'meeting').map((e) => e.text);
+
+  it('kickoff do supervisor que cabe na mesa privativa: na suíte dele, ele na cabeceira; feed nomeia a sala', () => {
+    const { sim } = makeSuiteSim();
+    sim.pushEvents([{ kind: 'kickoff', lead: 'sup', members: ['a2', 'a3'], title: 'Planejamento', demandId: 'k1' }]);
+    const first = sim.drainEvents();
+    expect(meetingFeeds(first)).toEqual(['Reunião na sala de Bukowiski: Planejamento']);
+    expect(reservedBy(sim, 'sup')).toContain('coo-head');
+    const seats = [...reservedBy(sim, 'a2'), ...reservedBy(sim, 'a3')].filter((sid) => SUITE.has(sid)).sort();
+    expect(seats).toEqual(['coo-m1', 'coo-m2']);
+
+    let allSeated = false;
+    let usedRoom = false;
+    const events = run(sim, 120, () => {
+      const at = sim.debugOccupancy().at;
+      if (['sup', 'a2', 'a3'].every((id) => SUITE.has(at[id] ?? '') && (sim.getPose(id)?.y ?? 0) > 0 && sim.getPose(id)?.activity === 'meeting')) allSeated = true;
+      if (Object.values(at).some((sp) => sp && ROOM.has(sp))) usedRoom = true;
+    });
+    expect(allSeated).toBe(true);
+    expect(usedRoom).toBe(false);
+    // Quem conduz abre sentado (sem telão para apresentar); os outros comentam.
+    expect(says(events, 'sup').some((e) => e.text === 'open Planejamento')).toBe(true);
+    expect(says(events, 'a2').some((e) => e.text === 'member Planejamento') || says(events, 'a3').some((e) => e.text === 'member Planejamento')).toBe(true);
+    // Acabou: cada um na sua mesa.
+    run(sim, 40);
+    const at = sim.debugOccupancy().at;
+    expect([at.sup, at.a2, at.a3]).toEqual(['coo-desk', 'desk-a2', 'desk-a3']);
+  });
+
+  it('kickoff do supervisor que não cabe na mesa privativa vai para a sala de reunião geral', () => {
+    const { sim } = makeSuiteSim();
+    sim.pushEvents([{ kind: 'kickoff', lead: 'sup', members: ['a1', 'a2', 'a3'], title: 'Lançamento', demandId: 'k2' }]);
+    expect(meetingFeeds(sim.drainEvents())).toEqual(['Reunião: Lançamento']);
+    expect(reservedBy(sim, 'sup')).toContain('meet-host');
+    for (const id of ['a1', 'a2', 'a3']) expect(reservedBy(sim, id).some((sid) => ROOM.has(sid)), id).toBe(true);
+    expect(['sup', 'a1', 'a2', 'a3'].flatMap((id) => reservedBy(sim, id)).some((sid) => SUITE.has(sid))).toBe(false);
+    let presenting = false;
+    run(sim, 90, () => {
+      if (sim.debugOccupancy().at.sup === 'meet-host' && sim.getPose('sup')?.anim === 'present') presenting = true;
+    });
+    expect(presenting).toBe(true);
+  });
+
+  it('kickoff de outro colaborador e reunião geral continuam na sala de reunião geral', () => {
+    const { sim } = makeSuiteSim();
+    sim.pushEvents([{ kind: 'kickoff', lead: 'a1', members: ['a2', 'sup'], title: 'Plano', demandId: 'k3' }]);
+    expect(meetingFeeds(sim.drainEvents())).toEqual(['Reunião: Plano']);
+    expect(reservedBy(sim, 'a1')).toContain('meet-host');
+    expect(reservedBy(sim, 'sup').some((sid) => ROOM.has(sid))).toBe(true);
+    run(sim, 120);
+    expect(sim.callAllHands()).toBe(true);
+    let suiteUsed = false;
+    run(sim, 60, () => {
+      if (Object.values(sim.debugOccupancy().at).some((sp) => sp && SUITE.has(sp))) suiteUsed = true;
+    });
+    expect(suiteUsed).toBe(false);
+    sim.endAllHands();
+  });
+
+  it('reunião na suíte em andamento: kickoff novo não tira ninguém do lugar (regra de sempre)', () => {
+    const { sim } = makeSuiteSim(3);
+    sim.pushEvents([{ kind: 'kickoff', lead: 'sup', members: ['a2'], title: 'Rápida', demandId: 'k4' }]);
+    expect(reservedBy(sim, 'sup')).toContain('coo-head');
+    expect(reservedBy(sim, 'a2')).toContain('coo-m1');
+    sim.pushEvents([{ kind: 'kickoff', lead: 'sup', members: ['a1', 'a3'], title: 'Outra', demandId: 'k5' }]);
+    expect(reservedBy(sim, 'a1').some((sid) => SUITE.has(sid) || ROOM.has(sid))).toBe(false);
+  });
+});
+
 describe('OfficeSim nas salas novas', () => {
   it('sinuca, videogame, fliperama, estúdio, servidores e treinamento acontecem com as poses certas', () => {
     const seen: Seen = { poolAim: false, game: false, arcade: false, training: false, studio: false, server: false, lines: new Set(), feeds: new Set() };
@@ -2107,6 +2195,40 @@ describe.skipIf(!REAL_HAS_LEVELS)('OfficeSim com as suítes e a reunião geral d
     const mine = (id: string) => Object.entries(reserved).find(([rid, aid]) => aid === id && rid.startsWith('meeting.'))?.[0];
     expect(mine(lead)).toBe(host.id);
     expect([mine(a), mine(b)].sort()).toEqual([sides[0].id, sides[1].id].sort());
+  });
+
+  it('kickoff do supervisor: até 6 convidados na mesa privativa da suíte (ele na cabeceira); mais que isso, na sala de reunião geral', () => {
+    const { sim, plan, ids } = makeRealSim(6, 3, 13);
+    const sup = ids[0];
+    const head = plan.spots.find((s) => s.roomId === 'coo' && s.kind === 'visitor' && s.agentId === sup) as Spot;
+    expect(head.group).toBe('coo-meeting');
+    const table = new Set(plan.spots.filter((s) => s.roomId === 'coo' && s.group === 'coo-meeting').map((s) => s.id));
+    expect(table.size).toBe(7);
+    /** Lugares reservados por `id` (a mesa dele e o que mais tiver pegado). */
+    const reservedBy = (id: string): string[] => Object.entries(sim.debugOccupancy().reserved).filter(([, aid]) => aid === id).map(([sid]) => sid);
+    runLevels(sim, 5);
+    const members = [ids[2], ids[5], ids[8], ids[11]];
+    sim.pushEvents([{ kind: 'kickoff', lead: sup, members, title: 'Planejamento', demandId: 'k1' }]);
+    const feed = sim.drainEvents().filter((e): e is Extract<SimEvent, { type: 'feed' }> => e.type === 'feed' && e.kind === 'meeting');
+    expect(feed.map((e) => e.text)).toEqual(['Reunião na sala de T0 A: Planejamento']);
+    expect(reservedBy(sup)).toContain(head.id);
+    for (const m of members) expect(reservedBy(m).some((sid) => table.has(sid)), m).toBe(true);
+    const w = stairWatcher(sim, plan);
+    const seated = () => {
+      const at = sim.debugOccupancy().at;
+      return [sup, ...members].every((id) => table.has(at[id] ?? '') && (sim.getPose(id)?.y ?? 0) > 0);
+    };
+    expect(runLevels(sim, 200, () => (w.tick(), seated()))).toBe(true);
+    expect(w.bad).toEqual([]);
+    // Acaba e todo mundo volta; o próximo, com 7 convidados, não cabe: sala de reunião geral.
+    runLevels(sim, 120);
+    const many = ids.slice(1, 8);
+    sim.pushEvents([{ kind: 'kickoff', lead: sup, members: many, title: 'Geral', demandId: 'k2' }]);
+    const feed2 = sim.drainEvents().filter((e): e is Extract<SimEvent, { type: 'feed' }> => e.type === 'feed' && e.kind === 'meeting');
+    expect(feed2.map((e) => e.text)).toEqual(['Reunião: Geral']);
+    const host = plan.spots.find((s) => s.roomId === 'meeting' && s.kind === 'meetingHost') as Spot;
+    expect(reservedBy(sup)).toContain(host.id);
+    for (const m of many) expect(reservedBy(m).some((sid) => sid.startsWith('meeting.')), m).toBe(true);
   });
 
   it('chamado do supervisor: quem recebe vai à suíte dele no térreo (lugar de visita da suíte)', () => {

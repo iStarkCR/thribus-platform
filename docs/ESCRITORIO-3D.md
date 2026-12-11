@@ -193,7 +193,7 @@ limitado por qualidade, loop pausado quando fora da tela.
   Botões: seletor de andar (ver "Andares"), controlar meu avatar (Esc solta), reunião geral
   (liga/encerra), ver a laje (telhado) e modo decoração (ver abaixo). Também consulta o
   status real dos sistemas para o telão da sala de servidores (ver "Salas novas").
-- Avatar do CEO: visual fixo (`CEO_LOOK` em `character.ts`); mesa própria com ultrawide curvo, Mac mini, teclado e mouse (`ceoDesk` com `agentId === CEO_ID`).
+- Avatar do CEO: visual fixo (`CEO_LOOK` em `character.ts`); mesa própria com ultrawide curvo, Mac mini, teclado e mouse (`ceoDesk` com `agentId === CEO_ID` ou `variant === EXEC_SETUP_VARIANT`; a suíte do supervisor usa a mesma, ver "Suítes executivas").
 - `OfficeInspector.tsx`: painel do colaborador selecionado (status, atividade ao vivo,
   números, demandas em andamento/aguardando/erro, ações: Conversar, Abrir no chat, Configurar, Seguir).
 - `OfficeChat.tsx`: chat compacto inline reaproveitando os serviços do chat.
@@ -442,10 +442,11 @@ com o mesmo custo de desenho.
   `reading-1-2`...); a Diretoria mantém o id `ceo`.
 - **Laje:** sala `rooftop` (`outdoor`, piso `deck`) sobre a coluna leste, com a casinha da
   escada (`stairHouse`) sobre o núcleo, guarda-corpo de vidro (`railing`, `size.w` =
-  comprimento) em todo o perímetro do deque, bar (`barCounter` + banquetas, lugares
-  `rooftopBar` em pé), conjuntos de sofá externo (`rooftopSeat`), guarda-sol com mesa,
-  floreiras e luzes de chão. O resto da laje continua sendo o telhado (placas solares,
-  condensadoras, nome pintado), fora do deque e não andável.
+  comprimento) em todo o perímetro do deque (com um portão na divisa oeste, ver "Heliponto"),
+  bar (`barCounter` + banquetas, lugares `rooftopBar` em pé), conjuntos de sofá externo
+  (`rooftopSeat`), guarda-sol com mesa, floreiras e luzes de chão. Logo a oeste do deque fica o
+  heliponto. O resto da laje continua sendo o telhado (placas solares, condensadoras, nome
+  pintado), fora do deque e do heliponto e não andável.
 - Sem elevador.
 
 ### Navegação e simulação
@@ -570,14 +571,30 @@ com o mesmo custo de desenho.
   de setor do supervisor), logo depois da suíte, com divisória de vidro entre as duas e rótulo
   "Equipe de {setor}". Em produção o supervisor está sozinho: a sala não existe.
 - **1º andar:** a Diretoria do CEO (`ceo`, kind `'ceo'`, "Diretoria", `level: 1`) é a cópia
-  exata da suíte, no mesmo retângulo (logo acima): mesa do CEO com ultrawide curvo branco, Mac
-  mini, teclado e mouse pretos, placa "{CEO} · CEO", cabeceira da mesa privativa com `agentId`
-  `CEO_ID` (grupo `ceo-meeting`), divisória `ceo-partition` (`level: 1`), janelas na fachada.
-  As salas do 1º andar a leste dela se ajustam (convivência, estúdio).
+  exata da suíte, no mesmo retângulo (logo acima): placa "{CEO} · CEO", cabeceira da mesa
+  privativa com `agentId` `CEO_ID` (grupo `ceo-meeting`), divisória `ceo-partition` (`level: 1`),
+  janelas na fachada. As salas do 1º andar a leste dela se ajustam (convivência, estúdio).
+- **Mesma mesa nas duas suítes:** a `ceoDesk` das duas tem `variant: EXEC_SETUP_VARIANT`
+  (`furniture-sizes.ts`): ultrawide curvo branco, Mac mini, teclado e mouse pretos. A tela é do
+  dono da mesa (`registerMonitor` com o `agentId` dele: liga/desliga com o supervisor). A mesa da
+  sala da equipe (`coo-team`) continua a executiva comum (sem a variante).
+- **Cadeiras das suítes:** todas são `execChair`, com a cor do couro em `spec.color` (o construtor
+  usa a cor do spec; sem cor, a variante de sempre, como na reunião geral): pretas
+  (`EXEC_LEATHER_BLACK`) nas 6 laterais e na cabeceira da mesa privativa; marrons
+  (`EXEC_LEATHER_BROWN`) na do dono e nas **duas cadeiras de visita na frente da mesa** (novas,
+  presas à mesa, lugares `visitor` sentados de frente para o dono, grupo `{sala}-desk`; antes era
+  um lugar de visita em pé). Lugares e presos da mesa privativa iguais aos de antes.
 - **Casos:** CEO + supervisor = as duas suítes; só CEO = só a Diretoria (térreo sem suíte);
   só supervisor = só a suíte (1º andar sem Diretoria); nenhum = nenhuma.
 - **CEO na simulação:** começa na mesa da Diretoria (1º andar). Reunião geral e controle do
   avatar funcionam pela escada (controlar o avatar leva a vista ao andar dele).
+- **Reuniões do supervisor na suíte:** kickoff conduzido por quem é dono da cabeceira de uma mesa
+  privativa numa sala `coo` (o supervisor) acontece lá quando todos os presentes cabem nos lugares
+  livres dela: ele na cabeceira, os outros nos mais perto dela, sentados; feed "Reunião na sala de
+  {nome}: {título}". Não cabendo (ou para qualquer outro condutor), sala de reunião geral como
+  antes (feed "Reunião: {título}", quem conduz apresenta ao lado do telão). Reunião geral e
+  treinamento nunca usam a suíte. Em reunião na suíte, recados ao supervisor esperam (regra de
+  sempre).
 
 ### Largura fixa e igualação das faixas
 
@@ -636,6 +653,44 @@ com o mesmo custo de desenho.
 - **Decoração:** a mesa da reunião geral move (leva as cadeiras e os lugares) mas não sai ("Mesa
   da reunião geral: dá para mover, não remover"); cadeiras "Acompanha a mesa"; cadeira executiva
   adicionada na sala de reunião vira lugar `meeting`.
+
+## Heliponto
+
+- **Planta (`layout.ts`, `furnishHelipad`):** sala `HELIPAD_ROOM` = `'helipad'` (kind `'rooftop'`,
+  "Heliponto", piso `concrete`, `outdoor`, `level: 2`) logo a oeste do deque: `HELIPAD_W` = 14 m de
+  largura e a profundidade toda do prédio. Guarda-corpo nas bordas norte e sul (bordas do prédio);
+  a leste, o deque, com um portão (`DECK_GATE`, v 5,6–8,2 m) no guarda-corpo oeste dele (o trecho
+  sul desse guarda-corpo é o último `railing` do deque: os ids dos outros não mudaram); a oeste, o
+  resto da laje (luzes de chão na divisa, não andável). No centro, a área de pouso
+  (`helipadMarking`, `HELIPAD_PAD` = 13 m: asfalto escuro, borda branca, círculo amarelo-ouro, H
+  branco largo o bastante para as pernas aparecerem dos lados da fuselagem, luzes no perímetro
+  verdes e brancas nos cantos), o helicóptero (`helicopter`) estacionado sobre o H com o nariz para
+  o sul (de frente para a câmera padrão), a biruta (`windsock`) no canto noroeste e um par de
+  conversa em pé (`standTalk`, grupo `talk-heli`) ao lado da cabine, entre o helicóptero e o portão.
+- **Helicóptero (`furniture.ts`):** executivo bimotor de arte própria, ~12,8 m do nariz à cauda,
+  rotor de 11 m, ~3,9 m de altura: fuselagem lisa por seções (superelipses interpoladas), pintura
+  preta brilhante (material com verniz, uma malha com sombra), vidros fumê espelhados (para-brisa
+  em duas metades, janelas do queixo, da cabine de comando, da porta corrediça e traseira),
+  recortes das portas, filete ouro, carenagem dos motores com entradas de ar e escapamentos, cone
+  de cauda, fenestron (carenagem com furo, ventilador de 10 pás e estatores), deriva com o Δ ouro
+  da Thribus dos dois lados, estabilizador com placas nas pontas, esquis com travessas em arco,
+  rotor de 5 pás parado com leve caimento e pontas ouro, luzes de navegação e anticolisão. Sem
+  matrícula, sem logos de pessoas e sem nome ou marca de fabricante.
+- **Luzes:** perímetro da área de pouso, navegação do helicóptero e topo da biruta numa malha por
+  móvel com o material `signal` (cor por vértice), fraco de dia e aceso à noite
+  (`setSignalNight`, chamado pelo `setNight` do world).
+- **Navegação:** a pegada que bloqueia é só o corpo (`blockingFootprint`: 2,6 × 12,8 m; biruta
+  0,3 × 0,3), não o disco do rotor. A grade da laje inclui o heliponto, ligado ao patamar pelo
+  portão do deque.
+- **Simulação:** conversa no par `talk-heli` como nos outros pontos de papo; o feed diz "batendo
+  papo no heliponto".
+- **Telhado (`world.ts`):** placas solares, condensadoras, jardineiras e o nome pintado evitam o
+  heliponto como evitam o deque (salas da laje); o nome continua pintado no resto da laje. Rótulo
+  da sala na borda sul (o helicóptero ocupa o centro).
+- **Decoração:** helicóptero, área de pouso e biruta travados ("O heliponto é fixo"), fora do
+  catálogo (rótulos Helicóptero, Área de pouso, Biruta). Nada do catálogo entra na área de pouso,
+  nem tapete ou cadeira ("Na área de pouso do heliponto"); nas faixas fora dela vale o de sempre
+  (só área externa etc.). Fechar o portão do deque é recusado ("Fecha o caminho da escada").
 
 ## Pré-visualização local
 

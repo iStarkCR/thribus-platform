@@ -1,12 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { FURNITURE_SIZES, LEVEL_H, blockingFootprint, isVideoWall, tvMount } from './furniture-sizes';
+import { EXEC_SETUP_VARIANT, FURNITURE_SIZES, LEVEL_H, blockingFootprint, isVideoWall, tvMount } from './furniture-sizes';
 import {
   AUDITORIUM_W,
   BAND_D,
   CEO_ROOM_W,
   CORRIDOR_D,
+  DECK_GATE,
   ENTRY_W,
+  EXEC_LEATHER_BLACK,
+  EXEC_LEATHER_BROWN,
   GAME_W,
+  HELIPAD_PAD,
+  HELIPAD_W,
   LOUNGE_W,
   MEETING_MAX_SEATS,
   MEETING_MIN_SEATS,
@@ -33,7 +38,7 @@ import {
   stairRoute,
 } from './layout';
 import { NavGrid } from './nav';
-import { CEO_ID, MEETING_HEAD_GROUP } from './types';
+import { CEO_ID, HELIPAD_ROOM, MEETING_HEAD_GROUP } from './types';
 import type { FloorPlan, FurnitureSpec, OfficeAgent, OfficeInput, OfficeSector, Rect, RoomKind, RoomSpec, Spot, SpotKind, StairLink, Vec2, WallSpec } from './types';
 
 // ─── Entradas sintéticas ─────────────────────────────────────────────────────
@@ -319,9 +324,16 @@ function validatePlan(plan: FloorPlan, input: OfficeInput): void {
     expect(innerArea, `área do andar ${level}`).toBeCloseTo(bounds.w * bounds.d, 4);
   }
   const roof = plan.rooms.filter((r) => lv(r) === 2);
-  expect(roof.map((r) => r.id)).toEqual(['rooftop']);
+  expect(roof.map((r) => r.id)).toEqual(['rooftop', HELIPAD_ROOM]);
   expect(roof[0]).toMatchObject({ kind: 'rooftop', outdoor: true, floor: 'deck' });
   expect(roof[0].rect).toEqual(roomById.get('lounge')!.rect);
+  // Heliponto: logo a oeste do deque, com a profundidade toda do prédio, sem sobrepor o deque.
+  const helipad = roof[1];
+  expect(helipad).toMatchObject({ kind: 'rooftop', label: 'Heliponto', outdoor: true, floor: 'concrete' });
+  expect(helipad.rect.x + helipad.rect.w).toBeCloseTo(roof[0].rect.x, 6);
+  expect([helipad.rect.z, helipad.rect.w, helipad.rect.d]).toEqual([bounds.z, HELIPAD_W, bounds.d]);
+  expect(containsRect(bounds, helipad.rect)).toBe(true);
+  expect(overlapArea(rectBox(roof[0].rect), rectBox(helipad.rect))).toBeLessThan(EPS);
   const terrace = plan.rooms.find((r) => r.kind === 'terrace');
   expect(lv(terrace!)).toBe(0);
   expect(terrace?.outdoor).toBe(true);
@@ -748,8 +760,10 @@ describe('buildFloorPlan', () => {
     expect(plan.spots.find((s) => s.id === plan.deskByAgent['sup-1'])?.roomId).toBe('coo');
     for (const id of ['sup-2', 'g-0', 'g-1', 'g-2']) expect(plan.spots.find((s) => s.id === plan.deskByAgent[id])?.roomId).toBe('coo-team');
     expect(plan.spots.filter((s) => s.kind === 'cooDesk')).toHaveLength(2);
-    // Suíte: 6 cadeiras da mesa privativa + a cabeceira do dono; equipe: 2 cadeiras de visita por supervisor.
-    expect(plan.spots.filter((s) => s.kind === 'visitor' && s.roomId === 'coo' && s.pose === 'sit')).toHaveLength(7);
+    // Suíte: 2 cadeiras de visita na frente da mesa, 6 da mesa privativa + a cabeceira do dono;
+    // equipe: 2 cadeiras de visita por supervisor.
+    expect(plan.spots.filter((s) => s.kind === 'visitor' && s.roomId === 'coo' && s.pose === 'sit')).toHaveLength(9);
+    expect(plan.spots.filter((s) => s.kind === 'visitor' && s.roomId === 'coo' && s.pose === 'stand')).toHaveLength(0);
     expect(plan.spots.filter((s) => s.kind === 'visitor' && s.roomId === 'coo-team' && s.pose === 'sit')).toHaveLength(2);
     const coo = room(plan, 'coo');
     const team = room(plan, 'coo-team');
@@ -964,22 +978,28 @@ describe('andares', () => {
       const nav2 = NavGrid.fromPlan(plan, 0.25, 2);
       expect(nav2.info.originX).toBe(plan.bounds.x);
       expect(nav2.info.originZ).toBe(plan.bounds.z);
+      const pad = room(plan, HELIPAD_ROOM).rect;
       expect(nav2.isWalkable(deck.x + deck.w / 2, deck.z + deck.d / 2 + 2)).toBe(true);
-      expect(nav2.isWalkable(deck.x - 2, deck.z + deck.d / 2), `${name}: laje fora do deque`).toBe(false);
+      expect(nav2.isWalkable(pad.x - 2, deck.z + deck.d / 2), `${name}: laje fora do deque e do heliponto`).toBe(false);
       expect(nav2.isWalkable(deck.x + deck.w + 1, deck.z + deck.d / 2)).toBe(false);
 
-      // Guarda-corpo (ou a casinha) em toda a volta do deque.
+      // Guarda-corpo (ou a casinha) em toda a volta do deque; na divisa oeste, só o portão para o heliponto fica aberto.
       const edgeItems = plan.furniture.filter((f) => lv(f) === 2 && (f.type === 'railing' || f.type === 'stairHouse'));
       const covered = (x: number, z: number): boolean => edgeItems.some((f) => insideFootprint(f, x, z, 1e-6));
       const inset = FURNITURE_SIZES.railing.d / 2;
+      const [g0, g1] = DECK_GATE;
       for (let t = 0.05; t < 1; t += 0.01) {
         const x = deck.x + t * deck.w;
         const z = deck.z + t * deck.d;
         expect(covered(x, deck.z + inset), `${name}: borda norte em x=${x.toFixed(2)}`).toBe(true);
         expect(covered(x, deck.z + deck.d - inset), `${name}: borda sul`).toBe(true);
-        expect(covered(deck.x + inset, z), `${name}: divisa oeste`).toBe(true);
+        const inGate = z > deck.z + g0 && z < deck.z + g1;
+        expect(covered(deck.x + inset, z), `${name}: divisa oeste em z=${z.toFixed(2)}`).toBe(!inGate);
         expect(covered(deck.x + deck.w - inset, z), `${name}: borda leste`).toBe(true);
       }
+      // Portão: passa-se do deque para o heliponto em linha reta.
+      const gz = deck.z + (g0 + g1) / 2;
+      expect(nav2.lineClear([deck.x + 1.2, gz], [deck.x - 1.2, gz]), `${name}: portão do heliponto`).toBe(true);
 
       const spots = plan.spots.filter((s) => lv(s) === 2);
       const seats = spots.filter((s) => s.kind === 'rooftopSeat');
@@ -998,6 +1018,69 @@ describe('andares', () => {
       for (const [g, n] of groups) expect(n, g).toBeGreaterThanOrEqual(2);
       const types = new Set(plan.furniture.filter((f) => lv(f) === 2).map((f) => f.type));
       for (const t of ['barCounter', 'barStool', 'outdoorSofa', 'coffeeTable', 'parasol', 'planter', 'stairHouse', 'railing'] as const) expect(types.has(t), t).toBe(true);
+    }
+  });
+
+  it('heliponto: a oeste do deque, guarda-corpo nas bordas do prédio, helicóptero sobre a área de pouso, alcançável pelo portão', () => {
+    for (const [name, make] of COMPOSITIONS) {
+      const plan = buildFloorPlan(make());
+      const pad = room(plan, HELIPAD_ROOM).rect;
+      const nav2 = NavGrid.fromPlan(plan, 0.25, 2);
+      const items = plan.furniture.filter((f) => f.roomId === HELIPAD_ROOM);
+      for (const f of items) expect(lv(f), f.id).toBe(2);
+      const one = (type: FurnitureSpec['type']): FurnitureSpec => {
+        const list = items.filter((f) => f.type === type);
+        expect(list, `${name}: ${type}`).toHaveLength(1);
+        return list[0];
+      };
+      const marking = one('helipadMarking');
+      const heli = one('helicopter');
+      const sock = one('windsock');
+      // Área de pouso quadrada no centro da sala; helicóptero sobre o H, alinhado com ela.
+      expect(marking.size).toMatchObject({ w: HELIPAD_PAD, d: HELIPAD_PAD });
+      expect(marking.footprint).toBeUndefined();
+      expect(marking.x).toBeCloseTo(pad.x + pad.w / 2, 6);
+      expect(marking.z).toBeCloseTo(pad.z + pad.d / 2, 6);
+      expect([heli.x, heli.z, heli.rot]).toEqual([marking.x, marking.z, marking.rot]);
+      const landing: Rect = { x: marking.x - HELIPAD_PAD / 2, z: marking.z - HELIPAD_PAD / 2, w: HELIPAD_PAD, d: HELIPAD_PAD };
+      expect(containsRect(pad, landing), name).toBe(true);
+      // Rotor e comprimento inteiros sobre a área de pouso; bloqueia só o corpo (fuselagem, esquis e cauda).
+      const size = FURNITURE_SIZES.helicopter;
+      expect(containsRect(landing, { x: heli.x - size.w / 2, z: heli.z - size.d / 2, w: size.w, d: size.d }), name).toBe(true);
+      expect(heli.footprint).toEqual({ w: 2.6, d: 12.8 });
+      expect(nav2.isWalkable(heli.x, heli.z), `${name}: corpo do helicóptero`).toBe(false);
+      expect(nav2.isWalkable(heli.x + 3, heli.z), `${name}: debaixo do rotor, ao lado da fuselagem`).toBe(true);
+      // Nada além da marcação e do helicóptero em cima da área de pouso.
+      for (const f of items) {
+        if (f === marking || f === heli) continue;
+        const fp = f.footprint ?? { w: FURNITURE_SIZES[f.type].w, d: f.type === 'windsock' ? 0.3 : FURNITURE_SIZES[f.type].d };
+        const box = { x0: f.x - fp.w / 2, x1: f.x + fp.w / 2, z0: f.z - fp.d / 2, z1: f.z + fp.d / 2 };
+        if (f.type !== 'railing') expect(overlapArea(box, rectBox(landing)), `${name}: ${f.id} na área de pouso`).toBe(0);
+      }
+      expect(inRect(pad, sock.x, sock.z)).toBe(true);
+      // Guarda-corpo nas bordas norte e sul (bordas do prédio); a oeste, o resto da laje (sem guarda-corpo, não andável).
+      const rails = items.filter((f) => f.type === 'railing');
+      expect(rails).toHaveLength(2);
+      const covered = (x: number, z: number): boolean => rails.some((f) => insideFootprint(f, x, z, 1e-6));
+      const inset = FURNITURE_SIZES.railing.d / 2;
+      for (let t = 0.01; t < 1; t += 0.01) {
+        const x = pad.x + t * pad.w;
+        expect(covered(x, pad.z + inset), `${name}: borda norte em x=${x.toFixed(2)}`).toBe(true);
+        expect(covered(x, pad.z + pad.d - inset), `${name}: borda sul em x=${x.toFixed(2)}`).toBe(true);
+      }
+      expect(nav2.isWalkable(pad.x + 0.3, pad.z + pad.d / 2 + 1)).toBe(true);
+      expect(nav2.isWalkable(pad.x - 0.5, pad.z + pad.d / 2 + 1)).toBe(false);
+      // Par de conversa ao lado do helicóptero, alcançável a partir do patamar da escada (pelo portão do deque).
+      const talk = plan.spots.filter((x) => x.group === 'talk-heli');
+      expect(talk.map((x) => [x.kind, x.roomId, lv(x)])).toEqual(Array(2).fill(['standTalk', HELIPAD_ROOM, 2]));
+      const from = plan.stairs!.find((l) => l.upper === 2)!.top;
+      for (const sp of talk) {
+        expect(Math.hypot(sp.x - heli.x, sp.z - heli.z), sp.id).toBeLessThan(5);
+        const path = nav2.findPath(from, sp.approach!);
+        expect(path, `${name}: ${sp.id}`).not.toBeNull();
+        const end = path![path!.length - 1];
+        expect(Math.hypot(end[0] - sp.approach![0], end[1] - sp.approach![1])).toBeLessThan(0.05);
+      }
     }
   });
 
@@ -1428,8 +1511,11 @@ describe('suítes executivas', () => {
       const desk = (roomId: string) => plan.furniture.find((f) => f.roomId === roomId && f.type === 'ceoDesk')!;
       expect(desk('ceo').agentId).toBe(CEO_ID);
       expect(desk('coo').agentId).toBe(sup!.id);
-      // Mesa do CEO (ultrawide, Mac mini...) é a única com agentId CEO_ID; a do supervisor é a executiva comum.
+      // Mesma mesa nas duas: ultrawide, Mac mini, teclado e mouse (variante do setup da Diretoria);
+      // a mesa da sala da equipe continua a executiva comum.
       expect(plan.furniture.filter((f) => f.type === 'ceoDesk' && f.agentId === CEO_ID).map((f) => f.roomId)).toEqual(['ceo']);
+      expect([desk('ceo').variant, desk('coo').variant]).toEqual([EXEC_SETUP_VARIANT, EXEC_SETUP_VARIANT]);
+      for (const f of plan.furniture.filter((x) => x.type === 'ceoDesk' && x.roomId !== 'ceo' && x.roomId !== 'coo')) expect(f.variant, f.id).toBeUndefined();
       const plate = (roomId: string) => plan.furniture.find((f) => f.roomId === roomId && f.type === 'nameplate')!.label;
       expect(plate('coo')).toBe(sup!.name);
       expect(plate('ceo')).toMatch(/ · CEO$/);
@@ -1515,6 +1601,42 @@ describe('suítes executivas', () => {
     expect(plan.roomBySector.g).toBe('coo');
     expect(plan.roomBySector['sem-sala']).toBe('coo-team');
     validatePlan(plan, dedupe(input));
+  });
+
+  it('toda cadeira das suítes é executiva: pretas na mesa privativa, marrons na mesa do dono e nas visitas', () => {
+    for (const input of [realisticInput(), edgeInput()]) {
+      const plan = buildFloorPlan(input);
+      for (const roomId of ['coo', 'ceo']) {
+        const inRoom = plan.furniture.filter((f) => f.roomId === roomId);
+        const chairs = inRoom.filter((f) => f.type === 'execChair' || f.type === 'meetingChair' || f.type === 'deskChair' || f.type === 'diningChair' || f.type === 'barStool');
+        for (const c of chairs) expect(c.type, c.id).toBe('execChair');
+        const table = inRoom.find((f) => f.type === 'meetingTable')!;
+        const desk = inRoom.find((f) => f.type === 'ceoDesk')!;
+        const atTable = chairs.filter((c) => c.attachedTo === table.id);
+        const atDesk = chairs.filter((c) => c.attachedTo === desk.id);
+        expect([atTable.length, atDesk.length, chairs.length], roomId).toEqual([7, 3, 10]);
+        for (const c of atTable) expect(c.color, c.id).toBe(EXEC_LEATHER_BLACK);
+        for (const c of atDesk) expect(c.color, c.id).toBe(EXEC_LEATHER_BROWN);
+        // Lugares da mesa privativa: um por cadeira preta (cabeceira do dono incluída).
+        const meeting = plan.spots.filter((x) => x.roomId === roomId && x.group === `${roomId}-meeting`);
+        expect(meeting).toHaveLength(7);
+        for (const sp of meeting) expect(plan.furniture.find((f) => f.id === sp.furnitureId)?.color, sp.id).toBe(EXEC_LEATHER_BLACK);
+        // Visitas sentadas na frente da mesa, de frente para o dono, cada uma na sua cadeira marrom.
+        const owner = plan.spots.find((x) => x.roomId === roomId && (x.kind === 'ceoDesk' || x.kind === 'cooDesk'))!;
+        const visits = plan.spots.filter((x) => x.roomId === roomId && x.kind === 'visitor' && x.group === `${roomId}-desk`);
+        expect(visits).toHaveLength(2);
+        for (const v of visits) {
+          expect(v.pose, v.id).toBe('sit');
+          expect(Math.sin(v.rot) * (owner.x - v.x) + Math.cos(v.rot) * (owner.z - v.z), v.id).toBeGreaterThan(1.2);
+          expect(plan.furniture.find((f) => f.id === v.furnitureId)?.color, v.id).toBe(EXEC_LEATHER_BROWN);
+        }
+      }
+      // Reunião geral e sala da equipe continuam como eram (executivas sem cor própria; visitas de reunião).
+      for (const c of plan.furniture.filter((f) => f.roomId === 'meeting' && f.type === 'execChair')) expect(c.color, c.id).toBeUndefined();
+      const team = plan.furniture.filter((f) => f.roomId === 'coo-team');
+      for (const c of team.filter((f) => f.type === 'execChair')) expect(c.color, c.id).toBeUndefined();
+      if (team.length > 0) expect(team.some((f) => f.type === 'meetingChair')).toBe(true);
+    }
   });
 });
 

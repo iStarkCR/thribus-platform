@@ -17,7 +17,7 @@
  * metade) e caminho no andar seguinte. Escolhas pesam o desvio pela escada (travelCost).
  */
 import { LEVEL_H } from './furniture-sizes';
-import { CEO_ID, MEETING_HEAD_GROUP } from './types';
+import { CEO_ID, HELIPAD_ROOM, MEETING_HEAD_GROUP } from './types';
 import type {
   ActivityKind,
   AgentPose,
@@ -2753,7 +2753,7 @@ export class OfficeSim {
   private placePhrase(s: Spot, seated: boolean): string {
     const kind = this.roomKind.get(s.roomId);
     if (kind === 'terrace') return 'na varanda';
-    if (kind === 'rooftop') return 'na laje';
+    if (kind === 'rooftop') return s.roomId === HELIPAD_ROOM ? 'no heliponto' : 'na laje';
     if (kind === 'lounge') return seated ? 'no lounge' : 'no café';
     if (kind === 'reception') return 'na recepção';
     if (kind === 'gameRoom') return 'na sala de jogos';
@@ -3353,43 +3353,29 @@ export class OfficeSim {
 
   // ─── Reunião (kickoff) ─────────────────────────────────────────────────────
 
+  /**
+   * Kickoff de demanda real. Conduzido pelo supervisor, acontece na mesa de reunião privativa da
+   * suíte dele quando todos os presentes cabem nos lugares dela (ele na cabeceira); senão, e para
+   * os outros, na sala de reunião geral (quem conduz apresenta ao lado do telão).
+   */
   private onKickoff(leadId: string, memberIds: string[], title: string): void {
-    this.feed('meeting', `Reunião: ${title}`, [leadId, ...memberIds.filter((m) => m !== leadId)]);
+    const ids = [leadId, ...memberIds.filter((m) => m !== leadId)];
     const prev = this.meeting;
     // Kickoff vem de demanda real: o treinamento sintético cede a vez, mas só se o kickoff de fato acontecer.
-    if ((prev && !prev.training) || !this.meetingRoomId) return;
-    const roomId = this.meetingRoomId;
     const people: Actor[] = [];
-    const seen = new Set<string>();
-    for (const id of [leadId, ...memberIds]) {
-      if (seen.has(id)) continue;
-      seen.add(id);
-      const p = this.byId.get(id);
-      if (p && !p.human && this.present(p) && (!p.meeting || p.meeting.training)) people.push(p);
+    if (!prev || prev.training) {
+      const seen = new Set<string>();
+      for (const id of ids) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const p = this.byId.get(id);
+        if (p && !p.human && this.present(p) && (!p.meeting || p.meeting.training)) people.push(p);
+      }
     }
-    if (people.length < 2) return;
-    const lead = people[0].id === leadId ? people[0] : null;
-
-    const inRoom = (s: Spot) => s.roomId === roomId;
-    const hostSpots = (this.spotsByKind.get('meetingHost') ?? EMPTY_SPOTS).filter((s) => inRoom(s) && !this.occ.has(s.id));
-    const hostSpot = lead ? hostSpots[0] ?? null : null;
-    let chairs = (this.spotsByKind.get('meeting') ?? EMPTY_SPOTS).filter((s) => inRoom(s) && !s.agentId && !this.occ.has(s.id));
-    if (chairs.length === 0) chairs = (this.spotsByKind.get('meeting') ?? EMPTY_SPOTS).filter((s) => !s.agentId && !this.occ.has(s.id));
-    // Reunião pequena ocupa os lugares mais perto da cabeceira (a do CEO); sem cabeceira, os do anfitrião.
-    const ref = this.meetingHead() ?? hostSpot;
-    if (ref) {
-      const hx = ref.x;
-      const hz = ref.z;
-      chairs = chairs.slice().sort((p, q) => Math.hypot(p.x - hx, p.z - hz) - Math.hypot(q.x - hx, q.z - hz));
-    }
-
-    const assigned: Array<[Actor, Spot]> = [];
-    let ci = 0;
-    for (const p of people) {
-      const seat = p === lead && hostSpot ? hostSpot : chairs[ci++];
-      if (!seat) break;
-      assigned.push([p, seat]);
-    }
+    const lead = people.length > 0 && people[0].id === leadId ? people[0] : null;
+    const suite = people.length >= 2 && lead ? this.suiteSeats(lead, people) : null;
+    this.feed('meeting', suite && lead ? `Reunião na sala de ${lead.name}: ${title}` : `Reunião: ${title}`, ids);
+    const assigned = suite ?? (people.length >= 2 ? this.meetingRoomSeats(lead, people) : []);
     if (assigned.length < 2) return;
     if (prev) this.endMeeting(prev);
 
@@ -3424,6 +3410,49 @@ export class OfficeSim {
         }),
       ]);
     }
+  }
+
+  /**
+   * Mesa de reunião privativa da suíte de quem conduz (a cabeceira com o id dele, numa sala 'coo'):
+   * ele na cabeceira e os demais nos lugares livres mais perto dela. null = não tem suíte ou alguém
+   * não cabe (a reunião vai para a sala geral).
+   */
+  private suiteSeats(lead: Actor, people: readonly Actor[]): Array<[Actor, Spot]> | null {
+    const visitors = this.spotsByKind.get('visitor') ?? EMPTY_SPOTS;
+    const head = visitors.find((s) => s.agentId === lead.id && s.group !== undefined && this.roomKind.get(s.roomId) === 'coo');
+    if (!head || !this.canUse(head, lead)) return null;
+    const others = people.filter((p) => p !== lead);
+    const seats = visitors
+      .filter((s) => s !== head && s.group === head.group && !s.agentId && !this.occ.has(s.id))
+      .sort((p, q) => Math.hypot(p.x - head.x, p.z - head.z) - Math.hypot(q.x - head.x, q.z - head.z));
+    if (seats.length < others.length) return null;
+    return [[lead, head], ...others.map((p, i): [Actor, Spot] => [p, seats[i]])];
+  }
+
+  /** Sala de reunião geral: quem conduz no lugar de apresentar, os demais nas cadeiras mais perto da cabeceira. */
+  private meetingRoomSeats(lead: Actor | null, people: readonly Actor[]): Array<[Actor, Spot]> {
+    const roomId = this.meetingRoomId;
+    if (!roomId) return [];
+    const inRoom = (s: Spot) => s.roomId === roomId;
+    const hostSpots = (this.spotsByKind.get('meetingHost') ?? EMPTY_SPOTS).filter((s) => inRoom(s) && !this.occ.has(s.id));
+    const hostSpot = lead ? hostSpots[0] ?? null : null;
+    let chairs = (this.spotsByKind.get('meeting') ?? EMPTY_SPOTS).filter((s) => inRoom(s) && !s.agentId && !this.occ.has(s.id));
+    if (chairs.length === 0) chairs = (this.spotsByKind.get('meeting') ?? EMPTY_SPOTS).filter((s) => !s.agentId && !this.occ.has(s.id));
+    // Reunião pequena ocupa os lugares mais perto da cabeceira (a do CEO); sem cabeceira, os do anfitrião.
+    const ref = this.meetingHead() ?? hostSpot;
+    if (ref) {
+      const hx = ref.x;
+      const hz = ref.z;
+      chairs = chairs.slice().sort((p, q) => Math.hypot(p.x - hx, p.z - hz) - Math.hypot(q.x - hx, q.z - hz));
+    }
+    const assigned: Array<[Actor, Spot]> = [];
+    let ci = 0;
+    for (const p of people) {
+      const seat = p === lead && hostSpot ? hostSpot : chairs[ci++];
+      if (!seat) break;
+      assigned.push([p, seat]);
+    }
+    return assigned;
   }
 
   /**

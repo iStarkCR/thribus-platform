@@ -21,7 +21,7 @@ import {
 import { FURNITURE_SIZES, blockingFootprint } from './furniture-sizes';
 import { T_EXT, buildFloorPlan } from './layout';
 import { NavGrid } from './nav';
-import { CEO_ID } from './types';
+import { CEO_ID, HELIPAD_ROOM } from './types';
 import type {
   DecorOverrides,
   DecorPlacement,
@@ -1451,14 +1451,17 @@ describe.skipIf(!REAL_LEVELS)('andares na planta real', () => {
   const none = new Set<string>();
   const kindsOn = (level: number): string[] => roomInfos(REAL, level).map((r) => r.kind);
 
-  it('salas por andar: estúdio e auditório no 1º andar, laje só com o deque, vão fora da lista', () => {
+  it('salas por andar: estúdio e auditório no 1º andar, laje com o deque e o heliponto, vão fora da lista', () => {
     expect(REAL.levels!.map((l) => l.kind)).toEqual(['floor', 'floor', 'roof']);
     expect(kindsOn(0)).not.toContain('studio');
     expect(kindsOn(0)).not.toContain('auditorium');
     expect(kindsOn(1)).toEqual(expect.arrayContaining(['studio', 'auditorium']));
     for (const r of roomInfos(REAL, 1)) expect(r.id === 'studio' || r.id === 'auditorium' || r.id === 'ceo' || /-1(-\d+)?$/.test(r.id), r.id).toBe(true);
     const roof = roomInfos(REAL, 2);
-    expect(roof.map((r) => [r.kind, r.outdoor])).toEqual([['rooftop', true]]);
+    expect(roof.map((r) => [r.id, r.kind, r.outdoor])).toEqual([
+      ['rooftop', 'rooftop', true],
+      ['helipad', 'rooftop', true],
+    ]);
     // Cada sala editável aparece na lista de um andar só; vão e corredor em nenhuma.
     const perLevel = REAL.levels!.flatMap((l) => roomInfos(REAL, l.index).map((r) => r.id));
     expect([...perLevel].sort()).toEqual(roomInfos(REAL).map((r) => r.id).sort());
@@ -1630,5 +1633,46 @@ describe.skipIf(!REAL_LEVELS)('andares na planta real', () => {
       expect(accepted, roomId).toBeGreaterThan(0);
     }
     expect(refused).toBeGreaterThan(0);
+  });
+
+  it('heliponto: helicóptero, área de pouso e biruta fixos e fora do catálogo; nada do catálogo na área de pouso', () => {
+    const pad = REAL.rooms.find((r) => r.id === HELIPAD_ROOM)!;
+    const level = levelOf(pad);
+    expect(level).toBe(2);
+    const fixed = REAL.furniture.filter((f) => f.type === 'helicopter' || f.type === 'helipadMarking' || f.type === 'windsock');
+    expect(fixed.map((f) => f.type).sort()).toEqual(['helicopter', 'helipadMarking', 'windsock']);
+    for (const f of fixed) expect(decorLock(REAL, f), f.id).toEqual({ movable: false, removable: false, reason: 'O heliponto é fixo' });
+    const all = DECOR_CATALOG.flatMap((c) => c.items.map((i) => i.type));
+    for (const t of ['helicopter', 'helipadMarking', 'windsock'] as const) expect(all).not.toContain(t);
+    expect((['helicopter', 'helipadMarking', 'windsock'] as const).map((t) => furnitureLabel(t))).toEqual(['Helicóptero', 'Área de pouso', 'Biruta']);
+    // Nem o JSON salvo move ou remove.
+    const ov = decor({
+      removed: fixed.map((f) => ({ id: f.id, type: f.type })),
+      moved: Object.fromEntries(fixed.map((f) => [f.id, placement(REAL, f.type, pad.id, f.x + 1, f.z + 1, f.rot)])),
+    });
+    expect(JSON.stringify(applyDecor(REAL, ov))).toBe(JSON.stringify(REAL));
+
+    // Área de pouso: nada do catálogo em cima (nem tapete ou cadeira, que não bloqueiam), nem passando da borda.
+    const marking = fixed.find((f) => f.type === 'helipadMarking')!;
+    const half = (marking.size?.w ?? FURNITURE_SIZES.helipadMarking.w) / 2;
+    for (const type of ['planter', 'outdoorSofa', 'rug', 'diningChair', 'groundLight', 'parasol'] as const) {
+      const f = makeAddedSpec(REAL, type, `user:${type}`, marking.x + 4, marking.z - 4, 0, level);
+      expect(checkPlacement(REAL, f, none), type).toBe('Na área de pouso do heliponto');
+    }
+    expect(checkPlacement(REAL, makeAddedSpec(REAL, 'planter', 'user:borda', marking.x, marking.z + half + 0.1, 0, level), none)).toBe('Na área de pouso do heliponto');
+    // Na faixa ao sul da área de pouso, uma floreira cabe e tudo continua alcançável.
+    let ok: FurnitureSpec | null = null;
+    for (let x = pad.rect.x + 1; x < pad.rect.x + pad.rect.w - 1 && !ok; x += 0.25) {
+      const f = makeAddedSpec(REAL, 'planter', 'user:fora', x, pad.rect.z + pad.rect.d - 0.6, Math.PI, level);
+      if (checkPlacement(REAL, f, none) === null) ok = f;
+    }
+    expect(ok).not.toBeNull();
+    expect((roomAt(REAL, ok!.x, ok!.z, level) as RoomSpec).id).toBe(HELIPAD_ROOM);
+    expect(unreachableSpots(forced(REAL, ok!))).toEqual([]);
+    // Fechar o portão do deque (sofá externo atravessado nele) deixa o heliponto sem caminho: recusado.
+    const deck = REAL.rooms.find((r) => r.id === 'rooftop')!;
+    const gate = makeAddedSpec(REAL, 'outdoorSofa', 'user:portao', deck.rect.x + 0.55, deck.rect.z + 6.9, Math.PI / 2, level);
+    expect(checkPlacement(REAL, gate, none)).toBe('Fecha o caminho da escada');
+    expect(unreachableSpots(forced(REAL, gate)).some((id) => REAL.spots.find((x) => x.id === id)?.roomId === HELIPAD_ROOM)).toBe(true);
   });
 });

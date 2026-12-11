@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { buildFloorPlan } from './layout';
 import { NavGrid } from './nav';
+import { HELIPAD_ROOM } from './types';
 import type { FloorPlan, FurnitureSpec, Opening, Rect, RoomKind, RoomSpec, Vec2, WallSpec } from './types';
 
 function wall(id: string, a: Vec2, b: Vec2, exterior: boolean, openings: Opening[] = []): WallSpec {
@@ -503,6 +504,22 @@ describe('NavGrid na planta real', () => {
           }
         }
         expect(count, `${n}x${per}${ceo ? '+CEO' : ''} andar ${lv}`).toBe(total);
+        // Laje: o heliponto (passando pelo portão do deque) faz parte do mesmo bloco, dos dois lados do helicóptero.
+        if (lv === 2) {
+          const pad = plan.rooms.find((r) => r.id === HELIPAD_ROOM)!;
+          const heli = plan.furniture.find((f) => f.type === 'helicopter')!;
+          for (const [x, z] of [
+            [pad.rect.x + 0.6, pad.rect.z + pad.rect.d / 2],
+            [heli.x + 3, heli.z],
+            [heli.x - 3, heli.z],
+            [heli.x, pad.rect.z + pad.rect.d - 0.6],
+          ] as const) {
+            const c = Math.floor((x - originX) / cell);
+            const r = Math.floor((z - originZ) / cell);
+            expect(at(c, r) && seen[r * cols + c] === 1, `${n}x${per} heliponto em (${x.toFixed(1)}, ${z.toFixed(1)})`).toBe(true);
+          }
+          expect(nav.isWalkable(heli.x, heli.z)).toBe(false);
+        }
       }
     }
   });

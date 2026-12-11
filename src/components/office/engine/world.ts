@@ -17,7 +17,7 @@
  * Andares: um grupo por andar (position.y = elevação) com piso, paredes, móveis mesclados
  * e poças do andar; terreno, jardim e rua ficam no térreo. Andar de cima = laje com
  * espessura (faixa no prumo da fachada + borda de concreto) e vão aberto na escada; a laje
- * de cobertura leva placas solares, condensadoras e o nome pintado fora do deque.
+ * de cobertura leva placas solares, condensadoras e o nome pintado fora do deque e do heliponto.
  * setActiveLevel: andares acima somem (sobem animados, como o telhado de antes), o andar
  * em vista tem o corte de paredes, os de baixo viram casca (fachada inteira, sem móveis
  * internos nem paredes internas; escada e jardim ficam). Vidro e lâmpadas dos móveis são
@@ -28,8 +28,9 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import { GeoBuilder, xfMatrix } from './geo';
 import { C, hashString, mix, safeHex, shade } from './palette';
 import { FURNITURE_SIZES, LEVEL_H, isVideoWall } from './furniture-sizes';
-import { NOC_WALL_MESH, RACK_LED_MESH, updateRackLeds } from './furniture';
+import { NOC_WALL_MESH, RACK_LED_MESH, setSignalNight, updateRackLeds } from './furniture';
 import { SURFACE_WORLD_SIZE, createSurfaceTexture, disposeSurfaceTexture } from './floor-textures';
+import { HELIPAD_ROOM } from './types';
 import type { FurnitureContext, RoomLabel, WorldBuildOptions, WorldHandles, WorldItems } from './contracts';
 import type {
   FloorKind,
@@ -2490,7 +2491,8 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): LeveledWor
       color: safeHex(r.accent),
       kind: r.kind,
       x: r.rect.x + r.rect.w / 2,
-      z: r.rect.z + r.rect.d / 2,
+      // Heliponto: rótulo na borda sul (o helicóptero ocupa o centro).
+      z: r.id === HELIPAD_ROOM ? r.rect.z + r.rect.d - 0.9 : r.rect.z + r.rect.d / 2,
     }));
 
   // ── Estado dinâmico ──
@@ -2695,6 +2697,7 @@ export function buildWorld(plan: FloorPlan, opts: WorldBuildOptions): LeveledWor
     mats.windowGlow.opacity = 0.55 * night;
     mats.lightPool.opacity = 0.9 * night;
     mats.lampGlow.color.copy(LAMP_DAY).lerp(LAMP_NIGHT, night);
+    setSignalNight(mats, night);
     for (const s of screenList) applyScreen(s);
     syncGlow();
   }

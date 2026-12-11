@@ -12,7 +12,7 @@ import * as THREE from 'three';
 import type { FurnitureContext, MonitorScreenKind } from './contracts';
 import { GeoBuilder } from './geo';
 import type { Xf } from './geo';
-import { COUNTER_H, DESK_H, FURNITURE_SIZES, SEAT_Y, isVideoWall, tvMount } from './furniture-sizes';
+import { COUNTER_H, DESK_H, EXEC_SETUP_VARIANT, FURNITURE_SIZES, SEAT_Y, isVideoWall, tvMount } from './furniture-sizes';
 import { C, hashString, mix, safeHex, shade } from './palette';
 import type { Materials } from './palette';
 import type { FurnitureSpec, FurnitureType } from './types';
@@ -232,7 +232,16 @@ interface ExtraMats {
   tally: THREE.MeshBasicMaterial;
   /** Anel do ring light: sempre aceso (o lampGlow fica apagado de dia). */
   studioLight: THREE.MeshBasicMaterial;
+  /** Pintura preta brilhante (verniz) do helicóptero; cor por vértice (filete e Δ ouro). */
+  heliPaint: THREE.MeshPhysicalMaterial;
+  /** Vidro fumê do helicóptero: opaco e espelhado (sem ordenar transparência). */
+  heliGlass: THREE.MeshStandardMaterial;
+  /** Luzes de sinalização (heliponto, navegação, biruta): cor por vértice, fracas de dia e acesas à noite. */
+  signal: THREE.MeshBasicMaterial;
 }
+
+/** Intensidade das luzes de sinalização de dia (1 = noite plena). */
+const SIGNAL_DAY = 0.45;
 
 const extraMats = new WeakMap<Materials, ExtraMats>();
 
@@ -256,7 +265,11 @@ function extras(mats: Materials): ExtraMats {
       ledB: new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false }),
       tally: new THREE.MeshBasicMaterial({ color: '#FF3B30', toneMapped: false }),
       studioLight: new THREE.MeshBasicMaterial({ color: '#FFF3DC', toneMapped: false }),
+      heliPaint: new THREE.MeshPhysicalMaterial({ vertexColors: true, roughness: 0.32, metalness: 0.2, clearcoat: 1, clearcoatRoughness: 0.06 }),
+      heliGlass: new THREE.MeshStandardMaterial({ color: '#0E1A1E', roughness: 0.05, metalness: 0.85 }),
+      signal: new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false }),
     };
+    e.signal.color.setScalar(SIGNAL_DAY);
     extraMats.set(mats, e);
   }
   return e;
@@ -283,6 +296,15 @@ function glowMesh(ctx: FurnitureContext, mat: THREE.Material, name: string, draw
 export const NOC_WALL_MESH = 'noc-wall';
 /** LEDs dos racks (materiais compartilhados ledA/ledB; ver updateRackLeds). */
 export const RACK_LED_MESH = 'rack-leds';
+
+/** Luzes do heliponto, do helicóptero e da biruta (malha com o material `signal`). */
+export const SIGNAL_MESH = 'signal-lights';
+
+/** Acende as luzes de sinalização com a noite (0 = dia, 1 = noite); chamado pelo setNight do world. */
+export function setSignalNight(mats: Materials, night: number): void {
+  const n = Math.min(1, Math.max(0, Number.isFinite(night) ? night : 0));
+  extras(mats).signal.color.setScalar(SIGNAL_DAY + (1 - SIGNAL_DAY) * n);
+}
 
 /** Pisca os LEDs dos racks (opcional, em WorldHandles.update; `time` em segundos). Custa só 2 cores. */
 export function updateRackLeds(mats: Materials, time: number): void {
@@ -384,7 +406,7 @@ function curvedScreenGeo(u0: number, u1: number, h: number, R: number): THREE.Bu
  * anel de luz, coluna branca e base em V preta. A tela vira duas metades com
  * conteúdos diferentes (duas janelas lado a lado), ambas ligadas ao dono.
  */
-function addUltrawide(k: Kit, x: number, baseY: number, z: number, agentId: string, accent: string): void {
+function addUltrawide(k: Kit, x: number, baseY: number, z: number, agentId: string | undefined, accent: string): void {
   const { b, ctx } = k;
   const sw = 1.0;
   const sh = sw * (9 / 32);
@@ -413,17 +435,22 @@ function addUltrawide(k: Kit, x: number, baseY: number, z: number, agentId: stri
   place(ctx, ring, { x, y: baseY + cy, z: z - 0.088, ry: Math.PI });
 
   const kinds = MONITOR_KINDS;
-  const first = hashString(agentId) % kinds.length;
+  const first = hashString(agentId ?? k.spec.id) % kinds.length;
   const halves: [number, number][] = [
     [-sw / 2, -0.004],
     [0.004, sw / 2],
   ];
   halves.forEach(([u0, u1], i) => {
     const base = ctx.tex.monitorScreen(kinds[(first + i * 2) % kinds.length], accent);
+    const xf: Xf = { x, y: baseY + cy, z: z + 0.003 };
+    if (!agentId) {
+      place(ctx, new THREE.Mesh(curvedScreenGeo(u0, u1, sh, R), screenMaterial(base)), xf);
+      return;
+    }
     const mat = new THREE.MeshBasicMaterial({ map: base.clone(), toneMapped: false });
     const screen: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial> = new THREE.Mesh(curvedScreenGeo(u0, u1, sh, R), mat);
     screen.name = `monitor:${agentId}`;
-    place(ctx, screen, { x, y: baseY + cy, z: z + 0.003 });
+    place(ctx, screen, xf);
     ctx.registerMonitor(agentId, screen);
   });
 }
@@ -618,10 +645,11 @@ function deskChair(k: Kit): void {
   rb(b, 0.38, 0.33, 0.02, 0.01, shade(fabric, -0.3), { y: seatY + 0.3, z: -0.256, rx: -0.1 });
 }
 
+/** Cadeira executiva de couro: cor do spec (suítes: preta ou marrom); sem cor, pela variante. */
 function execChair(k: Kit): void {
   const { b } = k;
   const seatY = FURNITURE_SIZES.execChair.seat ?? SEAT_Y;
-  const leather = k.v % 2 === 0 ? '#34372F' : C.walnut;
+  const leather = k.tinted ? k.accent : k.v % 2 === 0 ? '#34372F' : C.walnut;
   const seam = shade(leather, -0.28);
   for (let i = 0; i < 5; i++) {
     b.push({ ry: (i / 5) * Math.PI * 2 + 0.31 }, () => {
@@ -716,11 +744,12 @@ function ceoDesk(k: Kit): void {
     b.box(0.12, 0.012, 0.016, C.gold, { x: px, y: gy + 0.1, z: pFront + 0.008 });
   }
 
-  if (spec.agentId === CEO_ID) {
-    // Setup do CEO: ultrawide curvo, Mac mini, teclado prata/preto e mouse preto.
+  if (spec.agentId === CEO_ID || spec.variant === EXEC_SETUP_VARIANT) {
+    // Setup da Diretoria (CEO e suíte do supervisor): ultrawide curvo, Mac mini, teclado prata/preto
+    // e mouse preto. A tela é do dono da mesa (liga/desliga com ele).
     b.box(0.92, 0.004, 0.4, '#22352A', { x: 0.04, y: h + 0.002, z: d / 2 - 0.25 });
     ceoKeyboardMouse(b, -0.1, h + 0.004, d / 2 - 0.235, 0.26);
-    addUltrawide(k, 0, h, -d / 2 + 0.22, CEO_ID, safeHex(spec.color, C.sage));
+    addUltrawide(k, 0, h, -d / 2 + 0.22, spec.agentId, safeHex(spec.color, C.sage));
     macMini(b, w / 2 - 0.25, h, -0.07, 0.12);
     tableLamp(k, -w / 2 + 0.2, h, -d / 2 + 0.2);
     sprig(b, r, -w / 2 + 0.17, h, d / 2 - 0.2, 1.05, pick(POTS, k.v + 1));
@@ -2872,6 +2901,466 @@ function planter(k: Kit): void {
   }
 }
 
+// ─── heliponto ───────────────────────────────────────────────────────────────
+// Helicóptero executivo bimotor (arte própria, sem marcas de fabricante nem matrícula): preto
+// brilhante, vidros fumê, fenestron na cauda, esquis e rotor de 5 pás parado. Só o Δ ouro da
+// Thribus na deriva. Referencial: nariz para +Z, origem no meio do comprimento, no piso.
+
+const HALF_PI = Math.PI / 2;
+const HELI_PAINT = '#111315';
+const HELI_SEAM = '#2C3034';
+const HELI_METAL = '#2B2D30';
+const HELI_SKID = '#1E2022';
+const HELI_YELLOW = '#E3B23C';
+const SIGNAL_GREEN = '#47E07B';
+const SIGNAL_RED = '#FF3B30';
+const SIGNAL_WHITE = '#FFF4DC';
+
+/** Seção do casco: [z, meia largura, base, topo, expoente da superelipse (2 = elipse, maior = mais quadrada)]. */
+type HullStation = readonly [number, number, number, number, number];
+
+interface HullSec {
+  hw: number;
+  yc: number;
+  hh: number;
+  n: number;
+}
+
+type Hull = (z: number) => HullSec;
+
+/** Fuselagem + cone de cauda, do fim do cone (dentro do fenestron) à ponta do nariz. */
+const HELI_BODY: readonly HullStation[] = [
+  [-5.22, 0.16, 2.14, 2.48, 2.0],
+  [-4.4, 0.19, 2.1, 2.49, 2.0],
+  [-3.4, 0.23, 2.05, 2.5, 2.1],
+  [-2.5, 0.29, 1.98, 2.52, 2.2],
+  [-1.9, 0.42, 1.74, 2.55, 2.4],
+  [-1.3, 0.62, 1.34, 2.6, 2.7],
+  [-0.6, 0.85, 0.94, 2.63, 3.0],
+  [0.2, 0.96, 0.72, 2.65, 3.2],
+  [1.2, 0.98, 0.66, 2.66, 3.2],
+  [2.6, 0.98, 0.64, 2.66, 3.2],
+  [3.8, 0.97, 0.64, 2.62, 3.0],
+  [4.6, 0.93, 0.66, 2.52, 2.8],
+  [5.3, 0.84, 0.72, 2.3, 2.6],
+  [5.8, 0.66, 0.82, 2.0, 2.4],
+  [6.12, 0.4, 0.98, 1.68, 2.2],
+  [6.26, 0.18, 1.12, 1.46, 2.0],
+  [6.3, 0, 1.27, 1.29, 2.0],
+];
+
+/** Carenagem dos motores sobre a cabine (a base fica dentro da fuselagem). */
+const HELI_COWL: readonly HullStation[] = [
+  [-3.1, 0.02, 2.4, 2.46, 2.0],
+  [-2.8, 0.16, 2.4, 2.6, 2.2],
+  [-2.2, 0.3, 2.41, 2.76, 2.4],
+  [-1.5, 0.48, 2.42, 2.93, 2.6],
+  [-0.7, 0.64, 2.44, 3.04, 2.8],
+  [0.3, 0.7, 2.46, 3.1, 3.0],
+  [1.4, 0.7, 2.48, 3.1, 3.0],
+  [2.0, 0.55, 2.5, 2.98, 2.8],
+  [2.4, 0.3, 2.53, 2.74, 2.4],
+  [2.55, 0.02, 2.58, 2.62, 2.0],
+];
+
+/** Carenagem do rotor de cauda (fenestron) em perfil (z, y), com o furo do rotor. */
+const HELI_SHROUD: readonly (readonly [number, number])[] = [
+  [-5.12, 2.1],
+  [-5.2, 1.86],
+  [-5.38, 1.68],
+  [-5.62, 1.58],
+  [-5.9, 1.57],
+  [-6.16, 1.65],
+  [-6.36, 1.84],
+  [-6.44, 2.1],
+  [-6.44, 2.42],
+  [-6.36, 2.7],
+  [-6.14, 2.88],
+  [-5.86, 2.95],
+  [-5.56, 2.92],
+  [-5.32, 2.78],
+  [-5.14, 2.56],
+];
+const HELI_FAN = { z: -5.78, y: 2.24, r: 0.45 } as const;
+/** Deriva vertical acima do fenestron (perfil z, y), mais fina que a carenagem. */
+const HELI_FIN: readonly (readonly [number, number])[] = [
+  [-5.46, 2.82],
+  [-5.72, 3.12],
+  [-5.94, 3.5],
+  [-6.12, 3.88],
+  [-6.4, 3.9],
+  [-6.46, 3.56],
+  [-6.44, 3.06],
+  [-6.38, 2.66],
+  [-6.0, 2.8],
+];
+const HELI_FIN_T = 0.2;
+/** Placa vertical da ponta do estabilizador (perfil z, y). */
+const HELI_ENDPLATE: readonly (readonly [number, number])[] = [
+  [-4.32, 2.14],
+  [-4.4, 2.55],
+  [-4.55, 2.7],
+  [-4.86, 2.7],
+  [-4.84, 2.2],
+  [-4.7, 2.06],
+];
+
+function spow(v: number, e: number): number {
+  return Math.sign(v) * Math.pow(Math.abs(v), e);
+}
+
+/**
+ * Casco liso a partir das estações: cada medida é interpolada em z por Hermite cúbico (tangentes
+ * por diferença finita), presa entre as duas estações vizinhas para não inchar entre elas.
+ */
+function makeHull(stations: readonly HullStation[]): Hull {
+  const st = [...stations].sort((a, b) => a[0] - b[0]);
+  const zs = st.map((x) => x[0]);
+  const cols = [1, 2, 3, 4].map((i) => st.map((x) => x[i]));
+  const n = zs.length;
+  const tan = (ps: number[], i: number): number => {
+    const a = Math.max(0, i - 1);
+    const b = Math.min(n - 1, i + 1);
+    return (ps[b] - ps[a]) / (zs[b] - zs[a]);
+  };
+  const at = (ps: number[], z: number): number => {
+    if (z <= zs[0]) return ps[0];
+    if (z >= zs[n - 1]) return ps[n - 1];
+    let k = 0;
+    while (k < n - 2 && z > zs[k + 1]) k++;
+    const h = zs[k + 1] - zs[k];
+    const t = (z - zs[k]) / h;
+    const t2 = t * t;
+    const t3 = t2 * t;
+    const p0 = ps[k];
+    const p1 = ps[k + 1];
+    const v = (2 * t3 - 3 * t2 + 1) * p0 + (t3 - 2 * t2 + t) * h * tan(ps, k) + (-2 * t3 + 3 * t2) * p1 + (t3 - t2) * h * tan(ps, k + 1);
+    return Math.min(Math.max(p0, p1), Math.max(Math.min(p0, p1), v));
+  };
+  return (z) => {
+    const bot = at(cols[1], z);
+    const top = at(cols[2], z);
+    return { hw: at(cols[0], z), yc: (bot + top) / 2, hh: (top - bot) / 2, n: at(cols[3], z) };
+  };
+}
+
+/** Ponto (x, y) da seção no ângulo θ (0 = topo, π/2 = lado +X), `off` metros para fora. */
+function hullPoint(s: HullSec, theta: number, off: number): [number, number] {
+  const e = 2 / s.n;
+  return [(s.hw + off) * spow(Math.sin(theta), e), s.yc + (s.hh + off) * spow(Math.cos(theta), e)];
+}
+
+/** θ do lado +X em que a seção (com `off`) passa na altura y (fora da seção: topo ou base). */
+function thetaAtY(s: HullSec, y: number, off = 0): number {
+  const c = Math.max(-1, Math.min(1, (y - s.yc) / (s.hh + off)));
+  return Math.acos(spow(c, s.n / 2));
+}
+
+/**
+ * Malha sobre o casco: z de zA (frente) a zB (trás), θ de range(z)[0] a range(z)[1], `off` para fora.
+ * `mirror` = lado -X (x espelhado, ordem dos vértices invertida). `closed` = volta inteira: as
+ * normais da costura são unificadas.
+ */
+function hullGrid(
+  hull: Hull,
+  zA: number,
+  zB: number,
+  nz: number,
+  nt: number,
+  range: (z: number) => readonly [number, number],
+  off: number,
+  mirror = false,
+  closed = false,
+): THREE.BufferGeometry {
+  const pos: number[] = [];
+  for (let i = 0; i <= nz; i++) {
+    const z = zA + ((zB - zA) * i) / nz;
+    const s = hull(z);
+    const [a, b] = range(z);
+    for (let j = 0; j <= nt; j++) {
+      const [x, y] = hullPoint(s, a + ((b - a) * j) / nt, off);
+      pos.push(mirror ? -x : x, y, z);
+    }
+  }
+  const row = nt + 1;
+  const idx: number[] = [];
+  for (let i = 0; i < nz; i++) {
+    for (let j = 0; j < nt; j++) {
+      const a = i * row + j;
+      const c = a + 1;
+      const b = a + row;
+      const d = b + 1;
+      if (mirror) idx.push(a, b, c, c, b, d);
+      else idx.push(a, c, b, c, d, b);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  if (closed) {
+    const nrm = g.getAttribute('normal') as THREE.BufferAttribute;
+    const v = new THREE.Vector3();
+    for (let i = 0; i <= nz; i++) {
+      const p = i * row;
+      const q = p + nt;
+      v.set(nrm.getX(p) + nrm.getX(q), nrm.getY(p) + nrm.getY(q), nrm.getZ(p) + nrm.getZ(q));
+      if (v.lengthSq() < 1e-12) continue;
+      v.normalize();
+      nrm.setXYZ(p, v.x, v.y, v.z);
+      nrm.setXYZ(q, v.x, v.y, v.z);
+    }
+  }
+  return g;
+}
+
+/** Adiciona uma geometria gerada aqui ao builder e a descarta. */
+function addOnce(b: GeoBuilder, geo: THREE.BufferGeometry, color: string, xf?: Xf, grad = 0.1): void {
+  b.add(geo, color, xf, { grad });
+  geo.dispose();
+}
+
+/** Como profileSlab, com um furo redondo (centro z, y). */
+function holedSlab(pts: readonly (readonly [number, number])[], cz: number, cy: number, r: number, thickness: number): THREE.BufferGeometry {
+  const shape = new THREE.Shape(pts.map(([z, y]) => new THREE.Vector2(z, y)));
+  const hole = new THREE.Path();
+  hole.absarc(cz, cy, r, 0, Math.PI * 2, true);
+  shape.holes.push(hole);
+  const g = new THREE.ExtrudeGeometry(shape, { depth: thickness, bevelEnabled: false, curveSegments: 28 });
+  g.rotateY(-Math.PI / 2);
+  g.translate(thickness / 2, 0, 0);
+  return g;
+}
+
+function helicopter(k: Kit): void {
+  const { b, ctx } = k;
+  const e = extras(ctx.mats);
+  const paint = new GeoBuilder();
+  const glass = new GeoBuilder();
+  const body = makeHull(HELI_BODY);
+  const cowl = makeHull(HELI_COWL);
+  const around = (): readonly [number, number] => [Math.PI, Math.PI * 3];
+  const both = (fn: (mirror: boolean, sx: 1 | -1) => void): void => {
+    fn(false, 1);
+    fn(true, -1);
+  };
+  /** Faixa do casco entre duas alturas (funções de z), lado +X; `off` para fora. */
+  const band = (yTop: (z: number) => number, yBot: (z: number) => number, off: number) => (z: number): readonly [number, number] => {
+    const sec = body(z);
+    return [thetaAtY(sec, yTop(z), off), thetaAtY(sec, yBot(z), off)];
+  };
+  const GLASS_OFF = 0.012;
+  const SEAM_OFF = 0.004;
+
+  // Fuselagem e cone de cauda numa peça só (costura embaixo, no meio da barriga) + carenagem dos motores.
+  addOnce(paint, hullGrid(body, 6.3, -5.22, 96, 36, around, 0, false, true), HELI_PAINT, undefined, 0.12);
+  addOnce(paint, hullGrid(cowl, 2.55, -3.1, 40, 28, around, 0, false, true), HELI_PAINT, undefined, 0.06);
+
+  // Para-brisa em duas metades (montante no meio) envolvendo o nariz, janelas do queixo, da porta
+  // da cabine de comando, da porta corrediça da cabine e a traseira — dos dois lados.
+  both((m) => {
+    addOnce(glass, hullGrid(body, 6.02, 4.42, 16, 10, (z) => [0.05, thetaAtY(body(z), 1.62, GLASS_OFF)], GLASS_OFF, m), HELI_PAINT);
+    const pane = (z0: number, z1: number, y0: number, y1: number, nz: number) =>
+      addOnce(glass, hullGrid(body, z1, z0, nz, 6, band(() => y1, () => y0, GLASS_OFF), GLASS_OFF, m), HELI_PAINT);
+    pane(5.05, 5.85, 1.02, 1.48, 8);
+    pane(3.3, 4.28, 1.3, 2.3, 8);
+    pane(0.8, 2.95, 1.32, 2.3, 12);
+    pane(-0.4, 0.42, 1.42, 2.22, 8);
+  });
+
+  // Recortes das portas (traço grafite), filete ouro que sobe para o cone de cauda e maçanetas.
+  const cheat = (z: number): number => (z >= 0.2 ? 0.92 : 0.92 + (0.2 - z) * 0.42);
+  both((m, sx) => {
+    for (const z of [4.38, 3.18, 0.66]) {
+      addOnce(paint, hullGrid(body, z + 0.008, z - 0.008, 1, 8, band(() => 2.44, () => 1.0, SEAM_OFF), SEAM_OFF, m), HELI_SEAM, undefined, 0);
+    }
+    addOnce(paint, hullGrid(body, 4.38, 0.66, 24, 1, band(() => 2.455, () => 2.43, SEAM_OFF), SEAM_OFF, m), HELI_SEAM, undefined, 0);
+    addOnce(paint, hullGrid(body, 5.78, -2.0, 64, 1, band((z) => cheat(z) + 0.026, (z) => cheat(z) - 0.026, SEAM_OFF), SEAM_OFF, m), C.gold, undefined, 0);
+    for (const [z, y] of [
+      [3.42, 1.62],
+      [0.95, 1.66],
+    ] as const) {
+      const sec = body(z);
+      const [x] = hullPoint(sec, thetaAtY(sec, y), 0.02);
+      b.box(0.03, 0.035, 0.15, '#C9CCCE', { x: sx * x, y, z });
+    }
+  });
+
+  // Fenestron: carenagem com o furo, deriva com o Δ ouro, ventilador de 10 pás e estatores.
+  addOnce(paint, holedSlab(HELI_SHROUD, HELI_FAN.z, HELI_FAN.y, HELI_FAN.r, 0.36), HELI_PAINT, undefined, 0.08);
+  addOnce(paint, profileSlab(HELI_FIN, HELI_FIN_T), HELI_PAINT, undefined, 0.06);
+  // O Δ fica na face de cada lado da deriva; girado ±90°, o x local do desenho é -z (lado +X) ou z.
+  const logoZ = -6.12;
+  for (const sx of [1, -1] as const) {
+    paint.push({ x: sx * (HELI_FIN_T / 2 + 0.003), ry: sx * HALF_PI }, () => deltaGlyph(paint, -sx * logoZ, 3.28, 0.5, 0.07, 0, C.gold));
+  }
+  const fz = HELI_FAN.z;
+  const fy = HELI_FAN.y;
+  b.cyl(0.11, 0.11, 0.24, HELI_METAL, { y: fy, z: fz, rz: HALF_PI }, 14);
+  b.cyl(0.05, 0.05, 0.25, C.gold, { y: fy, z: fz, rz: HALF_PI }, 12);
+  for (let i = 0; i < 10; i++) {
+    b.push({ y: fy, z: fz, rx: (i / 10) * Math.PI * 2 }, () => b.box(0.04, 0.33, 0.11, '#3A3D40', { x: 0.03, y: 0.11 + 0.165, ry: 0.55 }));
+  }
+  for (let i = 0; i < 4; i++) {
+    b.push({ y: fy, z: fz, rx: 0.4 + (i / 4) * Math.PI * 2 }, () => b.box(0.03, 0.34, 0.05, HELI_METAL, { x: -0.1, y: 0.11 + 0.17 }));
+  }
+  stick(b, [0, 1.62, -5.86], [0, 1.3, -6.14], 0.025, 0.02, HELI_SKID, 6);
+
+  // Estabilizador horizontal com placas verticais nas pontas.
+  rb(paint, 2.5, 0.06, 0.55, 0.025, HELI_PAINT, { y: 2.3, z: -4.58 });
+  for (const sx of [-1, 1]) {
+    const g = profileSlab(HELI_ENDPLATE, 0.04);
+    paint.add(g, HELI_PAINT, { x: sx * 1.26 }, { grad: 0.05 });
+    g.dispose();
+  }
+
+  // Esquis: dois tubos com a ponta da frente curvada e dois tubos em arco até a barriga.
+  const joint = (x: number, y: number, z: number) => b.sphere(0.06, HELI_SKID, { x, y, z }, 10, 6);
+  for (const sx of [-1, 1]) {
+    const x = sx * 1.2;
+    const path: Array<readonly [number, number]> = [
+      [-0.9, 0.075],
+      [3.5, 0.075],
+      [3.84, 0.13],
+      [4.03, 0.28],
+      [4.1, 0.46],
+    ];
+    for (let i = 0; i + 1 < path.length; i++) {
+      stick(b, [x, path[i][1], path[i][0]], [x, path[i + 1][1], path[i + 1][0]], 0.06, 0.06, HELI_SKID, 10);
+      joint(x, path[i][1], path[i][0]);
+    }
+    joint(x, 0.46, 4.1);
+    for (const cz of [0.1, 2.8]) {
+      const arch: Array<readonly [number, number]> = [
+        [x, 0.075],
+        [sx * 1.14, 0.42],
+        [sx * 0.98, 0.62],
+        [sx * 0.6, 0.72],
+      ];
+      for (let i = 0; i + 1 < arch.length; i++) stick(b, [arch[i][0], arch[i][1], cz], [arch[i + 1][0], arch[i + 1][1], cz], 0.05, 0.05, HELI_SKID, 8);
+      for (const [ax, ay] of arch.slice(1, 3)) b.sphere(0.05, HELI_SKID, { x: ax, y: ay, z: cz }, 8, 6);
+    }
+  }
+
+  // Entradas de ar e escapamentos dos dois motores, antena no cone de cauda.
+  for (const sx of [-1, 1]) {
+    rb(b, 0.03, 0.18, 0.75, 0.01, '#0B0C0D', { x: sx * 0.7, y: 2.84, z: 1.0 });
+    for (const dz of [-0.2, 0, 0.2]) b.box(0.035, 0.012, 0.16, '#3A3D40', { x: sx * 0.7, y: 2.84, z: 1.0 + dz });
+    stick(b, [sx * 0.4, 2.92, -1.05], [sx * 0.6, 3.04, -1.52], 0.13, 0.12, '#4A4D50', 12);
+    stick(b, [sx * 0.42, 2.93, -1.1], [sx * 0.615, 3.05, -1.545], 0.095, 0.09, '#0C0C0C', 10);
+  }
+  b.box(0.02, 0.16, 0.14, HELI_METAL, { y: 2.57, z: -3.4, rx: -0.3 });
+
+  // Mastro, cubo e rotor principal de 5 pás parado (leve caimento), pontas ouro.
+  const mz = 0.9;
+  const hubY = 3.44;
+  b.cyl(0.12, 0.15, 0.42, HELI_METAL, { y: 3.2, z: mz }, 14);
+  b.cyl(0.32, 0.32, 0.12, HELI_METAL, { y: hubY, z: mz }, 20);
+  b.cyl(0.2, 0.28, 0.1, '#1D1F21', { y: hubY + 0.11, z: mz }, 20);
+  b.cyl(0.07, 0.07, 0.02, C.gold, { y: hubY + 0.17, z: mz }, 14);
+  const root = 0.32;
+  const tip = 5.5;
+  const gold = 0.35;
+  for (let i = 0; i < 5; i++) {
+    b.push({ y: hubY, z: mz, ry: Math.PI / 5 + (i * Math.PI * 2) / 5 }, () => {
+      b.push({ rx: 0.035 }, () => {
+        b.box(0.15, 0.09, 0.5, HELI_METAL, { z: 0.45 });
+        b.box(0.3, 0.04, tip - root - gold, '#24272A', { z: root + (tip - root - gold) / 2 });
+        b.box(0.3, 0.041, gold, C.gold, { z: tip - gold / 2 });
+      });
+    });
+  }
+
+  const paintGeo = paint.build();
+  if (paintGeo) {
+    const mesh = place(ctx, new THREE.Mesh(paintGeo, e.heliPaint), {}, true);
+    mesh.name = 'heli-body';
+    mesh.castShadow = true;
+  }
+  const glassGeo = glass.build();
+  if (glassGeo) place(ctx, new THREE.Mesh(glassGeo, e.heliGlass), {}).name = 'heli-glass';
+  // Luzes de navegação (verde à direita, vermelha à esquerda, branca na cauda) e anticolisão.
+  glowMesh(ctx, e.signal, SIGNAL_MESH, (g) => {
+    g.sphere(0.035, SIGNAL_GREEN, { x: 1.29, y: 2.6, z: -4.75 }, 8, 6);
+    g.sphere(0.035, SIGNAL_RED, { x: -1.29, y: 2.6, z: -4.75 }, 8, 6);
+    g.sphere(0.03, SIGNAL_WHITE, { y: 2.05, z: -6.46 }, 8, 6);
+    g.sphere(0.035, SIGNAL_RED, { y: 3.9, z: -6.27 }, 8, 6);
+    g.sphere(0.04, SIGNAL_RED, { y: 0.66, z: 1.6 }, 8, 6);
+  });
+}
+
+/**
+ * Placa de pouso (size = quadrado): asfalto escuro, borda branca, círculo amarelo-ouro, H branco
+ * grande alinhado com o helicóptero e luzes no perímetro (verdes; brancas nos cantos).
+ */
+function helipadMarking(k: Kit): void {
+  const { b, w, d, ctx } = k;
+  const flat = { grad: 0 };
+  const slab = 0.012;
+  const y = slab + 0.0015;
+  b.box(w, slab, d, '#2F3133', { y: slab / 2 }, flat);
+  const edge = 0.35;
+  const line = 0.22;
+  for (const sz of [-1, 1]) b.box(w - 2 * edge, 0.003, line, C.white, { y, z: sz * (d / 2 - edge - line / 2) }, flat);
+  for (const sx of [-1, 1]) b.box(line, 0.003, d - 2 * edge - 2 * line, C.white, { x: sx * (w / 2 - edge - line / 2), y }, flat);
+  const R = Math.min(w, d) * 0.36;
+  const ring = new THREE.RingGeometry(R - 0.45, R, 72, 1);
+  ring.rotateX(-Math.PI / 2);
+  addOnce(b, ring, HELI_YELLOW, { y }, 0);
+  // H largo o bastante para as pernas aparecerem dos lados da fuselagem (fora dos esquis).
+  const hh = Math.min(4.8, R * 1.0);
+  const hw = hh * 0.75;
+  const stroke = hh * 0.12;
+  for (const sx of [-1, 1]) b.box(stroke, 0.003, hh, C.white, { x: sx * (hw / 2 - stroke / 2), y }, flat);
+  b.box(hw - 2 * stroke + 0.004, 0.003, stroke, C.white, { y }, flat);
+
+  // Luzes do perímetro, a cada ~2,1 m.
+  const inset = 0.15;
+  const ex = w / 2 - inset;
+  const ez = d / 2 - inset;
+  const nx = Math.max(2, Math.round((2 * ex) / 2.1));
+  const nzl = Math.max(2, Math.round((2 * ez) / 2.1));
+  const lights: Array<[number, number, boolean]> = [];
+  for (let i = 0; i <= nx; i++) {
+    const x = -ex + (2 * ex * i) / nx;
+    const corner = i === 0 || i === nx;
+    lights.push([x, -ez, corner], [x, ez, corner]);
+  }
+  for (let i = 1; i < nzl; i++) {
+    const z = -ez + (2 * ez * i) / nzl;
+    lights.push([-ex, z, false], [ex, z, false]);
+  }
+  for (const [x, z] of lights) b.cyl(0.075, 0.085, 0.03, C.charcoal, { x, y: slab + 0.015, z }, 10);
+  glowMesh(ctx, extras(ctx.mats).signal, SIGNAL_MESH, (g) => {
+    for (const [x, z, corner] of lights) g.sphere(0.055, corner ? SIGNAL_WHITE : SIGNAL_GREEN, { x, y: slab + 0.03, z, sy: 0.6 }, 10, 5);
+  });
+}
+
+/** Biruta: mastro grafite, aro e biruta listrada (amarelo-ouro e branco) soprando para +Z, luz no topo. */
+function windsock(k: Kit): void {
+  const { b, h, ctx } = k;
+  const top = h - 0.12;
+  b.cyl(0.15, 0.17, 0.05, C.charcoal, { y: 0.025 }, 14);
+  b.cyl(0.032, 0.048, top, C.charcoal, { y: top / 2 }, 10);
+  b.cyl(0.045, 0.045, 0.1, C.gold, { y: top - 0.05 }, 10);
+  b.cyl(0.02, 0.025, 0.06, C.charcoal, { y: top + 0.03 }, 8);
+  const mouth = 0.17;
+  const end = 0.07;
+  const len = 1.5;
+  const segs = 5;
+  b.push({ y: top - 0.14, rx: 0.28 }, () => {
+    stick(b, [0, 0, 0], [0, 0, 0.1], 0.014, 0.014, C.charcoal, 6);
+    b.torus(mouth, 0.014, C.gold, { z: 0.1 }, Math.PI * 2, 6, 24);
+    for (let i = 0; i < segs; i++) {
+      const r0 = mouth - ((mouth - end) * i) / segs;
+      const r1 = mouth - ((mouth - end) * (i + 1)) / segs;
+      const sl = len / segs;
+      b.cyl(r1, r0, sl, i % 2 === 0 ? HELI_YELLOW : C.white, { z: 0.1 + sl * (i + 0.5), rx: HALF_PI }, 16);
+    }
+  });
+  glowMesh(ctx, extras(ctx.mats).signal, SIGNAL_MESH, (g) => g.sphere(0.04, SIGNAL_RED, { y: h - 0.04 }, 8, 6));
+}
+
 // ─── despacho ────────────────────────────────────────────────────────────────
 
 const BUILDERS: Record<FurnitureType, (k: Kit) => void> = {
@@ -2941,6 +3430,9 @@ const BUILDERS: Record<FurnitureType, (k: Kit) => void> = {
   barCounter,
   parasol,
   planter,
+  helicopter,
+  helipadMarking,
+  windsock,
 };
 
 /** Constrói um móvel no referencial local do contexto (ver FurnitureContext). */

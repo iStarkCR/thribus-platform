@@ -11,7 +11,8 @@
  * - 1º andar (1): mesmas faixas e corredor; a Diretoria do CEO ('ceo') logo acima da suíte do
  *   supervisor, estúdio e auditório no fim das faixas (perto da escada), até duas salas de
  *   convivência por faixa na sobra; na coluna leste o vão da escada, o patamar e o lounge.
- * - Laje (2): deque com guarda-corpo sobre a coluna leste e a casinha da escada.
+ * - Laje (2): deque com guarda-corpo sobre a coluna leste e a casinha da escada; logo a oeste, o
+ *   heliponto (helicóptero estacionado), ligado ao deque por um portão no guarda-corpo.
  * Escada em U (`plan.stairs`): lance A térreo → 1º andar na pista sul, subindo de oeste para leste;
  * lance B 1º andar → laje na pista norte (junto da parede), subindo de leste para oeste.
  *
@@ -23,7 +24,7 @@
  * interna da parede. Salas, paredes, móveis e spots do térreo omitem `level`; os de cima o trazem,
  * sempre igual ao da sala.
  */
-import { CEO_ID, MEETING_HEAD_GROUP } from './types';
+import { CEO_ID, HELIPAD_ROOM, MEETING_HEAD_GROUP } from './types';
 import type {
   FloorKind,
   FloorPlan,
@@ -45,7 +46,7 @@ import type {
   Vec2,
   WallSpec,
 } from './types';
-import { COUNTER_H, FURNITURE_SIZES, LEVEL_H, SEAT_Y, blockingFootprint } from './furniture-sizes';
+import { COUNTER_H, EXEC_SETUP_VARIANT, FURNITURE_SIZES, LEVEL_H, SEAT_Y, blockingFootprint } from './furniture-sizes';
 
 // ─── Escala ──────────────────────────────────────────────────────────────────
 
@@ -69,6 +70,12 @@ const CEO_ASSIGN_W = 5.5;
 /** Onde a divisória de vidro corta a suíte (m a partir da parede oeste). */
 export const CEO_SPLIT_U = 5.4;
 export const COO_ROOM_MIN_W = 5.0;
+/**
+ * Couro das cadeiras executivas das suítes (Diretoria e supervisor): preto na mesa de reunião
+ * privativa, marrom na mesa (a do dono e as duas de visita na frente dela).
+ */
+export const EXEC_LEATHER_BLACK = '#232523';
+export const EXEC_LEATHER_BROWN = '#6B3D22';
 export const RECEPTION_W = 6.0;
 /** Largura mínima da sala de reunião geral (a de antes: mesa de 3,6 m com 4 cadeiras por lado). */
 export const MEETING_W = 7.0;
@@ -132,6 +139,14 @@ const COMPACT_SECTOR = /jur[ií]dic|governan|legal|contab|compliance/i;
 const DARK_SECTOR = /tecnolog|\btech\b|\bti\b|engenharia|devops|infra/i;
 const DARK_PAINT = '#1A1C1E';
 export const ISLAND_PITCH = 2.1;
+/**
+ * Heliponto na laje (sala `HELIPAD_ROOM`): faixa a oeste do deque com a profundidade toda do
+ * prédio. A placa de pouso (quadrada) fica no centro; o helicóptero estacionado sobre o H.
+ */
+export const HELIPAD_W = 14.0;
+export const HELIPAD_PAD = 13.0;
+/** Portão no guarda-corpo oeste do deque (v a partir da borda norte): passagem deque → heliponto. */
+export const DECK_GATE: readonly [number, number] = [5.6, 8.2];
 export const TERRACE_W = 6.0;
 export const TERRACE_D = 10.0;
 /** Profundidade total do prédio (norte + corredor + sul). */
@@ -559,17 +574,25 @@ interface SuiteOwner {
  * Suíte executiva (Diretoria): mesa com estante, sofá, sala de reunião privativa atrás da
  * divisória de vidro. A mesma receita serve à Diretoria do CEO (1º andar) e à suíte do supervisor
  * (térreo, logo abaixo): muda só o dono da mesa, da placa e da cabeceira da mesa privativa.
+ * Toda cadeira da suíte é executiva: pretas na mesa de reunião privativa, marrons na mesa (o dono
+ * e as duas visitas na frente dela).
  */
 function furnishSuite(b: PlanBuilder, f: Frame, owner: SuiteOwner, desks: Record<string, string>): BandResult {
   // Área da mesa (oeste): mesa no mesmo lugar de sempre, estante atrás, sofá encostado na divisória.
+  // As duas suítes têm a mesma mesa da Diretoria (ultrawide, Mac mini, teclado e mouse pretos).
   const uc = f.uMin + 1.9;
   const { seatV, deskFrontV } = backDesk(f, 'ceoDesk');
   put(b, f, 'bookshelf', uc, f.vMin + FS.bookshelf.d / 2, 0);
-  const desk = put(b, f, 'ceoDesk', uc, deskFrontV - FS.ceoDesk.d / 2, Math.PI, { agentId: owner.id });
-  put(b, f, 'execChair', uc, seatV, 0, { attachedTo: desk.id });
+  const desk = put(b, f, 'ceoDesk', uc, deskFrontV - FS.ceoDesk.d / 2, Math.PI, { agentId: owner.id, variant: EXEC_SETUP_VARIANT });
+  put(b, f, 'execChair', uc, seatV, 0, { attachedTo: desk.id, color: EXEC_LEATHER_BROWN });
   const spot = seatAt(b, f, owner.desk, uc, seatV, 0, FS.execChair.seat, { dir: Math.PI, dist: 0.55 }, { agentId: owner.id, furnitureId: desk.id });
   desks[owner.id] = spot.id;
-  standFacing(b, f, 'visitor', uc, deskFrontV + 0.6, [uc, seatV], { furnitureId: desk.id });
+  // Duas cadeiras executivas de visita na frente da mesa, de frente para o dono.
+  const visitV = deskFrontV + 0.45;
+  for (const du of [-0.5, 0.5]) {
+    const chair = put(b, f, 'execChair', uc + du, visitV, Math.PI, { attachedTo: desk.id, color: EXEC_LEATHER_BROWN });
+    seatAt(b, f, 'visitor', uc + du, visitV, Math.PI, FS.execChair.seat, { dir: 0, dist: 0.6 }, { group: `${f.id}-desk`, furnitureId: chair.id });
+  }
   rugAt(b, f, uc, 2.3, 2.4, 3.0, f.accent);
 
   const split = f.uMin + CEO_SPLIT_U;
@@ -580,7 +603,7 @@ function furnishSuite(b: PlanBuilder, f: Frame, owner: SuiteOwner, desks: Record
   put(b, f, 'floorLamp', split - T_INT / 2 - 0.3, f.vMin + 0.4, 0);
 
   // Sala de reunião privativa (leste): TV na parede norte, mesa no eixo norte-sul,
-  // 3 cadeiras de cada lado e a cadeira executiva do dono na cabeceira, de frente para a TV.
+  // 3 cadeiras executivas pretas de cada lado e a do dono na cabeceira, de frente para a TV.
   const mu = (split + T_INT / 2 + f.uMax) / 2;
   const tl = 2.8;
   const tw = 1.1;
@@ -594,12 +617,12 @@ function furnishSuite(b: PlanBuilder, f: Frame, owner: SuiteOwner, desks: Record
     for (const side of [-1, 1] as const) {
       const r = side < 0 ? HALF_PI : -HALF_PI;
       const cu = mu + side * (tw / 2 + 0.38);
-      const chair = put(b, f, 'meetingChair', cu, tvC + dv, r, { color: C.sage, attachedTo: table.id });
-      seatAt(b, f, 'visitor', cu, tvC + dv, r, FS.meetingChair.seat, { dir: r + Math.PI, dist: 0.55 }, { group, furnitureId: chair.id });
+      const chair = put(b, f, 'execChair', cu, tvC + dv, r, { color: EXEC_LEATHER_BLACK, attachedTo: table.id });
+      seatAt(b, f, 'visitor', cu, tvC + dv, r, FS.execChair.seat, { dir: r + Math.PI, dist: 0.55 }, { group, furnitureId: chair.id });
     }
   }
   const headV = tv0 + tl + 0.5;
-  const head = put(b, f, 'execChair', mu, headV, Math.PI, { attachedTo: table.id });
+  const head = put(b, f, 'execChair', mu, headV, Math.PI, { color: EXEC_LEATHER_BLACK, attachedTo: table.id });
   seatAt(b, f, 'visitor', mu, headV, Math.PI, FS.execChair.seat, { dir: 0, dist: 0.6 }, { group, agentId: owner.id, furnitureId: head.id });
   put(b, f, 'cabinet', f.uMax - FS.cabinet.d / 2 - 0.05, tvC, -HALF_PI);
   put(b, f, 'plantLarge', f.uMax - 0.45, f.vMin + 0.45, 0);
@@ -1218,8 +1241,9 @@ function furnishLoungeUpper(b: PlanBuilder, f: Frame, top: number): void {
 
 /**
  * Deque da laje (frame da coluna leste, sem paredes). Casinha da escada com a frente (porta) para
- * oeste, rente à ponta de cima do lance B; guarda-corpo em todo o perímetro; bar perto da casinha,
- * dois conjuntos de sofás, guarda-sol com mesa, floreiras e luzes de chão.
+ * oeste, rente à ponta de cima do lance B; guarda-corpo em todo o perímetro, com um portão (vão) na
+ * divisa oeste para o heliponto; bar perto da casinha, dois conjuntos de sofás, guarda-sol com mesa,
+ * floreiras e luzes de chão.
  */
 function furnishRooftop(b: PlanBuilder, f: Frame): void {
   const W = f.rect.w;
@@ -1230,15 +1254,18 @@ function furnishRooftop(b: PlanBuilder, f: Frame): void {
   const houseD = FS.stairHouse.w;
   put(b, f, 'stairHouse', (houseU0 + houseU1) / 2, houseD / 2, -HALF_PI);
 
-  // Guarda-corpo (frente para dentro do deque): bordas do prédio e divisa com o resto da laje.
+  // Guarda-corpo (frente para dentro do deque): bordas do prédio e divisa com o heliponto, aberta
+  // no portão (DECK_GATE). O trecho sul da divisa vai por último: os ids dos outros não mudam.
   const rail = (u: number, v: number, len: number, r: number): void => {
     if (len > 0.3) put(b, f, 'railing', u, v, r, { size: { w: r4(len), d: t, h: FS.railing.h } });
   };
-  rail(t / 2, D / 2, D, HALF_PI);
+  const [g0, g1] = DECK_GATE;
+  rail(t / 2, g0 / 2, g0, HALF_PI);
   rail(W - t / 2, D / 2, D, -HALF_PI);
   rail((t + houseU0) / 2, t / 2, houseU0 - t, 0);
   rail((houseU1 + W - t) / 2, t / 2, W - t - houseU1, 0);
   rail(W / 2, D - t / 2, W - 2 * t, Math.PI);
+  rail(t / 2, (g1 + D) / 2, D - g1, HALF_PI);
 
   // Bar: clientes em pé ao sul do balcão, banquetas nas pontas.
   const barU = (houseU0 + houseU1) / 2;
@@ -1317,6 +1344,29 @@ function furnishRooftop(b: PlanBuilder, f: Frame): void {
   ] as const) {
     put(b, f, 'groundLight', u, v, 0);
   }
+}
+
+/**
+ * Heliponto (frame da sala: u a partir da borda oeste, v da borda norte). Guarda-corpo só nas bordas
+ * do prédio (norte e sul): a leste fica o deque (portão no guarda-corpo dele), a oeste o resto da laje
+ * (luzes de chão marcam a divisa). Placa de pouso no centro com o helicóptero estacionado sobre o H
+ * (nariz para o sul, de frente para a câmera padrão), biruta no canto noroeste e um par de conversa
+ * em pé ao lado da cabine, entre o helicóptero e o portão.
+ */
+function furnishHelipad(b: PlanBuilder, f: Frame): void {
+  const W = f.rect.w;
+  const D = f.rect.d;
+  const t = FS.railing.d;
+  put(b, f, 'railing', W / 2, t / 2, 0, { size: { w: W, d: t, h: FS.railing.h } });
+  put(b, f, 'railing', W / 2, D - t / 2, Math.PI, { size: { w: W, d: t, h: FS.railing.h } });
+  const cu = W / 2;
+  const cv = D / 2;
+  put(b, f, 'helipadMarking', cu, cv, 0, { size: { w: HELIPAD_PAD, d: HELIPAD_PAD, h: FS.helipadMarking.h } });
+  put(b, f, 'helicopter', cu, cv, 0);
+  put(b, f, 'windsock', 0.7, 1.0, HALF_PI);
+  for (const v of [2.6, cv, D - 2.6]) put(b, f, 'groundLight', 0.3, v, 0);
+  standAt(b, f, 'standTalk', cu + 3.0, cv + 1.4, HALF_PI, { group: 'talk-heli' });
+  standAt(b, f, 'standTalk', cu + 4.0, cv + 1.4, -HALF_PI, { group: 'talk-heli' });
 }
 
 interface Slot {
@@ -2248,11 +2298,22 @@ export function buildFloorPlan(input: OfficeInput): FloorPlan {
   walls.push(...first.list);
   storeyWindows(first, 1, upperN.corr, upperS.corr, true, upperInner);
 
-  // ── Laje: deque sobre a coluna leste (o resto da laje não é andável) ──
+  // ── Laje: deque sobre a coluna leste e heliponto logo a oeste (o resto da laje não é andável) ──
   b.level = 2;
   const rooftop: RoomSpec = { id: 'rooftop', kind: 'rooftop', label: 'Terraço da laje', rect: { x: xL, z: zN, w: LOUNGE_W, d: D }, floor: 'deck', accent: C.sageBright, outdoor: true, level: 2 };
-  rooms.push(rooftop);
+  const helipad: RoomSpec = {
+    id: HELIPAD_ROOM,
+    kind: 'rooftop',
+    label: 'Heliponto',
+    rect: { x: r4(xL - HELIPAD_W), z: zN, w: HELIPAD_W, d: D },
+    floor: 'concrete',
+    accent: C.gold,
+    outdoor: true,
+    level: 2,
+  };
+  rooms.push(rooftop, helipad);
   furnishRooftop(b, { ...columnFrame(rooftop, 0, 0, D), uMax: LOUNGE_W });
+  furnishHelipad(b, { id: helipad.id, rect: helipad.rect, forward: true, uMin: 0, uMax: HELIPAD_W, vMin: 0, vMax: D, accent: helipad.accent });
   b.level = 0;
 
   // ── Spots: aproximação andável (entre móveis e paredes do próprio andar) ──

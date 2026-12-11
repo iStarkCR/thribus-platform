@@ -1,12 +1,13 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import type { FurnitureContext, TextureKit } from './contracts';
-import { buildFurniture } from './furniture';
-import { FURNITURE_SIZES, TV_TOP_MAX, isVideoWall, tvMount } from './furniture-sizes';
+import { SIGNAL_MESH, buildFurniture, setSignalNight } from './furniture';
+import { EXEC_SETUP_VARIANT, FURNITURE_SIZES, TV_TOP_MAX, blockingFootprint, isVideoWall, tvMount } from './furniture-sizes';
 import { GeoBuilder } from './geo';
 import { C } from './palette';
 import type { Materials } from './palette';
 import type { FurnitureSpec, FurnitureType } from './types';
+import { CEO_ID } from './types';
 
 /** Texturas e materiais falsos (sem canvas): uma textura por (método, argumentos). */
 function fakeContext(): { ctx: FurnitureContext; added: THREE.Object3D[]; logo: THREE.Texture } {
@@ -118,7 +119,8 @@ function builtBounds(type: FurnitureType, extra: Partial<FurnitureSpec> = {}): {
 describe('móveis dos andares', () => {
   const TOL = 0.05;
   // occupy: fração da largura ocupada (o lance de cima usa só uma pista; a outra é o vão).
-  const cases: Array<{ type: FurnitureType; extra?: Partial<FurnitureSpec>; above: number; occupy?: number }> = [
+  // occupyD: idem na profundidade (a biruta sai do mastro, na origem, para um lado só).
+  const cases: Array<{ type: FurnitureType; extra?: Partial<FurnitureSpec>; above: number; occupy?: number; occupyD?: number }> = [
     { type: 'stairs', extra: { variant: 0 }, above: 1.0 },
     { type: 'stairs', extra: { variant: 1 }, above: 1.0, occupy: 0.45 },
     { type: 'stairs', extra: { variant: 2 }, above: 1.0 },
@@ -132,6 +134,10 @@ describe('móveis dos andares', () => {
     { type: 'planter', extra: { variant: 0 }, above: 0.7 },
     { type: 'planter', extra: { variant: 1 }, above: 0.7 },
     { type: 'planter', extra: { variant: 2 }, above: 0.7 },
+    // Heliponto: o helicóptero não ocupa a largura inteira (é o diâmetro do rotor, com as pás paradas).
+    { type: 'helicopter', above: 0.01, occupy: 0.8 },
+    { type: 'helipadMarking', extra: { size: { w: 13, d: 13, h: 0.08 } }, above: 0.01 },
+    { type: 'windsock', above: 0.01, occupy: 0.5, occupyD: 0.45 },
   ];
 
   for (const c of cases) {
@@ -148,7 +154,7 @@ describe('móveis dos andares', () => {
       expect(box.max.y).toBeLessThanOrEqual(size.h + c.above);
       // Ocupa a medida (não é um cubo genérico de fallback).
       expect(box.max.x - box.min.x).toBeGreaterThan(size.w * (c.occupy ?? 0.85));
-      expect(box.max.z - box.min.z).toBeGreaterThan(size.d * 0.85);
+      expect(box.max.z - box.min.z).toBeGreaterThan(size.d * (c.occupyD ?? 0.85));
     });
   }
 
@@ -287,5 +293,112 @@ describe('TV de parede', () => {
     // A textura é pedida na proporção da tela (o desenho não estica).
     expect(s.tvCalls).toHaveLength(1);
     expect(s.tvCalls[0][1] as number).toBeCloseTo(s.w / s.h, 6);
+  });
+});
+
+describe('suítes executivas', () => {
+  /** Telas registradas pelo móvel (agentId de cada uma). */
+  function monitorsOf(extra: Partial<FurnitureSpec>): string[] {
+    const { ctx } = fakeContext();
+    const owners: string[] = [];
+    ctx.registerMonitor = (agentId) => owners.push(agentId);
+    buildFurniture(spec('s:ceoDesk', 'ceoDesk', extra), ctx);
+    return owners;
+  }
+
+  it('mesa com a variante da Diretoria ganha o ultrawide (duas metades) do próprio dono; as outras seguem iguais', () => {
+    expect(monitorsOf({ agentId: CEO_ID })).toEqual([CEO_ID, CEO_ID]);
+    expect(monitorsOf({ agentId: 'sup', variant: EXEC_SETUP_VARIANT })).toEqual(['sup', 'sup']);
+    expect(monitorsOf({ agentId: 'sup' })).toEqual(['sup']);
+    expect(monitorsOf({ agentId: 'sup', variant: 4 })).toEqual(['sup']);
+    // Sem dono: tela estática, nada registrado.
+    expect(monitorsOf({ variant: EXEC_SETUP_VARIANT })).toEqual([]);
+  });
+
+  it('cadeira executiva usa a cor do spec no couro; sem cor, a variante de sempre', () => {
+    const leatherOf = (extra: Partial<FurnitureSpec>): Set<string> => {
+      const { ctx } = fakeContext();
+      buildFurniture(spec('c', 'execChair', extra), ctx);
+      const col = ctx.b.build()!.getAttribute('color');
+      const out = new Set<string>();
+      const c = new THREE.Color();
+      for (let i = 0; i < col.count; i++) out.add(c.setRGB(col.getX(i), col.getY(i), col.getZ(i)).getHexString());
+      return out;
+    };
+    const has = (set: Set<string>, hex: string): boolean => set.has(new THREE.Color(hex).getHexString());
+    expect(has(leatherOf({ color: '#6B3D22' }), '#6B3D22')).toBe(true);
+    expect(has(leatherOf({ color: '#232523' }), '#232523')).toBe(true);
+    expect(has(leatherOf({ variant: 0 }), '#34372F')).toBe(true);
+    expect(has(leatherOf({ variant: 1 }), C.walnut)).toBe(true);
+  });
+});
+
+describe('heliponto', () => {
+  it('helicóptero: pintura preta brilhante com sombra, vidros fumê, luzes de sinalização e Δ ouro na deriva', () => {
+    const { ctx, added } = fakeContext();
+    buildFurniture(spec('helipad:helicopter-0', 'helicopter'), ctx);
+    const mesh = (name: string) => added.find((o): o is THREE.Mesh => o instanceof THREE.Mesh && o.name === name)!;
+    const body = mesh('heli-body');
+    expect(body.material).toBeInstanceOf(THREE.MeshPhysicalMaterial);
+    expect((body.material as THREE.MeshPhysicalMaterial).clearcoat).toBe(1);
+    expect(body.castShadow).toBe(true);
+    expect(mesh('heli-glass').material).toBeInstanceOf(THREE.MeshStandardMaterial);
+    expect(mesh(SIGNAL_MESH)).toBeDefined();
+    // Ouro (filete e Δ) na pintura; o Δ fica nas duas faces da deriva, acima do fenestron.
+    const pos = body.geometry.getAttribute('position');
+    const col = body.geometry.getAttribute('color');
+    const gold = new THREE.Color(C.gold);
+    let finGold = 0;
+    for (let i = 0; i < pos.count; i++) {
+      const isGold = Math.abs(col.getX(i) - gold.r) < 1e-3 && Math.abs(col.getY(i) - gold.g) < 1e-3 && Math.abs(col.getZ(i) - gold.b) < 1e-3;
+      if (isGold && pos.getZ(i) < -5.6 && pos.getY(i) > 2.9) finGold++;
+    }
+    expect(finGold).toBeGreaterThan(0);
+    // Sem texto nem texturas: nada de matrícula ou marca de terceiros.
+    for (const o of added) expect(((o as THREE.Mesh).material as THREE.MeshStandardMaterial).map ?? null).toBeNull();
+  });
+
+  it('pegada bloqueia só o corpo: fuselagem, esquis e cauda, não o disco do rotor', () => {
+    expect(blockingFootprint('helicopter')).toEqual({ w: 2.6, d: 12.8 });
+    expect(blockingFootprint('windsock')).toEqual({ w: 0.3, d: 0.3 });
+    expect(blockingFootprint('helipadMarking')).toBeUndefined();
+    const { box } = builtBounds('helicopter');
+    // Esquis e fuselagem dentro da pegada na largura; o rotor passa dela.
+    const { ctx, added } = fakeContext();
+    buildFurniture(spec('h', 'helicopter'), ctx);
+    const bodyBox = new THREE.Box3().setFromObject(added.find((o) => o.name === 'heli-body')!);
+    expect(bodyBox.max.x).toBeLessThanOrEqual(1.3 + 1e-6);
+    expect(bodyBox.max.z - bodyBox.min.z).toBeLessThanOrEqual(12.8 + 0.01);
+    expect(box.max.x).toBeGreaterThan(5);
+    expect(box.max.y).toBeGreaterThan(3.5);
+  });
+
+  it('luzes de sinalização: fracas de dia, acesas à noite (material compartilhado)', () => {
+    const { ctx, added } = fakeContext();
+    buildFurniture(spec('p', 'helipadMarking', { size: { w: 13, d: 13, h: 0.08 } }), ctx);
+    const lights = added.find((o): o is THREE.Mesh => o instanceof THREE.Mesh && o.name === SIGNAL_MESH)!;
+    const mat = lights.material as THREE.MeshBasicMaterial;
+    setSignalNight(ctx.mats, 0);
+    const day = mat.color.r;
+    setSignalNight(ctx.mats, 1);
+    expect(mat.color.r).toBeCloseTo(1, 6);
+    expect(day).toBeLessThan(0.6);
+    // Uma malha só para todas as luzes do perímetro (verdes e brancas nos cantos).
+    expect(added.filter((o) => o.name === SIGNAL_MESH)).toHaveLength(1);
+    const colors = new Set<string>();
+    const col = lights.geometry.getAttribute('color');
+    const c = new THREE.Color();
+    for (let i = 0; i < col.count; i++) colors.add(c.setRGB(col.getX(i), col.getY(i), col.getZ(i)).getHexString());
+    expect(colors.size).toBe(2);
+  });
+
+  it('determinístico', () => {
+    for (const type of ['helicopter', 'helipadMarking', 'windsock'] as const) {
+      const a = fakeContext();
+      buildFurniture(spec('x:1', type), a.ctx);
+      const b = fakeContext();
+      buildFurniture(spec('x:1', type), b.ctx);
+      expect(Array.from(a.ctx.b.build()!.getAttribute('position').array)).toEqual(Array.from(b.ctx.b.build()!.getAttribute('position').array));
+    }
   });
 });

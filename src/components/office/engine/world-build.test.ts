@@ -6,10 +6,12 @@
 import * as THREE from 'three';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { TextureKit } from './contracts';
-import { buildFurniture } from './furniture';
+import { SIGNAL_MESH, buildFurniture } from './furniture';
+import { FURNITURE_SIZES } from './furniture-sizes';
 import { buildFloorPlan } from './layout';
 import { createMaterials, type Materials } from './palette';
 import { buildWorld, type LeveledWorld } from './world';
+import { HELIPAD_ROOM } from './types';
 import type { FloorPlan, OfficeAgent, OfficeInput, Rect } from './types';
 
 let savedDocument: unknown;
@@ -124,6 +126,45 @@ describe('buildWorld com andares', () => {
     }
     const sign = levelGroup(2).getObjectByName('roof-sign') as THREE.Mesh | undefined;
     if (sign) expect(inside(deck.rect, sign.position.x, sign.position.z, -0.5)).toBe(false);
+  });
+
+  it('heliponto: placas, condensadoras e pintura do nome fora dele; o nome continua pintado no resto da laje', () => {
+    const roof = levelGroup(2).getObjectByName('roof@2') as THREE.Mesh;
+    const pad = plan.rooms.find((r) => r.id === HELIPAD_ROOM)!;
+    const rp = roof.geometry.getAttribute('position');
+    for (let i = 0; i < rp.count; i++) {
+      if (rp.getY(i) < 0.16) continue;
+      expect(inside(pad.rect, rp.getX(i), rp.getZ(i), 0.3)).toBe(false);
+    }
+    const sign = levelGroup(2).getObjectByName('roof-sign') as THREE.Mesh;
+    expect(sign).toBeTruthy();
+    const { width, height } = (sign.geometry as THREE.PlaneGeometry).parameters;
+    // A pintura (girada para o piso: largura em X, altura em Z) fica inteira a oeste do heliponto.
+    expect(sign.position.x + width / 2).toBeLessThan(pad.rect.x);
+    expect(height).toBeGreaterThan(1);
+  });
+
+  it('heliponto: helicóptero na laje com pintura que projeta sombra; luzes de sinalização acendem à noite', () => {
+    const heli = plan.furniture.find((f) => f.type === 'helicopter')!;
+    const node = levelGroup(2).getObjectByName(`f:${heli.id}`)!;
+    expect(node).toBeTruthy();
+    const body = node.getObjectByName('heli-body') as THREE.Mesh;
+    expect(body.castShadow).toBe(true);
+    const lights: THREE.Mesh[] = [];
+    levelGroup(2).traverse((o) => {
+      if (o.name === SIGNAL_MESH) lights.push(o as THREE.Mesh);
+    });
+    expect(lights.length).toBeGreaterThanOrEqual(3);
+    const mat = lights[0].material as THREE.MeshBasicMaterial;
+    world.setNight(0);
+    const day = mat.color.r;
+    world.setNight(1);
+    expect(mat.color.r).toBeGreaterThan(day);
+    world.setNight(0);
+    // Rótulo da sala fora do helicóptero (borda sul do heliponto).
+    const label = world.roomLabels.find((l) => l.roomId === HELIPAD_ROOM)!;
+    expect(label.text).toBe('Heliponto');
+    expect(label.z).toBeGreaterThan(heli.z + FURNITURE_SIZES.helicopter.d / 2);
   });
 
   it('subir de andar: os de cima descem animados, os de baixo viram casca quando o de cima pousa', () => {

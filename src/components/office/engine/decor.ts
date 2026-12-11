@@ -119,6 +119,9 @@ const LABELS: Record<FurnitureType, string> = {
   barCounter: 'Balcão de bar',
   parasol: 'Guarda-sol',
   planter: 'Floreira',
+  helicopter: 'Helicóptero',
+  helipadMarking: 'Área de pouso',
+  windsock: 'Biruta',
 };
 
 function category(id: CatalogCategory['id'], label: string, types: FurnitureType[]): CatalogCategory {
@@ -181,6 +184,8 @@ const INDOOR_ONLY: ReadonlySet<FurnitureType> = new Set<FurnitureType>([
 const OUTDOOR_ONLY: ReadonlySet<FurnitureType> = new Set<FurnitureType>(['parasol', 'planter', 'barCounter']);
 /** Escada e casinha da escada: a ligação entre os andares depende delas. */
 const STAIR_TYPES: ReadonlySet<FurnitureType> = new Set<FurnitureType>(['stairs', 'stairHouse']);
+/** Heliponto: helicóptero, área de pouso e biruta são fixos (fora do catálogo). */
+const HELIPAD_TYPES: ReadonlySet<FurnitureType> = new Set<FurnitureType>(['helicopter', 'helipadMarking', 'windsock']);
 /** Cadeiras soltas (não bloqueiam a navegação): um móvel bloqueante não pode ficar em cima delas. */
 const CHAIR_TYPES: ReadonlySet<FurnitureType> = new Set<FurnitureType>(['deskChair', 'execChair', 'meetingChair', 'diningChair', 'barStool', 'auditoriumSeat']);
 /** Assentos de descanso: na laje viram lugar da laje (a simulação escolhe a laje por esse tipo). */
@@ -738,6 +743,7 @@ export function decorLock(plan: FloorPlan, spec: FurnitureSpec, nameOf?: (agentI
     return { movable: false, removable: false, reason: 'A escada é fixa' };
   }
   if (spec.type === 'railing') return { movable: false, removable: false, reason: 'O guarda-corpo é fixo' };
+  if (HELIPAD_TYPES.has(spec.type)) return { movable: false, removable: false, reason: 'O heliponto é fixo' };
   // Sem a peça dona (planta antiga/inconsistente) a cadeira vira um móvel comum.
   if (spec.attachedTo && plan.furniture.some((f) => f.id === spec.attachedTo)) {
     return { movable: false, removable: false, reason: spec.type === 'microwave' ? 'Fica em cima da bancada' : 'Acompanha a mesa' };
@@ -779,6 +785,7 @@ export function checkPlacement(plan: FloorPlan, spec: FurnitureSpec, ignore: Rea
   if (room !== 'site' && GARDEN_ONLY.has(spec.type)) return 'Só no jardim';
   if (room !== 'site' && !room.outdoor && OUTDOOR_ONLY.has(spec.type)) return 'Só em área externa';
   if (overVoid(plan, spec, level)) return 'No vão da escada';
+  if (onLandingArea(plan, spec, level)) return 'Na área de pouso do heliponto';
 
   const fp = blockingFootprint(spec.type, spec.size);
   const blocked = fp ? checkFootprint(plan, spec, fp, ignore, room) : null;
@@ -813,6 +820,23 @@ function overVoid(plan: FloorPlan, spec: FurnitureSpec, level: number): boolean 
   const d = fp?.d ?? spec.size?.d ?? base.d;
   const box: Box = { x: spec.x, z: spec.z, hw: w / 2, hd: d / 2, rot: spec.rot };
   return wells.some((r) => penetration(box, rectBox(r.rect)) > OVERLAP_TOL);
+}
+
+/**
+ * Pegada (ou a medida, em quem não bloqueia: tapete, cadeira) sobre a área de pouso do heliponto
+ * do andar: o helicóptero pousa ali, nada do catálogo fica em cima.
+ */
+function onLandingArea(plan: FloorPlan, spec: FurnitureSpec, level: number): boolean {
+  if (HELIPAD_TYPES.has(spec.type)) return false;
+  const pads = plan.furniture.filter((f) => f.type === 'helipadMarking' && levelOf(f) === level);
+  if (pads.length === 0) return false;
+  const base = FURNITURE_SIZES[spec.type];
+  const fp = blockingFootprint(spec.type, spec.size);
+  const box: Box = { x: spec.x, z: spec.z, hw: (fp?.w ?? spec.size?.w ?? base.w) / 2, hd: (fp?.d ?? spec.size?.d ?? base.d) / 2, rot: spec.rot };
+  return pads.some((p) => {
+    const size = p.size ?? FURNITURE_SIZES.helipadMarking;
+    return penetration(box, { x: p.x, z: p.z, hw: size.w / 2, hd: size.d / 2, rot: p.rot }) > OVERLAP_TOL;
+  });
 }
 
 /** Patamares (início/fim de lance) que ficam neste andar. */

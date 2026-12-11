@@ -197,7 +197,11 @@ export type FurnitureType =
   | 'railing'
   | 'barCounter'
   | 'parasol'
-  | 'planter';
+  | 'planter'
+  // Heliponto na laje: helicóptero estacionado, marcação do pouso (asfalto, círculo, H, luzes) e biruta.
+  | 'helicopter'
+  | 'helipadMarking'
+  | 'windsock';
 
 export interface FurnitureSpec {
   id: string;
@@ -481,6 +485,9 @@ export const CEO_ID = '__ceo__';
  * os outros lugares da mesa são do grupo 'meeting'. A simulação ocupa primeiro os mais perto dele.
  */
 export const MEETING_HEAD_GROUP = 'meeting-head';
+
+/** Id da sala do heliponto na laje (kind 'rooftop', ao lado do deque). */
+export const HELIPAD_ROOM = 'helipad';
 
 /** Subconjunto de `Demand` (src/services/demands.ts) usado pelo escritório. */
 export interface DemandLike {

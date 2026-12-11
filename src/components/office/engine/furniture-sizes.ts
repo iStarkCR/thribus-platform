@@ -101,7 +101,20 @@ export const FURNITURE_SIZES: Record<FurnitureType, FurnitureSize> = {
   barCounter: { w: 2.4, d: 0.7, h: 1.05, blocks: true },
   parasol: { w: 2.4, d: 2.4, h: 2.4, blocks: false },
   planter: { w: 1.2, d: 0.5, h: 0.55, blocks: true },
+  // Heliponto. Helicóptero: w = diâmetro do rotor, d = nariz à cauda, h = topo da deriva; a pegada
+  // que bloqueia é só a do corpo (ver blockingFootprint). Marcação: placa de pouso quadrada (size).
+  // Biruta: mastro na origem, a biruta sopra para +Z (d cobre a biruta dos dois lados da origem).
+  helicopter: { w: 11.0, d: 13.0, h: 3.95, blocks: true },
+  helipadMarking: { w: 13.0, d: 13.0, h: 0.08, blocks: false },
+  windsock: { w: 0.6, d: 3.6, h: 3.2, blocks: true },
 };
+
+/**
+ * Variante da mesa executiva (`ceoDesk`) com o setup da Diretoria: ultrawide curvo branco, Mac
+ * mini, teclado e mouse pretos. As duas suítes usam (CEO e supervisor); a mesa com agentId CEO_ID
+ * também ganha o setup mesmo sem a variante.
+ */
+export const EXEC_SETUP_VARIANT = 1;
 
 /** Topo máximo de uma TV de parede: 0,1 m abaixo da parede interna (2,5 m). */
 export const TV_TOP_MAX = 2.4;
@@ -123,10 +136,13 @@ export function tvMount(h: number): number {
   return h > FURNITURE_SIZES.tvScreen.h + 0.1 ? Math.max(0.1, TV_TOP_MAX - h) : base;
 }
 
-/** Pegada que bloqueia a navegação. Árvore bloqueia só o tronco. */
+/** Pegada que bloqueia a navegação. Árvore bloqueia só o tronco; biruta, só o mastro. */
 export function blockingFootprint(type: FurnitureType, size?: { w: number; d: number }): { w: number; d: number } | undefined {
   const s = FURNITURE_SIZES[type];
   if (!s.blocks) return undefined;
   if (type === 'tree') return { w: 0.6, d: 0.6 };
+  // Helicóptero: fuselagem, esquis e cone de cauda (o disco do rotor fica no alto, não bloqueia).
+  if (type === 'helicopter') return { w: 2.6, d: 12.8 };
+  if (type === 'windsock') return { w: 0.3, d: 0.3 };
   return { w: size?.w ?? s.w, d: size?.d ?? s.d };
 }
