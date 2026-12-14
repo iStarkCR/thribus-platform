@@ -300,12 +300,14 @@ export function AgentsPage() {
           <p className="text-[13.5px] text-creme-mute">Nenhum colaborador corresponde a "{search}"</p>
         </div>
       ) : groupBy === 'organograma' ? (
-        // ─── Organograma vivo (Bukowiski → setores → colaboradores) ──────────
+        // ─── Organograma vivo (CEO + Cortex Brain → Bukowiski → setores) ─────
         <OrgChart
           agents={filtered}
           sectors={sectors}
+          demands={demands}
           byAgent={byAgent}
           demandsConfigured={demandsConfigured}
+          ceoName={ceoName}
           onSelectAgent={goToChat}
         />
       ) : groupBy === 'colaborador' ? (

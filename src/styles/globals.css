@@ -404,3 +404,24 @@ html.light .greet-anim {
   100% { transform: scale(0); opacity: 0; }
 }
 .login-implode { opacity: 0; animation: loginImplode 520ms cubic-bezier(.7,0,.3,1) both; box-shadow: 0 0 24px 8px rgb(var(--brand-bright) / 0.6); }
+
+/* ─── Organograma vivo ─────────────────────────────────────────────────────── */
+/* Nó acende quando um pulso chega (--org-fc = cor do pulso). */
+.org-flash { animation: orgFlash 1.25s ease-out; }
+@keyframes orgFlash {
+  0%   { box-shadow: 0 0 0 0 transparent; }
+  22%  { box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--org-fc) 85%, transparent), 0 0 34px -4px color-mix(in srgb, var(--org-fc) 70%, transparent); }
+  100% { box-shadow: 0 0 0 0 transparent, 0 0 0 0 transparent; }
+}
+/* Barrinha correndo na base do colaborador que está executando. */
+.org-busy-bar {
+  background: linear-gradient(90deg, transparent, rgb(var(--gold-bright)), transparent) no-repeat;
+  background-size: 45% 100%;
+  animation: orgBusy 1.5s linear infinite;
+}
+@keyframes orgBusy { 0% { background-position: -120% 0; } 100% { background-position: 220% 0; } }
+.org-coo-halo { animation: orgBreathe 4.8s ease-in-out infinite; }
+@keyframes orgBreathe { 0%, 100% { opacity: .65; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .org-flash, .org-busy-bar, .org-coo-halo { animation: none; }
+}
