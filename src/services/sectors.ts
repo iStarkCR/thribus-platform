@@ -15,6 +15,8 @@ interface SectorRow {
   color: string | null;
   icon: string | null;
   sort_order: number | null;
+  /** Ausente enquanto a migration 20261214_sector_parent não for aplicada. */
+  parent_sector_id?: string | null;
 }
 
 export async function listSectors(workspaceId?: string | null): Promise<Sector[]> {
@@ -32,5 +34,6 @@ export async function listSectors(workspaceId?: string | null): Promise<Sector[]
     color: r.color ?? undefined,
     icon: r.icon ?? undefined,
     sortOrder: r.sort_order ?? 0,
+    parentId: r.parent_sector_id ?? undefined,
   }));
 }

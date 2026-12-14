@@ -692,6 +692,51 @@ com o mesmo custo de desenho.
   nem tapete ou cadeira ("Na área de pouso do heliponto"); nas faixas fora dela vale o de sempre
   (só área externa etc.). Fechar o portão do deque é recusado ("Fecha o caminho da escada").
 
+## Sub-setores, departamento e infra na sala de servidores
+
+Organograma de dez/2026 (workspace interno): Tecnologia virou **Desenvolvimento** (Turing, Atlas)
+com **QA · Testes** dentro (Deming); **Infra & Segurança** (Argos, Heimdall) senta na sala de
+servidores; **Dados & BI** (Codd, Marina); **Comercial** (Estée + um vendedor por produto) com
+**Produto** dentro (Drucker); **Suporte** com o Watson como hub e um suporte por produto (Talki,
+BarberAI, Thribus Platform, Financeiro). Dados: `scripts/sql/organograma-2026-12-setores.sql`.
+
+### Contrato
+
+- `sectors.parent_sector_id` (migration `20261214_sector_parent.sql`): sub-setor de outro, mesmo
+  workspace (FK composta), um nível só; apagar o pai solta o filho. `Sector.parentId` no front e
+  `OfficeSector.parentId` no motor. Sem a coluna aplicada, tudo funciona sem sub-setores.
+
+### Planta (`layout.ts`)
+
+- **Sub-setor:** a sala vem logo a leste da sala do pai, na mesma faixa (pai e filhos contam juntos
+  na distribuição norte/sul). A parede entre as duas é **vidro com porta** a ~0,75 m do corredor
+  (`dividers`, `BandRoom.joinsPrev`); o filho usa o piso e a pintura do pai (parece uma sala só,
+  dividida) e a própria cor de destaque. Cada sala mantém a porta para o corredor e o
+  `roomBySector` próprio. Vira sala comum quando o pai não tem gente, não existe, é o setor do
+  supervisor ou é ele mesmo sub-setor (neto), ou quando `parentId` aponta para si.
+- **Departamento:** setor com sub-setor ganha sala grande, com pelo menos
+  `DEPARTMENT_MIN_SEATS` (8) mesas; as vagas não têm lugar (ninguém senta nelas). Sala com outra
+  colada a leste usa ilhas mesmo com uma pessoa (a sala de uma pessoa só põe poltrona e luminária
+  na parede leste, onde ficaria a porta da divisória).
+- **Desenvolvimento** entra no ambiente escuro da tecnologia (`DARK_SECTOR` com `desenvolv`).
+- **Infra na sala de servidores:** o primeiro setor (pela ordem) com nome de infra/segurança
+  (`NOC_SECTOR`: infra, seguran, sre, devops, servidor) e sem sub-setores não ganha sala: os
+  membros sentam numa ilha no trecho que a sala de servidores ganha a leste
+  (`nocDesksWidth(n)` = ilhas + 1,4 m; só esse trecho entra na distribuição das faixas).
+  Rótulo e placa "Servidores · {setor}", destaque na cor do setor, `roomBySector[setor] = 'noc'`.
+  Telão, console livre (`nocSeat`) e racks continuam na parte de sempre (`NOC_W`).
+
+### Diretoria preta
+
+- `FurnitureSpec.finish = 'black'` (`CEO_SUITE_FINISH`) em todos os móveis da Diretoria do CEO
+  (mesa, cadeiras, estante, sofá, mesa de centro, luminária, mesa de reunião, armário); o couro das
+  cadeiras da mesa vira preto. Tapetes, plantas, TV e placa ficam como estão. A suíte do supervisor
+  não muda.
+- Render: `buildFurniture` liga `GeoBuilder.tint` durante o móvel; `blackFinish` leva madeira,
+  tecido, couro e metal a tons de preto (o claro fica um pouco mais claro, para a peça não virar
+  mancha) e preserva dourado, verdes de planta e cores fortes (livros, objetos). Custo zero: é só
+  a cor por vértice.
+
 ## Pré-visualização local
 
 `office-preview.html` (raiz) + `src/components/office/preview.tsx`: monta o

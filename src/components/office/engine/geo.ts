@@ -52,6 +52,8 @@ export function xfMatrix(xf: Xf | undefined, out = new THREE.Matrix4()): THREE.M
 export class GeoBuilder {
   private parts: THREE.BufferGeometry[] = [];
   private stack: THREE.Matrix4[] = [new THREE.Matrix4()];
+  /** Ajuste de cor aplicado a toda peça adicionada (acabamento do móvel). null = cor como veio. */
+  tint: ((c: THREE.Color) => void) | null = null;
 
   /** Matriz corrente (topo da pilha). */
   get matrix(): THREE.Matrix4 {
@@ -83,6 +85,7 @@ export class GeoBuilder {
     const n = pos.count;
     const colors = new Float32Array(n * 3);
     _c.set(color);
+    if (this.tint) this.tint(_c);
     const grad = opts?.grad ?? 0.1;
     let minY = Infinity;
     let maxY = -Infinity;

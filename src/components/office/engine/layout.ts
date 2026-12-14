@@ -28,6 +28,7 @@ import { CEO_ID, HELIPAD_ROOM, MEETING_HEAD_GROUP } from './types';
 import type {
   FloorKind,
   FloorPlan,
+  FurnitureFinish,
   FurnitureSpec,
   FurnitureType,
   LevelInfo,
@@ -136,9 +137,18 @@ const OPEN_NICHE_W = 1.6;
 export const COMPACT_ROOM_W = 3.8;
 const COMPACT_SECTOR = /jur[ií]dic|governan|legal|contab|compliance/i;
 /** Setores de tecnologia ganham ambiente escuro (paredes pretas). */
-const DARK_SECTOR = /tecnolog|\btech\b|\bti\b|engenharia|devops|infra/i;
+const DARK_SECTOR = /tecnolog|\btech\b|\bti\b|engenharia|desenvolv|devops|infra/i;
 const DARK_PAINT = '#1A1C1E';
 export const ISLAND_PITCH = 2.1;
+/**
+ * Setor com sub-setores (ex.: Desenvolvimento com QA) é um departamento: sala grande, com mesas
+ * vagas até este número para o time crescer.
+ */
+export const DEPARTMENT_MIN_SEATS = 8;
+/** Setor de infraestrutura/segurança: senta na sala de servidores em vez de ganhar sala própria. */
+const NOC_SECTOR = /infra|seguran|\bsre\b|devops|servidor/i;
+/** Acabamento dos móveis da Diretoria do CEO (1º andar). */
+export const CEO_SUITE_FINISH: FurnitureFinish = 'black';
 /**
  * Heliponto na laje (sala `HELIPAD_ROOM`): faixa a oeste do deque com a profundidade toda do
  * prédio. A placa de pouso (quadrada) fica no centro; o helicóptero estacionado sobre o H.
@@ -157,6 +167,11 @@ export const SITE_MARGIN = { north: 6, west: 6, eastBeyondTerrace: 8, south: 10 
 /** Largura da sala de setor para n colaboradores (ilhas de 2 mesas, passo 2.1 m). */
 export function sectorRoomWidth(n: number): number {
   return Math.max(SECTOR_MIN_W, Math.ceil(n / 2) * ISLAND_PITCH + 2.0);
+}
+
+/** Largura que a sala de servidores ganha a leste para as mesas do setor de infra (n pessoas). */
+export function nocDesksWidth(n: number): number {
+  return n > 0 ? Math.ceil(n / 2) * ISLAND_PITCH + 1.4 : 0;
 }
 
 /** Cadeiras nas laterais da mesa de reunião geral para n colaboradores. */
@@ -265,6 +280,7 @@ interface FurnitureExtra {
   /** Id fixo em vez do sequencial (jardim: ligado à posição, não à ordem de geração). */
   id?: string;
   variant?: number;
+  finish?: FurnitureFinish;
 }
 
 interface SpotExtra {
@@ -297,6 +313,7 @@ class PlanBuilder {
     const fp = blockingFootprint(type, extra.size);
     if (fp) spec.footprint = fp;
     if (extra.attachedTo) spec.attachedTo = extra.attachedTo;
+    if (extra.finish) spec.finish = extra.finish;
     if (this.level > 0) spec.level = this.level;
     this.furniture.push(spec);
     return spec;
@@ -457,6 +474,10 @@ interface BandRoom {
   members: OfficeAgent[];
   /** Supervisores da sala (na suíte, só o dono). */
   sups: OfficeAgent[];
+  /** Mesas da sala contando as vagas (departamento). Ausente = uma por membro. */
+  capacity?: number;
+  /** Sub-setor: a parede com a sala anterior (o setor-pai) é divisória de vidro com porta. */
+  joinsPrev?: boolean;
   /**
    * Largura usada só para decidir a faixa (norte/sul) de cada setor. Mantém a
    * distribuição de antes quando uma sala muda de tamanho por gosto (jurídico compacto,
@@ -525,7 +546,8 @@ function backDesk(f: Frame, type: 'desk' | 'ceoDesk'): { seatV: number; deskFron
 
 function furnishSector(b: PlanBuilder, f: Frame, room: BandRoom, desks: Record<string, string>): BandResult {
   const n = room.members.length;
-  if (n === 1) {
+  const cap = Math.max(n, room.capacity ?? 0);
+  if (n === 1 && cap === 1) {
     const agent = room.members[0];
     const uc = Math.max(f.uMin + 1.4, (f.uMin + f.uMax) / 2 - 0.6);
     const { seatV, deskFrontV } = backDesk(f, 'desk');
@@ -551,7 +573,8 @@ function furnishSector(b: PlanBuilder, f: Frame, room: BandRoom, desks: Record<s
       const k = Math.max(1, Math.floor((f.rect.w - 2.0) / ISLAND_PITCH));
       seats = new Array<OfficeAgent | null>(k * 2).fill(null);
     } else {
-      seats = [...room.members];
+      // Departamento: mesas vagas completam a capacidade (sem lugar: ninguém senta nelas).
+      seats = [...room.members, ...new Array<OfficeAgent | null>(cap - n).fill(null)];
       if (seats.length % 2 === 1) seats.push(null);
     }
     placeIslands(b, f, seats, (f.uMin + f.uMax) / 2, f.accent, n === 0, desks);
@@ -578,29 +601,32 @@ interface SuiteOwner {
  * e as duas visitas na frente dela).
  */
 function furnishSuite(b: PlanBuilder, f: Frame, owner: SuiteOwner, desks: Record<string, string>): BandResult {
+  // Diretoria do CEO: todos os móveis com o acabamento dela (preto); couro marrom vira preto.
+  const finish = owner.desk === 'ceoDesk' ? CEO_SUITE_FINISH : undefined;
+  const deskLeather = finish === 'black' ? EXEC_LEATHER_BLACK : EXEC_LEATHER_BROWN;
   // Área da mesa (oeste): mesa no mesmo lugar de sempre, estante atrás, sofá encostado na divisória.
   // As duas suítes têm a mesma mesa da Diretoria (ultrawide, Mac mini, teclado e mouse pretos).
   const uc = f.uMin + 1.9;
   const { seatV, deskFrontV } = backDesk(f, 'ceoDesk');
-  put(b, f, 'bookshelf', uc, f.vMin + FS.bookshelf.d / 2, 0);
-  const desk = put(b, f, 'ceoDesk', uc, deskFrontV - FS.ceoDesk.d / 2, Math.PI, { agentId: owner.id, variant: EXEC_SETUP_VARIANT });
-  put(b, f, 'execChair', uc, seatV, 0, { attachedTo: desk.id, color: EXEC_LEATHER_BROWN });
+  put(b, f, 'bookshelf', uc, f.vMin + FS.bookshelf.d / 2, 0, { finish });
+  const desk = put(b, f, 'ceoDesk', uc, deskFrontV - FS.ceoDesk.d / 2, Math.PI, { agentId: owner.id, variant: EXEC_SETUP_VARIANT, finish });
+  put(b, f, 'execChair', uc, seatV, 0, { attachedTo: desk.id, color: deskLeather, finish });
   const spot = seatAt(b, f, owner.desk, uc, seatV, 0, FS.execChair.seat, { dir: Math.PI, dist: 0.55 }, { agentId: owner.id, furnitureId: desk.id });
   desks[owner.id] = spot.id;
   // Duas cadeiras executivas de visita na frente da mesa, de frente para o dono.
   const visitV = deskFrontV + 0.45;
   for (const du of [-0.5, 0.5]) {
-    const chair = put(b, f, 'execChair', uc + du, visitV, Math.PI, { attachedTo: desk.id, color: EXEC_LEATHER_BROWN });
+    const chair = put(b, f, 'execChair', uc + du, visitV, Math.PI, { attachedTo: desk.id, color: deskLeather, finish });
     seatAt(b, f, 'visitor', uc + du, visitV, Math.PI, FS.execChair.seat, { dir: 0, dist: 0.6 }, { group: `${f.id}-desk`, furnitureId: chair.id });
   }
   rugAt(b, f, uc, 2.3, 2.4, 3.0, f.accent);
 
   const split = f.uMin + CEO_SPLIT_U;
   const sofaU = split - T_INT / 2 - FS.sofa.d / 2 - 0.08;
-  put(b, f, 'sofa', sofaU, 2.4, -HALF_PI, { color: C.sage });
-  put(b, f, 'coffeeTable', sofaU - FS.sofa.d / 2 - 0.4 - FS.coffeeTable.d / 2, 2.4, HALF_PI);
+  put(b, f, 'sofa', sofaU, 2.4, -HALF_PI, { color: C.sage, finish });
+  put(b, f, 'coffeeTable', sofaU - FS.sofa.d / 2 - 0.4 - FS.coffeeTable.d / 2, 2.4, HALF_PI, { finish });
   rugAt(b, f, sofaU - 0.6, 2.4, 1.7, 2.6, C.sand);
-  put(b, f, 'floorLamp', split - T_INT / 2 - 0.3, f.vMin + 0.4, 0);
+  put(b, f, 'floorLamp', split - T_INT / 2 - 0.3, f.vMin + 0.4, 0, { finish });
 
   // Sala de reunião privativa (leste): TV na parede norte, mesa no eixo norte-sul,
   // 3 cadeiras executivas pretas de cada lado e a do dono na cabeceira, de frente para a TV.
@@ -612,19 +638,19 @@ function furnishSuite(b: PlanBuilder, f: Frame, owner: SuiteOwner, desks: Record
   const group = `${f.id}-meeting`;
   put(b, f, 'tvScreen', mu, f.vMin + FS.tvScreen.d / 2, 0);
   rugAt(b, f, mu, tvC + 0.15, 3.4, 4.5, C.sageDeep);
-  const table = put(b, f, 'meetingTable', mu, tvC, HALF_PI, { size: { w: tl, d: tw, h: FS.meetingTable.h } });
+  const table = put(b, f, 'meetingTable', mu, tvC, HALF_PI, { size: { w: tl, d: tw, h: FS.meetingTable.h }, finish });
   for (const dv of [-0.85, 0, 0.85]) {
     for (const side of [-1, 1] as const) {
       const r = side < 0 ? HALF_PI : -HALF_PI;
       const cu = mu + side * (tw / 2 + 0.38);
-      const chair = put(b, f, 'execChair', cu, tvC + dv, r, { color: EXEC_LEATHER_BLACK, attachedTo: table.id });
+      const chair = put(b, f, 'execChair', cu, tvC + dv, r, { color: EXEC_LEATHER_BLACK, attachedTo: table.id, finish });
       seatAt(b, f, 'visitor', cu, tvC + dv, r, FS.execChair.seat, { dir: r + Math.PI, dist: 0.55 }, { group, furnitureId: chair.id });
     }
   }
   const headV = tv0 + tl + 0.5;
-  const head = put(b, f, 'execChair', mu, headV, Math.PI, { color: EXEC_LEATHER_BLACK, attachedTo: table.id });
+  const head = put(b, f, 'execChair', mu, headV, Math.PI, { color: EXEC_LEATHER_BLACK, attachedTo: table.id, finish });
   seatAt(b, f, 'visitor', mu, headV, Math.PI, FS.execChair.seat, { dir: 0, dist: 0.6 }, { group, agentId: owner.id, furnitureId: head.id });
-  put(b, f, 'cabinet', f.uMax - FS.cabinet.d / 2 - 0.05, tvC, -HALF_PI);
+  put(b, f, 'cabinet', f.uMax - FS.cabinet.d / 2 - 0.05, tvC, -HALF_PI, { finish });
   put(b, f, 'plantLarge', f.uMax - 0.45, f.vMin + 0.45, 0);
   put(b, f, 'plantLarge', split + T_INT / 2 + 0.45, f.vMin + 0.45, 0);
   put(b, f, 'plantSmall', f.uMax - 0.4, f.vMax - 0.4, 0);
@@ -781,8 +807,11 @@ function frontStand(type: FurnitureType): number {
   return FS[type].d / 2 + 0.45;
 }
 
-function furnishNoc(b: PlanBuilder, f: Frame): BandResult {
-  const uc = (f.uMin + f.uMax) / 2;
+function furnishNoc(b: PlanBuilder, f: Frame, room: BandRoom, desks: Record<string, string>): BandResult {
+  // Equipamentos na parte de sempre (NOC_W, a oeste); as mesas do setor de infra, se houver, no
+  // trecho que a sala ganhou a leste.
+  const deskW = nocDesksWidth(room.members.length);
+  const uc = (f.uMin + f.uMax - deskW) / 2;
   // Telão no fundo (parede externa): de frente para a câmera padrão e para quem está no console.
   put(b, f, 'nocWall', uc, f.vMin + FS.nocWall.d / 2, 0);
   const deskV = f.vMin + 1.7;
@@ -803,8 +832,13 @@ function furnishNoc(b: PlanBuilder, f: Frame): BandResult {
       standAt(b, f, 'rack', u - side * frontStand('serverRack'), v, r + Math.PI, { furnitureId: rack.id });
     });
   }
+  if (deskW > 0) {
+    const seats: Array<OfficeAgent | null> = [...room.members];
+    if (seats.length % 2 === 1) seats.push(null);
+    placeIslands(b, f, seats, f.uMax - deskW / 2, f.accent, false, desks);
+  }
   put(b, f, 'plantSmall', f.uMax - 0.4, f.vMax - 0.4, 0);
-  return { door: corridorDoor(b, f, westDoorU(f), 'Sala de servidores', 1) };
+  return { door: corridorDoor(b, f, westDoorU(f), room.label, 1) };
 }
 
 function furnishStudio(b: PlanBuilder, f: Frame, companyName: string): BandResult {
@@ -1924,38 +1958,72 @@ export function buildFloorPlan(input: OfficeInput): FloorPlan {
       });
     }
   }
-  const sectorRooms: BandRoom[] = [...sectorById.values()]
+  // Setor de infra/segurança senta na sala de servidores (o primeiro pela ordem, sem sub-setores).
+  const withMembers = [...sectorById.values()]
     .filter((s) => (bySector.get(s.id)?.length ?? 0) > 0)
-    .sort((a, b) => sortKey(a) - sortKey(b) || cmp(a.name, b.name) || cmp(a.id, b.id))
+    .sort((a, b) => sortKey(a) - sortKey(b) || cmp(a.name, b.name) || cmp(a.id, b.id));
+  // Sub-setor: o pai existe, tem sala própria (tem gente, não é o setor do supervisor) e não é
+  // sub-setor de ninguém (um nível só). Senão o setor vira sala comum.
+  const parentOf = (s: OfficeSector): OfficeSector | null => {
+    const p = s.parentId && s.parentId !== s.id ? sectorById.get(s.parentId) : undefined;
+    if (!p || p.id === supSectorId || (bySector.get(p.id)?.length ?? 0) === 0) return null;
+    if (p.parentId && p.parentId !== p.id && sectorById.has(p.parentId)) return null;
+    return p;
+  };
+  const childrenOf = new Map<string, OfficeSector[]>();
+  for (const s of withMembers) {
+    const p = parentOf(s);
+    if (!p) continue;
+    const list = childrenOf.get(p.id);
+    if (list) list.push(s);
+    else childrenOf.set(p.id, [s]);
+  }
+  const nocSector = withMembers.find((s) => NOC_SECTOR.test(s.name) && !parentOf(s) && !childrenOf.has(s.id)) ?? null;
+  const sectorRoom = (s: OfficeSector, parent: OfficeSector | null, joinsNext: boolean): BandRoom => {
+    const members = [...(bySector.get(s.id) ?? [])].sort(byName);
+    const dark = DARK_SECTOR.test((parent ?? s).name);
+    const dept = childrenOf.has(s.id);
+    // Departamento ganha mesas vagas; sala com outra colada a leste usa ilhas (a sala de uma pessoa
+    // só põe poltrona e luminária junto da parede leste, onde fica a porta da divisória).
+    const capacity = dept ? Math.max(members.length, DEPARTMENT_MIN_SEATS) : joinsNext ? Math.max(members.length, 2) : members.length;
+    const room: BandRoom = {
+      kind: 'sector' as const,
+      id: `sector-${s.id}`,
+      label: s.name,
+      w: COMPACT_SECTOR.test(s.name) && capacity <= 1 ? COMPACT_ROOM_W : sectorRoomWidth(capacity),
+      assignW: sectorRoomWidth(capacity),
+      accent: safeHex(s.color, C.sage),
+      // O sub-setor tem o piso e a pintura do pai: parece a mesma sala, com a divisória no meio.
+      floor: dark ? 'woodDark' : sectorFloor((parent ?? s).id),
+      sectorId: s.id,
+      members,
+      sups: [],
+    };
+    if (capacity > members.length) room.capacity = capacity;
+    if (parent) room.joinsPrev = true;
+    if (dark) room.paint = DARK_PAINT;
+    return room;
+  };
+  /** Pai seguido dos sub-setores: vão juntos para a mesma faixa. */
+  const sectorGroups: BandRoom[][] = withMembers
+    .filter((s) => s !== nocSector && !parentOf(s))
     .map((s) => {
-      const members = [...(bySector.get(s.id) ?? [])].sort(byName);
-      const dark = DARK_SECTOR.test(s.name);
-      const room: BandRoom = {
-        kind: 'sector' as const,
-        id: `sector-${s.id}`,
-        label: s.name,
-        w: COMPACT_SECTOR.test(s.name) && members.length <= 1 ? COMPACT_ROOM_W : sectorRoomWidth(members.length),
-        assignW: sectorRoomWidth(members.length),
-        accent: safeHex(s.color, C.sage),
-        floor: dark ? 'woodDark' : sectorFloor(s.id),
-        sectorId: s.id,
-        members,
-        sups: [],
-      };
-      if (dark) room.paint = DARK_PAINT;
-      return room;
+      const kids = childrenOf.get(s.id) ?? [];
+      return [sectorRoom(s, null, kids.length > 0), ...kids.map((k, i) => sectorRoom(k, s, i < kids.length - 1))];
     });
   if (general.length > 0) {
-    sectorRooms.push({
-      kind: 'sector',
-      id: 'team-general',
-      label: 'Equipe geral',
-      w: sectorRoomWidth(general.length),
-      accent: C.sage,
-      floor: sectorFloor('team-general'),
-      members: general,
-      sups: [],
-    });
+    sectorGroups.push([
+      {
+        kind: 'sector',
+        id: 'team-general',
+        label: 'Equipe geral',
+        w: sectorRoomWidth(general.length),
+        accent: C.sage,
+        floor: sectorFloor('team-general'),
+        members: general,
+        sups: [],
+      },
+    ]);
   }
 
   const reception: BandRoom = { kind: 'reception', id: 'reception', label: 'Recepção', w: RECEPTION_W, accent: C.sage, floor: 'marble', members: [], sups: [] };
@@ -1969,7 +2037,18 @@ export function buildFloorPlan(input: OfficeInput): FloorPlan {
     return r;
   };
   // No fim das faixas, perto do lounge; assignW 0 mantém cada setor do lado do corredor de antes.
-  const northEnd = [fixed('noc', 'Sala de servidores', NOC_W, C.sageBright, 'concrete', DARK_PAINT)];
+  const noc = fixed('noc', 'Sala de servidores', NOC_W, C.sageBright, 'concrete', DARK_PAINT);
+  if (nocSector) {
+    // Infra & segurança na sala de servidores: ela alarga a leste com as mesas do setor (só essa
+    // parte conta na distribuição das faixas, como uma sala de setor).
+    noc.members = [...(bySector.get(nocSector.id) ?? [])].sort(byName);
+    noc.sectorId = nocSector.id;
+    noc.label = `Servidores · ${nocSector.name}`;
+    noc.accent = safeHex(nocSector.color, C.sageBright);
+    noc.assignW = nocDesksWidth(noc.members.length);
+    noc.w = r4(NOC_W + noc.assignW);
+  }
+  const northEnd = [noc];
   const southEnd = [meeting, fixed('gameRoom', 'Sala de jogos', GAME_W, C.gold, 'wood'), bathroom];
 
   const northSectors: BandRoom[] = [];
@@ -1979,13 +2058,13 @@ export function buildFloorPlan(input: OfficeInput): FloorPlan {
   // setor troca de lado do corredor por causa da suíte, da Diretoria no 1º andar ou da reunião maior.
   let wN = (hasCeo ? CEO_ASSIGN_W : 0) + (hasCoo ? cooRoomWidth(sups.length, cooMembers.length) : 0) + assignSum(northEnd);
   let wS = assignSum([reception, ...southEnd]);
-  for (const r of sectorRooms) {
+  for (const group of sectorGroups) {
     if (wN <= wS + EPS) {
-      northSectors.push(r);
-      wN += r.assignW ?? r.w;
+      northSectors.push(...group);
+      wN += assignSum(group);
     } else {
-      southSectors.push(r);
-      wS += r.assignW ?? r.w;
+      southSectors.push(...group);
+      wS += assignSum(group);
     }
   }
 
@@ -2099,7 +2178,7 @@ export function buildFloorPlan(input: OfficeInput): FloorPlan {
           res = furnishBathroom(b, f);
           break;
         case 'noc':
-          res = furnishNoc(b, f);
+          res = furnishNoc(b, f, r, desks);
           break;
         case 'studio':
           res = furnishStudio(b, f, input.companyName);
@@ -2146,18 +2225,26 @@ export function buildFloorPlan(input: OfficeInput): FloorPlan {
     const list: WallSpec[] = [extN, extS, extW, extE];
     list.push(...corridorWalls(`corr-n${sfx}`, zCn, nCorr, x0 + T_EXT / 2, xL + T_INT / 2, level));
     list.push(...corridorWalls(`corr-s${sfx}`, zCs, sCorr, x0 + T_EXT / 2, xL + T_INT / 2, level));
-    const dividers = (rs: BandRoom[], prefix: string, za: number, zb: number): void => {
+    /** `corridorAtB`: o corredor fica na ponta b da parede (faixa norte). */
+    const dividers = (rs: BandRoom[], prefix: string, za: number, zb: number, corridorAtB: boolean): void => {
       let x = x0;
       rs.forEach((r, i) => {
         x += r.w;
-        // Vidro entre salas da diretoria vizinhas (suíte do supervisor | sala da equipe dele).
+        // Vidro entre salas da diretoria vizinhas (suíte do supervisor | sala da equipe dele) e entre
+        // um setor e o sub-setor dele (com porta perto do corredor: é a mesma sala, dividida).
         const next = rs[i + 1];
-        const glass = EXEC_KINDS.has(r.kind) && next !== undefined && EXEC_KINDS.has(next.kind);
-        list.push(wallSpec(`${prefix}${sfx}-${i}`, [x, za], [x, zb], false, [1, 0], glass, level));
+        const joined = next?.joinsPrev === true;
+        const glass = joined || (EXEC_KINDS.has(r.kind) && next !== undefined && EXEC_KINDS.has(next.kind));
+        const wall = wallSpec(`${prefix}${sfx}-${i}`, [x, za], [x, zb], false, [1, 0], glass, level);
+        if (joined) {
+          const len = Math.abs(zb - za);
+          wall.openings.push(corridorAtB ? opening('door', r4(len - 1.75), r4(len - 0.75)) : opening('door', 0.75, 1.75));
+        }
+        list.push(wall);
       });
     };
-    dividers(nRooms, 'div-n', zN + T_EXT / 2, zCn - T_INT / 2);
-    dividers(sRooms, 'div-s', zCs + T_INT / 2, zS - T_EXT / 2);
+    dividers(nRooms, 'div-n', zN + T_EXT / 2, zCn - T_INT / 2, true);
+    dividers(sRooms, 'div-s', zCs + T_INT / 2, zS - T_EXT / 2, false);
     list.push(...inner);
     return { extN, extS, extW, extE, list };
   };
@@ -2339,7 +2426,7 @@ export function buildFloorPlan(input: OfficeInput): FloorPlan {
   for (const a of agents) if (desks[a.id]) deskByAgent[a.id] = desks[a.id];
   if (hasCeo && desks[CEO_ID]) deskByAgent[CEO_ID] = desks[CEO_ID];
   const roomBySector: Record<string, string> = {};
-  for (const r of [...northRooms, ...southRooms]) if (r.kind === 'sector' && r.sectorId) roomBySector[r.sectorId] = r.id;
+  for (const r of [...northRooms, ...southRooms]) if ((r.kind === 'sector' || r.kind === 'noc') && r.sectorId) roomBySector[r.sectorId] = r.id;
   if (hasCoo) {
     // Setor do supervisor → a suíte dele; setor sem sala de outro supervisor → a sala onde ele senta.
     if (supSectorId) roomBySector[supSectorId] = 'coo';

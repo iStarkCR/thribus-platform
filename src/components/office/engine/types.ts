@@ -37,6 +37,11 @@ export interface OfficeSector {
   /** Hex (#rrggbb). Fallback: Sage da marca. */
   color: string;
   sortOrder: number;
+  /**
+   * Sub-setor de outro (ex.: QA dentro de Desenvolvimento): a sala fica colada na do setor-pai,
+   * na mesma faixa, separada por divisória de vidro com porta.
+   */
+  parentId?: string;
 }
 
 export interface OfficeInput {
@@ -231,7 +236,11 @@ export interface FurnitureSpec {
   attachedTo?: string;
   /** Andar; sempre igual ao da sala (roomId). Ausente = 0 (térreo). */
   level?: number;
+  /** Acabamento: 'black' troca madeira, tecido e metal do móvel por tons de preto (dourado e plantas ficam). */
+  finish?: FurnitureFinish;
 }
+
+export type FurnitureFinish = 'black';
 
 export type SpotKind =
   | 'desk'

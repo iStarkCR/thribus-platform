@@ -27,18 +27,25 @@ root.style.setProperty('--font-ui', "'Manrope', system-ui, sans-serif");
 const WS = 'ws-thribus-interno';
 const STAMP = '2026-01-05T12:00:00.000Z';
 
-function sector(id: string, name: string, color: string, sortOrder: number): Sector {
-  return { id, workspaceId: WS, slug: id, name, color, sortOrder };
+function sector(id: string, name: string, color: string, sortOrder: number, parentId?: string): Sector {
+  return { id, workspaceId: WS, slug: id, name, color, sortOrder, parentId };
 }
 
+// Organograma de dez/2026: QA dentro de Desenvolvimento, Produto dentro de Comercial, Infra &
+// Segurança na sala de servidores.
 const SECTORS: Sector[] = [
   sector('sec-gestao', 'Gestão', '#6B8F5E', 0),
-  sector('sec-tecnologia', 'Tecnologia · Operações', '#6366f1', 1),
-  sector('sec-suporte', 'Suporte', '#8b5cf6', 2),
-  sector('sec-receita', 'Receita · Crescimento', '#10b981', 3),
-  sector('sec-cliente', 'Cliente · Atendimento', '#14b8a6', 4),
-  sector('sec-governanca', 'Governança', '#64748b', 5),
-  sector('sec-marketing', 'Marketing · Conteúdo', '#6B8F5E', 6),
+  sector('sec-dev', 'Desenvolvimento', '#6366f1', 1),
+  sector('sec-qa', 'QA · Testes', '#f97316', 2, 'sec-dev'),
+  sector('sec-infra', 'Infra & Segurança', '#0ea5e9', 3),
+  sector('sec-dados', 'Dados & BI', '#eab308', 4),
+  sector('sec-comercial', 'Comercial', '#3b82f6', 5),
+  sector('sec-produto', 'Produto', '#ec4899', 6, 'sec-comercial'),
+  sector('sec-suporte', 'Suporte', '#8b5cf6', 7),
+  sector('sec-cliente', 'Cliente · Atendimento', '#14b8a6', 8),
+  sector('sec-receita', 'Receita · Crescimento', '#10b981', 9),
+  sector('sec-governanca', 'Governança', '#64748b', 10),
+  sector('sec-marketing', 'Marketing · Conteúdo', '#6B8F5E', 11),
 ];
 
 function agent(id: string, name: string, sectorId: string, role: string, opts: { status?: AgentStatus; isSupervisor?: boolean } = {}): Agent {
@@ -63,21 +70,31 @@ function agent(id: string, name: string, sectorId: string, role: string, opts: {
 
 const AGENTS: Agent[] = [
   agent('bukowiski', 'Bukowiski', 'sec-gestao', 'COO', { isSupervisor: true }),
-  agent('argos', 'Argos', 'sec-tecnologia', 'Infra / SRE'),
-  agent('atlas', 'Atlas', 'sec-tecnologia', 'Automação n8n'),
-  agent('codd', 'Codd', 'sec-tecnologia', 'Dados · BI'),
-  agent('drucker', 'Drucker', 'sec-tecnologia', 'Produto · PM'),
-  agent('heimdall', 'Heimdall', 'sec-tecnologia', 'Segurança · Acesso'),
-  agent('turing', 'Turing', 'sec-tecnologia', 'Engenharia · Dev'),
-  agent('marina', 'Marina', 'sec-suporte', 'Análises / BI', { status: 'standby' }),
+  agent('turing', 'Turing', 'sec-dev', 'Engenharia · Dev'),
+  agent('atlas', 'Atlas', 'sec-dev', 'Automação n8n'),
+  agent('deming', 'Deming', 'sec-qa', 'QA · Testes', { status: 'standby' }),
+  agent('argos', 'Argos', 'sec-infra', 'Infra / SRE'),
+  agent('heimdall', 'Heimdall', 'sec-infra', 'Segurança · Acesso'),
+  agent('codd', 'Codd', 'sec-dados', 'Dados · BI'),
+  agent('marina', 'Marina', 'sec-dados', 'Análises / BI', { status: 'standby' }),
+  agent('estee', 'Estée', 'sec-comercial', 'Vendas · SDR'),
+  agent('gabriel', 'Gabriel', 'sec-comercial', 'Vendas · CRM (Talki)', { status: 'standby' }),
+  agent('beatriz', 'Beatriz', 'sec-comercial', 'Vendas · BI', { status: 'standby' }),
+  agent('thiago', 'Thiago', 'sec-comercial', 'Vendas · Colaboradores Digitais', { status: 'standby' }),
+  agent('larissa', 'Larissa', 'sec-comercial', 'Vendas · Treinamentos de IA', { status: 'standby' }),
+  agent('pedro', 'Pedro', 'sec-comercial', 'Vendas · BarberAI', { status: 'standby' }),
+  agent('drucker', 'Drucker', 'sec-produto', 'Produto · PM'),
+  agent('watson', 'Watson', 'sec-suporte', 'Suporte (hub)'),
+  agent('lucas', 'Lucas', 'sec-suporte', 'Suporte · Talki', { status: 'standby' }),
+  agent('camila', 'Camila', 'sec-suporte', 'Suporte · BarberAI', { status: 'standby' }),
+  agent('rafael', 'Rafael', 'sec-suporte', 'Suporte · Thribus Platform', { status: 'standby' }),
+  agent('juliana', 'Juliana', 'sec-suporte', 'Suporte · Financeiro', { status: 'standby' }),
   agent('arkad', 'Arkad', 'sec-receita', 'Financeiro'),
   agent('bernays', 'Bernays', 'sec-receita', 'Marketing'),
   agent('bianca', 'Bianca', 'sec-receita', 'Vendas · Fibra'),
-  agent('estee', 'Estée', 'sec-receita', 'Vendas · SDR'),
   agent('florence', 'Florence', 'sec-cliente', 'Customer Success'),
   agent('iris', 'Íris', 'sec-cliente', 'Recepção · triagem'),
   agent('lente', 'Lente', 'sec-cliente', 'Customer Insight'),
-  agent('watson', 'Watson', 'sec-cliente', 'Suporte (hub)'),
   agent('ginsburg', 'Ginsburg', 'sec-governanca', 'Jurídico'),
   agent('atena', 'Atena', 'sec-marketing', 'Estratégia de conteúdo'),
   agent('ogilvy', 'Ogilvy', 'sec-marketing', 'Redação · Campanhas'),
@@ -104,6 +121,16 @@ const TASKS: Record<string, string[]> = {
   ginsburg: ['Revisar contrato de prestação de serviço', 'Parecer sobre termos de uso e LGPD'],
   atena: ['Calendário editorial do mês', 'Estratégia de conteúdo para reels'],
   ogilvy: ['Copy da campanha de lançamento', 'Roteiro de três reels'],
+  deming: ['Regressão do fluxo de demandas', 'Teste de carga do worker', 'Checklist de testes do release'],
+  gabriel: ['Demonstração do CRM para lead novo', 'Proposta de implantação do Talki'],
+  beatriz: ['Proposta de painel de BI', 'Diagnóstico de dados para prospect'],
+  thiago: ['Apresentação de colaboradores digitais', 'Escopo de agente para cliente novo'],
+  larissa: ['Proposta de treinamento de IA', 'Agenda de turmas do trimestre'],
+  pedro: ['Demonstração do BarberAI', 'Follow-up de barbearias em teste'],
+  lucas: ['Chamado de canal desconectado no Talki', 'Dúvida sobre etiquetas no Talki'],
+  camila: ['Ajuste de agenda no BarberAI', 'Dúvida sobre comissões no BarberAI'],
+  rafael: ['Chamado de integração do painel', 'Dúvida sobre permissões de workspace'],
+  juliana: ['Enviar segunda via de fatura', 'Reemitir nota fiscal de novembro'],
 };
 
 const PARENT_TITLES = ['Revisão operacional da semana', 'Plano do próximo trimestre', 'Preparar reunião de resultados', 'Ajustes pedidos pelo CEO'];
