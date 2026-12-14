@@ -110,3 +110,37 @@ export async function removeMemory(id: string, remoteId: number | null): Promise
   const { error } = await supabase.from('cortex_memory').update({ pending_op: 'delete' }).eq('id', id);
   if (error) throw error;
 }
+
+export interface MemoryStats {
+  /** Fatos ativos no banco de memória. */
+  facts: number;
+  decisions: number;
+  projects: number;
+  last: { fact: string; at: string } | null;
+}
+
+/** Contadores do banco de memória de um colaborador (contagem no servidor, sem baixar os fatos). */
+export async function memoryStats(agentId: string): Promise<MemoryStats | null> {
+  const sb = supabase;
+  if (!sb) return null;
+  const count = (category?: string) => {
+    let q = sb.from('cortex_memory').select('id', { count: 'exact', head: true }).eq('agent_id', agentId).eq('active', true);
+    if (category) q = q.eq('category', category);
+    return q;
+  };
+  const [all, decisions, projects, last] = await Promise.all([
+    count(),
+    count('decisao'),
+    count('projeto'),
+    sb.from('cortex_memory').select('fact, created_at').eq('agent_id', agentId).eq('active', true)
+      .order('created_at', { ascending: false }).limit(1).maybeSingle(),
+  ]);
+  for (const r of [all, decisions, projects, last]) if (r.error) throw r.error;
+  const lastRow = last.data as { fact: string; created_at: string } | null;
+  return {
+    facts: all.count ?? 0,
+    decisions: decisions.count ?? 0,
+    projects: projects.count ?? 0,
+    last: lastRow ? { fact: lastRow.fact, at: lastRow.created_at } : null,
+  };
+}
