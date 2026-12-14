@@ -4,6 +4,8 @@ import {
   AUDITORIUM_W,
   BAND_D,
   CEO_ROOM_W,
+  CEO_SUITE_FINISH,
+  DEPARTMENT_MIN_SEATS,
   CORRIDOR_D,
   DECK_GATE,
   ENTRY_W,
@@ -31,6 +33,8 @@ import {
   WINDOW_W,
   buildFloorPlan,
   itemLevel,
+  nocDesksWidth,
+  sectorRoomWidth,
   levelElevation,
   levelOf,
   meetingRoomWidth,
@@ -1506,8 +1510,10 @@ describe('suítes executivas', () => {
       const ceo = room(plan, 'ceo');
       expect([coo.kind, lv(coo), ceo.kind, lv(ceo), ceo.label]).toEqual(['coo', 0, 'ceo', 1, 'Diretoria']);
       expect(ceo.rect).toEqual(coo.rect);
-      // Mesma mobília, no mesmo lugar (só o dono da mesa e da cabeceira e a placa mudam).
-      expect(roomFurniture(plan, 'coo')).toEqual(roomFurniture(plan, 'ceo'));
+      // Mesma mobília, no mesmo lugar (só o dono da mesa e da cabeceira, a placa e o acabamento
+      // da Diretoria mudam: couro marrom vira preto).
+      const sameLeather = (list: unknown[]) => list.map((f) => ((f as FurnitureSpec).color === EXEC_LEATHER_BROWN ? { ...(f as FurnitureSpec), color: EXEC_LEATHER_BLACK } : f));
+      expect(sameLeather(roomFurniture(plan, 'coo'))).toEqual(roomFurniture(plan, 'ceo'));
       const desk = (roomId: string) => plan.furniture.find((f) => f.roomId === roomId && f.type === 'ceoDesk')!;
       expect(desk('ceo').agentId).toBe(CEO_ID);
       expect(desk('coo').agentId).toBe(sup!.id);
@@ -1603,7 +1609,7 @@ describe('suítes executivas', () => {
     validatePlan(plan, dedupe(input));
   });
 
-  it('toda cadeira das suítes é executiva: pretas na mesa privativa, marrons na mesa do dono e nas visitas', () => {
+  it('toda cadeira das suítes é executiva: pretas na mesa privativa, marrons na mesa do dono e nas visitas (pretas na Diretoria)', () => {
     for (const input of [realisticInput(), edgeInput()]) {
       const plan = buildFloorPlan(input);
       for (const roomId of ['coo', 'ceo']) {
@@ -1615,8 +1621,10 @@ describe('suítes executivas', () => {
         const atTable = chairs.filter((c) => c.attachedTo === table.id);
         const atDesk = chairs.filter((c) => c.attachedTo === desk.id);
         expect([atTable.length, atDesk.length, chairs.length], roomId).toEqual([7, 3, 10]);
+        // Diretoria do CEO com acabamento preto: o couro da mesa também é preto.
+        const deskLeather = roomId === 'ceo' && CEO_SUITE_FINISH === 'black' ? EXEC_LEATHER_BLACK : EXEC_LEATHER_BROWN;
         for (const c of atTable) expect(c.color, c.id).toBe(EXEC_LEATHER_BLACK);
-        for (const c of atDesk) expect(c.color, c.id).toBe(EXEC_LEATHER_BROWN);
+        for (const c of atDesk) expect(c.color, c.id).toBe(deskLeather);
         // Lugares da mesa privativa: um por cadeira preta (cabeceira do dono incluída).
         const meeting = plan.spots.filter((x) => x.roomId === roomId && x.group === `${roomId}-meeting`);
         expect(meeting).toHaveLength(7);
@@ -1628,7 +1636,7 @@ describe('suítes executivas', () => {
         for (const v of visits) {
           expect(v.pose, v.id).toBe('sit');
           expect(Math.sin(v.rot) * (owner.x - v.x) + Math.cos(v.rot) * (owner.z - v.z), v.id).toBeGreaterThan(1.2);
-          expect(plan.furniture.find((f) => f.id === v.furnitureId)?.color, v.id).toBe(EXEC_LEATHER_BROWN);
+          expect(plan.furniture.find((f) => f.id === v.furnitureId)?.color, v.id).toBe(deskLeather);
         }
       }
       // Reunião geral e sala da equipe continuam como eram (executivas sem cor própria; visitas de reunião).
@@ -1788,5 +1796,166 @@ describe('convivência do 1º andar', () => {
         for (const s of seats) expect(grids[1].findPath(anchorOf(plan, 1), s.approach!), s.id).not.toBeNull();
       }
     }
+  });
+});
+
+// ─── Sub-setores, departamento e infra na sala de servidores ────────────────
+
+/** Organograma de dez/2026: Dev + QA, Comercial + Produto, Infra & Segurança nos servidores. */
+const ORG_SECTORS: OfficeSector[] = [
+  { id: 'o-gestao', name: 'Gestão', color: '#6B8F5E', sortOrder: 0 },
+  { id: 'o-dev', name: 'Desenvolvimento', color: '#6366f1', sortOrder: 1 },
+  { id: 'o-qa', name: 'QA · Testes', color: '#f97316', sortOrder: 2, parentId: 'o-dev' },
+  { id: 'o-infra', name: 'Infra & Segurança', color: '#0ea5e9', sortOrder: 3 },
+  { id: 'o-dados', name: 'Dados & BI', color: '#eab308', sortOrder: 4 },
+  { id: 'o-comercial', name: 'Comercial', color: '#3b82f6', sortOrder: 5 },
+  { id: 'o-produto', name: 'Produto', color: '#ec4899', sortOrder: 6, parentId: 'o-comercial' },
+  { id: 'o-suporte', name: 'Suporte', color: '#8b5cf6', sortOrder: 7 },
+  { id: 'o-cliente', name: 'Cliente · Atendimento', color: '#14b8a6', sortOrder: 8 },
+  { id: 'o-receita', name: 'Receita · Crescimento', color: '#10b981', sortOrder: 9 },
+  { id: 'o-gov', name: 'Governança', color: '#64748b', sortOrder: 10 },
+  { id: 'o-mkt', name: 'Amanda Lima MKT', color: '#6B8F5E', sortOrder: 11 },
+];
+
+function orgInput(): OfficeInput {
+  return {
+    companyName: 'Thribus Tech',
+    ceoName: 'Charles',
+    sectors: ORG_SECTORS,
+    agents: [
+      agent('a-buk', 'Bukowiski', 'o-gestao', { isSupervisor: true }),
+      ...team('dev', 'o-dev', 2),
+      ...team('qa', 'o-qa', 1),
+      ...team('infra', 'o-infra', 2),
+      ...team('dados', 'o-dados', 2),
+      ...team('com', 'o-comercial', 6),
+      ...team('pm', 'o-produto', 1),
+      ...team('sup', 'o-suporte', 5),
+      ...team('cli', 'o-cliente', 3),
+      ...team('rec', 'o-receita', 3),
+      ...team('gov', 'o-gov', 1),
+      ...team('mkt', 'o-mkt', 2),
+    ],
+  };
+}
+
+describe('sub-setores e infra na sala de servidores', () => {
+  const sectorRoom = (plan: FloorPlan, sectorId: string) => room(plan, `sector-${sectorId}`);
+  /** Parede entre duas salas vizinhas da mesma faixa (no x da divisa). */
+  const between = (plan: FloorPlan, a: RoomSpec, b: RoomSpec) =>
+    plan.walls.find((w) => !w.exterior && lv(w) === 0 && w.a[0] === w.b[0] && Math.abs(w.a[0] - (a.rect.x + a.rect.w)) < EPS && Math.abs(w.a[0] - b.rect.x) < EPS && Math.min(w.a[1], w.b[1]) >= a.rect.z - EPS && Math.max(w.a[1], w.b[1]) <= a.rect.z + a.rect.d + EPS);
+
+  it('planta válida e navegável com o organograma novo', () => {
+    const input = orgInput();
+    const plan = buildFloorPlan(input);
+    validatePlan(plan, input);
+    validateNav(plan);
+  });
+
+  it('sub-setor fica colado a leste do pai, na mesma faixa, com divisória de vidro e porta perto do corredor', () => {
+    const plan = buildFloorPlan(orgInput());
+    for (const [parentId, childId] of [
+      ['o-dev', 'o-qa'],
+      ['o-comercial', 'o-produto'],
+    ]) {
+      const parent = sectorRoom(plan, parentId);
+      const child = sectorRoom(plan, childId);
+      expect(child.rect.z, childId).toBe(parent.rect.z);
+      expect(child.rect.x, childId).toBeCloseTo(parent.rect.x + parent.rect.w, 6);
+      // Mesmo piso e pintura: parece uma sala só, dividida.
+      expect([child.floor, child.paint], childId).toEqual([parent.floor, parent.paint]);
+      const wall = between(plan, parent, child);
+      expect(wall, `divisória ${parentId} | ${childId}`).toBeDefined();
+      expect(wall!.glass, childId).toBe(true);
+      const doors = wall!.openings.filter((o) => o.kind === 'door');
+      expect(doors).toHaveLength(1);
+      expect(doors[0].t1 - doors[0].t0).toBeCloseTo(1.0, 6);
+      // Porta na ponta do corredor (faixa norte: corredor em z maior; sul: em z menor).
+      const north = parent.rect.z < 0;
+      const z0 = Math.min(wall!.a[1], wall!.b[1]);
+      const doorMid = z0 + (doors[0].t0 + doors[0].t1) / 2;
+      const corrZ = north ? parent.rect.z + BAND_D : parent.rect.z;
+      expect(Math.abs(doorMid - corrZ), childId).toBeLessThan(2.0);
+      // Cada sala continua com a própria porta para o corredor e o próprio setor.
+      expect(plan.roomBySector[childId]).toBe(child.id);
+    }
+    // Divisória comum (parede cheia) entre setores sem parentesco.
+    const dados = sectorRoom(plan, 'o-dados');
+    const next = plan.rooms.find((r) => lv(r) === 0 && r.rect.z === dados.rect.z && Math.abs(r.rect.x - (dados.rect.x + dados.rect.w)) < EPS)!;
+    expect(between(plan, dados, next)?.glass ?? false).toBe(false);
+  });
+
+  it('setor com sub-setor é departamento: sala grande com mesas vagas e lugar só para quem existe', () => {
+    const plan = buildFloorPlan(orgInput());
+    for (const [sectorId, members] of [
+      ['o-dev', 2],
+      ['o-comercial', 6],
+    ] as const) {
+      const r = sectorRoom(plan, sectorId);
+      expect(r.rect.w, sectorId).toBeCloseTo(sectorRoomWidth(DEPARTMENT_MIN_SEATS), 6);
+      expect(plan.furniture.filter((f) => f.roomId === r.id && f.type === 'desk'), sectorId).toHaveLength(DEPARTMENT_MIN_SEATS);
+      const deskSpots = plan.spots.filter((s) => s.roomId === r.id && s.kind === 'desk');
+      expect(deskSpots, sectorId).toHaveLength(members);
+      for (const s of deskSpots) expect(s.agentId, s.id).toBeDefined();
+    }
+    // Desenvolvimento tem o ambiente escuro da tecnologia (e o QA herda).
+    expect(sectorRoom(plan, 'o-dev').paint).toBe('#1A1C1E');
+    expect(sectorRoom(plan, 'o-qa').paint).toBe('#1A1C1E');
+  });
+
+  it('infra & segurança senta na sala de servidores, que alarga com as mesas', () => {
+    const input = orgInput();
+    const plan = buildFloorPlan(input);
+    expect(plan.rooms.some((r) => r.id === 'sector-o-infra')).toBe(false);
+    expect(plan.roomBySector['o-infra']).toBe('noc');
+    const noc = room(plan, 'noc');
+    expect(noc).toMatchObject({ kind: 'noc', label: 'Servidores · Infra & Segurança', sectorId: 'o-infra', accent: '#0ea5e9' });
+    expect(noc.rect.w).toBeCloseTo(NOC_W + nocDesksWidth(2), 6);
+    for (const a of input.agents.filter((x) => x.sectorId === 'o-infra')) {
+      const spot = plan.spots.find((s) => s.id === plan.deskByAgent[a.id])!;
+      expect([spot.kind, spot.roomId], a.id).toEqual(['desk', 'noc']);
+    }
+    // O equipamento continua lá: telão, console livre e racks.
+    const inNoc = plan.furniture.filter((f) => f.roomId === 'noc');
+    for (const t of ['nocWall', 'consoleDesk', 'serverRack'] as const) expect(inNoc.some((f) => f.type === t), t).toBe(true);
+    expect(plan.spots.some((s) => s.roomId === 'noc' && s.kind === 'nocSeat' && !s.agentId)).toBe(true);
+    // Sem setor de infra a sala é a de sempre.
+    const plain = buildFloorPlan(realisticInput());
+    expect(room(plain, 'noc')).toMatchObject({ label: 'Sala de servidores', accent: '#8CC47A' });
+    expect(room(plain, 'noc').rect.w).toBeCloseTo(NOC_W, 6);
+  });
+
+  it('sub-setor sem pai na planta (pai sem gente, pai inexistente ou neto) vira sala comum', () => {
+    const base = orgInput();
+    const sectors: OfficeSector[] = [
+      ...base.sectors,
+      { id: 'o-vazio', name: 'Setor vazio', color: '#999999', sortOrder: 12 },
+      { id: 'o-orfao', name: 'Órfão', color: '#888888', sortOrder: 13, parentId: 'o-vazio' },
+      { id: 'o-neto', name: 'Neto', color: '#777777', sortOrder: 14, parentId: 'o-qa' },
+      { id: 'o-fantasma', name: 'Fantasma', color: '#666666', sortOrder: 15, parentId: 'nao-existe' },
+      { id: 'o-auto', name: 'Auto', color: '#555555', sortOrder: 16, parentId: 'o-auto' },
+    ];
+    const input: OfficeInput = {
+      ...base,
+      sectors,
+      agents: [...base.agents, ...team('orf', 'o-orfao', 2), ...team('neto', 'o-neto', 1), ...team('fan', 'o-fantasma', 1), ...team('auto', 'o-auto', 1)],
+    };
+    const plan = buildFloorPlan(input);
+    validatePlan(plan, input);
+    for (const id of ['o-orfao', 'o-neto', 'o-fantasma', 'o-auto']) {
+      const r = sectorRoom(plan, id);
+      const westWall = plan.walls.find((w) => !w.exterior && lv(w) === 0 && w.a[0] === w.b[0] && Math.abs(w.a[0] - r.rect.x) < EPS && Math.min(w.a[1], w.b[1]) >= r.rect.z - EPS && Math.max(w.a[1], w.b[1]) <= r.rect.z + r.rect.d + EPS);
+      expect(westWall?.glass ?? false, id).toBe(false);
+    }
+  });
+
+  it('Diretoria do CEO com móveis pretos; a suíte do supervisor continua como era', () => {
+    const plan = buildFloorPlan(orgInput());
+    const black = (roomId: string) => plan.furniture.filter((f) => f.roomId === roomId && f.finish === 'black').map((f) => f.type);
+    expect(CEO_SUITE_FINISH).toBe('black');
+    expect(new Set(black('ceo'))).toEqual(new Set(['bookshelf', 'ceoDesk', 'execChair', 'sofa', 'coffeeTable', 'floorLamp', 'meetingTable', 'cabinet']));
+    expect(black('coo')).toEqual([]);
+    // Planta, tapete, TV e placa não são "móveis" do acabamento.
+    for (const f of plan.furniture.filter((x) => x.roomId === 'ceo' && ['rug', 'plantLarge', 'plantSmall', 'tvScreen', 'nameplate'].includes(x.type))) expect(f.finish, f.id).toBeUndefined();
   });
 });

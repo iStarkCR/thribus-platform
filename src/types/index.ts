@@ -76,6 +76,8 @@ export interface Sector {
   color?: string;
   icon?: string;
   sortOrder: number;
+  /** Sub-setor de outro (ex.: QA dentro de Desenvolvimento). */
+  parentId?: string;
 }
 
 // ═══════════════════════════════════════

@@ -188,7 +188,9 @@ function buildInput(company: string, list: Agent[], sectorById: Map<string, Sect
   const officeAgents: OfficeAgent[] = list.map((a) => {
     const sec = a.sectorId ? sectorById.get(a.sectorId) : undefined;
     if (sec && !used.has(sec.id)) {
-      used.set(sec.id, { id: sec.id, name: sec.name, color: safeHex(sec.color), sortOrder: sec.sortOrder });
+      const os: OfficeSector = { id: sec.id, name: sec.name, color: safeHex(sec.color), sortOrder: sec.sortOrder };
+      if (sec.parentId) os.parentId = sec.parentId;
+      used.set(sec.id, os);
     }
     return {
       id: a.id,
@@ -215,7 +217,7 @@ function inputKeyOf(company: string, list: Agent[], sectorById: Map<string, Sect
   for (const a of list) {
     const sec = a.sectorId ? sectorById.get(a.sectorId) : undefined;
     parts.push(
-      [a.id, a.status, agentName(a), a.sector, a.isSupervisor ? 1 : 0, a.color ?? '', a.avatarUrl ?? '', sec ? `${sec.id}:${sec.name}:${sec.color ?? ''}:${sec.sortOrder}` : ''].join('|'),
+      [a.id, a.status, agentName(a), a.sector, a.isSupervisor ? 1 : 0, a.color ?? '', a.avatarUrl ?? '', sec ? `${sec.id}:${sec.name}:${sec.color ?? ''}:${sec.sortOrder}:${sec.parentId ?? ''}` : ''].join('|'),
     );
   }
   return parts.join('\n');

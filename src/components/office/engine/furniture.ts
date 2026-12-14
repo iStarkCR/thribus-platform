@@ -3436,14 +3436,34 @@ const BUILDERS: Record<FurnitureType, (k: Kit) => void> = {
   windsock,
 };
 
+const _hsl = { h: 0, s: 0, l: 0 };
+
+/**
+ * Acabamento preto: madeira, tecido, couro e metal viram tons de preto (o mais claro continua um
+ * pouco mais claro, para a peça não virar uma mancha). Dourado, plantas e cores fortes (livros,
+ * objetos) ficam como estão.
+ */
+function blackFinish(c: THREE.Color): void {
+  c.getHSL(_hsl, THREE.SRGBColorSpace);
+  const deg = _hsl.h * 360;
+  const gold = deg >= 36 && deg <= 52 && _hsl.s >= 0.4;
+  const plant = deg >= 70 && deg <= 170 && _hsl.s >= 0.2 && _hsl.l < 0.75;
+  const vivid = _hsl.s >= 0.42 && (deg < 15 || deg >= 36);
+  if (gold || plant || vivid) return;
+  c.setHSL(_hsl.h, Math.min(_hsl.s, 0.06), 0.07 + 0.09 * _hsl.l, THREE.SRGBColorSpace);
+}
+
 /** Constrói um móvel no referencial local do contexto (ver FurnitureContext). */
 export function buildFurniture(spec: FurnitureSpec, ctx: FurnitureContext): void {
   const k = makeKit(spec, ctx);
   const fn = BUILDERS[spec.type] as ((k: Kit) => void) | undefined;
-  if (fn) {
-    fn(k);
-    return;
+  const prevTint = k.b.tint;
+  if (spec.finish === 'black') k.b.tint = blackFinish;
+  try {
+    if (fn) fn(k);
+    // Tipo desconhecido (contrato à frente deste módulo): caixa neutra em vez de quebrar o mundo.
+    else rbOn(k.b, k.w, k.h, k.d, 0.02, C.sand);
+  } finally {
+    k.b.tint = prevTint;
   }
-  // Tipo desconhecido (contrato à frente deste módulo): caixa neutra em vez de quebrar o mundo.
-  rbOn(k.b, k.w, k.h, k.d, 0.02, C.sand);
 }
