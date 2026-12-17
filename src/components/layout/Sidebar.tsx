@@ -164,6 +164,12 @@ function UserMenu({ collapsed }: { collapsed: boolean }) {
   const role = (user?.user_metadata?.role as string | undefined) ?? 'Thribus Tech';
   const initials = displayName.split(' ').map((n: string) => n[0]).slice(0, 2).join('').toUpperCase();
 
+  // Mesmo gate de módulo do menu lateral — allowedPaths null = admin (vê tudo).
+  // '/profile' entra sempre em allowedPaths (fallback de rota), então "Meu perfil"
+  // usa isAdmin direto — senão vazaria pra qualquer conta restrita por módulo.
+  const { isAdmin: userMenuIsAdmin, allowedPaths: userMenuAllowedPaths } = useAccess();
+  const canSee = (path: string) => userMenuAllowedPaths === null || userMenuAllowedPaths.has(path);
+
   const { glass, toggle: toggleGlass } = useGlass();
   const { theme, setTheme } = useTheme();
   const [showTheme, setShowTheme] = useState(false);
@@ -216,13 +222,15 @@ function UserMenu({ collapsed }: { collapsed: boolean }) {
               <div className="text-[11px] font-mono text-creme-faint truncate">{displayEmail}</div>
             </div>
           </div>
-          <MenuItem icon={<User size={16} />} label="Meu perfil" onClick={() => go('/profile')} />
-          <MenuItem icon={<Bell size={16} />} label="Notificações" onClick={() => go('/notifications')} />
-          <MenuItem icon={<Building2 size={16} />} label="Workspaces" onClick={() => go('/clients')} />
-          <MenuItem icon={<Settings size={16} />} label="Configurações" onClick={() => go('/settings')} />
-          <MenuItem icon={<Lock size={16} />} label="Vault & API Keys" onClick={() => go('/vault')} />
-          <div className="border-t border-default my-1" />
-          <MenuItem icon={<HelpCircle size={16} />} label="Ajuda & Academy" onClick={() => go('/help')} />
+          {userMenuIsAdmin && <MenuItem icon={<User size={16} />} label="Meu perfil" onClick={() => go('/profile')} />}
+          {canSee('/notifications') && <MenuItem icon={<Bell size={16} />} label="Notificações" onClick={() => go('/notifications')} />}
+          {canSee('/clients') && <MenuItem icon={<Building2 size={16} />} label="Workspaces" onClick={() => go('/clients')} />}
+          {canSee('/settings') && <MenuItem icon={<Settings size={16} />} label="Configurações" onClick={() => go('/settings')} />}
+          {canSee('/vault') && <MenuItem icon={<Lock size={16} />} label="Vault & API Keys" onClick={() => go('/vault')} />}
+          {(userMenuIsAdmin || canSee('/notifications') || canSee('/clients') || canSee('/settings') || canSee('/vault')) && (
+            <div className="border-t border-default my-1" />
+          )}
+          {canSee('/help') && <MenuItem icon={<HelpCircle size={16} />} label="Ajuda & Academy" onClick={() => go('/help')} />}
           <button
             onClick={() => setShowTheme((v) => !v)}
             className="w-full flex items-center gap-3 px-3.5 py-2.5 text-[13.5px] font-medium transition-colors text-creme-mute hover:text-creme hover:bg-surface-hover"
