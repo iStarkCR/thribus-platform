@@ -85,10 +85,17 @@ function resolvePayId(): string {
 
 export function App() {
   const initialize = useAppStore((s) => s.initialize);
+  const { user, loading: sessionLoading } = useSession();
 
+  // initialize() escopa dados por conta (workspaces → activeWorkspaceId). Precisa
+  // rodar DEPOIS que a sessão de auth resolveu e re-rodar quando o usuário logado
+  // muda (login/logout/troca) — senão workspacesApi.list() sai como anon, volta
+  // vazio e activeWorkspaceId fica null. Pra admin isso é inócuo (vê tudo), mas
+  // pra cliente derruba o gate de módulo (useAccess cai no fallback CLIENT_PATHS).
   useEffect(() => {
+    if (sessionLoading) return;
     initialize();
-  }, [initialize]);
+  }, [initialize, user?.id, sessionLoading]);
 
   // Subdomínio de pagamento — renderiza o checkout direto, sem shell nem
   // login, e sem inicializar o painel.
@@ -207,8 +214,14 @@ function GlobalPrompt() {
 function RoleGuard({ children }: { children: React.ReactNode }) {
   const { allowedPaths, loading } = useAccess();
   const { pathname } = useLocation();
-  if (!loading && allowedPaths && !allowedPaths.has(pathname)) {
-    return <Navigate to="/" replace />;
+  // Espera resolver as permissões antes de renderizar o conteúdo — senão a página
+  // default (Dashboard) pisca antes do redirect pro módulo liberado.
+  if (loading) return null;
+  if (allowedPaths && !allowedPaths.has(pathname)) {
+    // Redireciona pro PRIMEIRO path liberado (não mais '/' fixo): um usuário sem
+    // acesso ao Dashboard cairia em loop. '/profile' é fallback de último caso.
+    const fallback = [...allowedPaths].find((p) => p !== '/profile') ?? '/profile';
+    return <Navigate to={fallback} replace />;
   }
   return <>{children}</>;
 }

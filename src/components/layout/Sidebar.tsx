@@ -25,13 +25,16 @@ export function Sidebar() {
   const isMobile = useIsMobile();
   // Em mobile o drawer é sempre EXPANDIDO (a preferência de recolher só vale no desktop).
   const collapsed = collapsedPref && !isMobile;
-  const { allowedPaths } = useAccess();
+  const { allowedPaths, loading: accessLoading } = useAccess();
 
-  // allowedPaths null = admin (vê tudo). Caso contrário filtra pelos grants do
-  // usuário; grupos que ficam vazios somem.
-  const groups = NAV_ITEMS
-    .map((g) => ({ ...g, items: allowedPaths ? g.items.filter((i) => allowedPaths.has(i.path)) : g.items }))
-    .filter((g) => g.items.length > 0);
+  // Enquanto as permissões não resolvem, NÃO renderiza o menu — senão pisca a
+  // lista completa (estado default otimista) antes do filtro de workspace_modules
+  // chegar. allowedPaths null (pós-load) = admin vê tudo; durante o load = vazio.
+  const groups = accessLoading
+    ? []
+    : NAV_ITEMS
+        .map((g) => ({ ...g, items: allowedPaths ? g.items.filter((i) => allowedPaths.has(i.path)) : g.items }))
+        .filter((g) => g.items.length > 0);
 
   // Seções colapsáveis — só as principais abertas por padrão (são ~45 itens).
   // Estado persistido; o grupo da rota ativa abre sempre.
@@ -158,7 +161,7 @@ function UserMenu({ collapsed }: { collapsed: boolean }) {
   const { user, signOut, configured } = useSession();
   const displayName = (user?.user_metadata?.name as string | undefined) ?? user?.email?.split('@')[0] ?? 'Charles Andrade';
   const displayEmail = user?.email ?? 'developer@thribus.com.br';
-  const role = (user?.user_metadata?.role as string | undefined) ?? 'CEO · Thribus Tech';
+  const role = (user?.user_metadata?.role as string | undefined) ?? 'Thribus Tech';
   const initials = displayName.split(' ').map((n: string) => n[0]).slice(0, 2).join('').toUpperCase();
 
   const { glass, toggle: toggleGlass } = useGlass();
