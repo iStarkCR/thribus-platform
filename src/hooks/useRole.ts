@@ -33,6 +33,12 @@ export interface AccessState {
 export function useAccess(): AccessState {
   const { user, configured, loading: sessionLoading } = useSession();
   const activeWorkspaceId = useAppStore((s) => s.activeWorkspaceId);
+  // s.loading = initialize() do appStore ainda não resolveu activeWorkspaceId.
+  // Sem esperar isso, activeWorkspaceId chega null na 1ª renderização e o fetch
+  // abaixo trata como "conta sem workspace" → cai no fallback CLIENT_PATHS
+  // (menu completo) por um instante, até o workspace real carregar e corrigir —
+  // é o flash de menu que o usuário via mesmo com accessLoading tratado no Sidebar.
+  const workspacesLoading = useAppStore((s) => s.loading);
   const [state, setState] = useState<AccessState>({ isAdmin: true, allowedPaths: null, loading: configured });
 
   useEffect(() => {
@@ -43,6 +49,10 @@ export function useAccess(): AccessState {
     if (sessionLoading) return;
     if (!user) {
       setState({ isAdmin: false, allowedPaths: new Set(['/profile']), loading: false });
+      return;
+    }
+    if (workspacesLoading) {
+      setState((s) => ({ ...s, loading: true }));
       return;
     }
 
@@ -78,7 +88,7 @@ export function useAccess(): AccessState {
     return () => {
       active = false;
     };
-  }, [user, configured, sessionLoading, activeWorkspaceId]);
+  }, [user, configured, sessionLoading, activeWorkspaceId, workspacesLoading]);
 
   return state;
 }
