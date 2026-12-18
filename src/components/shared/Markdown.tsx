@@ -348,7 +348,32 @@ function CardList({ items, multi, onAction }: { items: CardItem[]; multi?: boole
 // Artefato (bloco ```artifact): documento/relatório longo que abre num painel
 // lateral (canvas) em vez de rolar no chat. Sem handler (ex: orbe/voz), cai pro
 // conteúdo inline pra não perder nada.
-interface ArtifactInfo { title?: string; type?: string; content: string }
+interface ArtifactInfo { title?: string; type?: string; content: string; partial?: boolean }
+
+// ```artifact sem fechamento = JSON cortado no meio (ex: retorno de demanda que a
+// ponte truncava em 6000 chars). JSON.parse não fecha, então recupera
+// title/type/content campo a campo: vira cartão com o que chegou, em vez de JSON cru.
+function salvageArtifact(body: string): ArtifactInfo | undefined {
+  const full = safeJson(body); // JSON inteiro, só faltou fechar a cerca
+  if (full && typeof full.content === 'string') return full;
+  const field = (k: string) => {
+    const m = new RegExp(`"${k}"\\s*:\\s*"`).exec(body);
+    if (!m) return undefined;
+    let raw = '';
+    for (let i = m.index + m[0].length; i < body.length; i++) {
+      const c = body[i];
+      if (c === '\\') { raw += c + (body[i + 1] ?? ''); i++; continue; }
+      if (c === '"') break;
+      raw += c === '\n' ? '\\n' : c === '\t' ? '\\t' : c === '\r' ? '' : c;
+    }
+    raw = raw.replace(/\\u[0-9a-fA-F]{0,3}$/, '');
+    if ((/\\+$/.exec(raw)?.[0].length ?? 0) % 2) raw = raw.slice(0, -1); // escape partido no corte
+    try { return JSON.parse(`"${raw}"`) as string; } catch { return undefined; }
+  };
+  const content = field('content');
+  return content ? { title: field('title'), type: field('type'), content, partial: true } : undefined;
+}
+
 function ArtifactChip({ data, onOpen }: { data: ArtifactInfo; onOpen?: (a: { title: string; type?: string; content: string }) => void }) {
   const title = String(data.title || 'Documento');
   if (!onOpen) return <div className="my-2">{/* fallback inline */}<Markdown text={data.content} /></div>;
@@ -361,7 +386,7 @@ function ArtifactChip({ data, onOpen }: { data: ArtifactInfo; onOpen?: (a: { tit
       <span className="w-9 h-9 rounded-lg bg-brand/12 text-brand-bright flex items-center justify-center shrink-0"><FileText size={17} /></span>
       <div className="min-w-0 flex-1">
         <div className="text-[14px] font-semibold text-creme truncate">{title}</div>
-        <div className="text-[11.5px] text-creme-faint">{data.type ? `${data.type} · ` : ''}abrir no painel</div>
+        <div className="text-[11.5px] text-creme-faint">{data.type ? `${data.type} · ` : ''}{data.partial ? 'incompleto (íntegra no quadro de demandas) · ' : ''}abrir no painel</div>
       </div>
       <ChevronRight size={17} className="shrink-0 text-creme-faint" />
     </button>
@@ -449,6 +474,12 @@ function MarkdownImpl({ text, className, onAction, onOpenArtifact }: { text: str
         );
         i = j + 1;
         continue;
+      }
+      // ```artifact órfã = JSON cortado: recupera o cartão e encerra (o resto da
+      // mensagem é o próprio JSON partido).
+      if (lang.toLowerCase() === 'artifact') {
+        const data = salvageArtifact(lines.slice(i + 1).join('\n'));
+        if (data) { blocks.push(<ArtifactChip key={key++} data={data} onOpen={onOpenArtifact} />); i = lines.length; continue; }
       }
       // cerca de abertura sem par (órfã) → ignora a linha da cerca em vez de
       // mostrar um ``` solto e feio (lixo de formatação do agente). O resto do
