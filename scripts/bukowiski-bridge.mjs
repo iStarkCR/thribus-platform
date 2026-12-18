@@ -1495,6 +1495,37 @@ async function tickCompaction(teamIds) {
 // raia da conversa pra não se intrometer no meio de uma resposta em andamento.
 // O próximo turno do chat recebe esse resultado como contexto (takeDemandCallbacks).
 const CALLBACK_MAX_CHARS = 6000;
+const isFenceLine = (l) => /^\s*```/.test(l);
+// Corta o retorno pro chat SEM partir bloco ```…```. O slice cego cortava o JSON
+// de um ```artifact longo (pitch, relatório) no meio: a cerca ficava órfã e o
+// painel mostrava o JSON cru com \n à mostra. ```artifact vai sempre inteiro e
+// fora da conta (vira cartão, não pesa no chat); outro bloco que não cabe sai
+// inteiro, nunca pela metade.
+function clampCallbackBody(body, max) {
+  if (body.length <= max) return { text: body, cut: false };
+  const lines = body.split('\n');
+  const out = [];
+  let used = 0;
+  let i = 0;
+  while (i < lines.length) {
+    let j = i;
+    if (isFenceLine(lines[i])) {
+      j = i + 1;
+      while (j < lines.length && !isFenceLine(lines[j])) j++;
+      if (j === lines.length) j = i; // cerca já órfã no original: segue como linha comum
+    }
+    const chunk = lines.slice(i, j + 1).join('\n');
+    if (j > i && /^\s*```artifact\b/i.test(lines[i])) { out.push(chunk); i = j + 1; continue; }
+    if (used + chunk.length > max) {
+      if (j === i) out.push(chunk.slice(0, Math.max(0, max - used)));
+      return { text: out.join('\n').trimEnd(), cut: true };
+    }
+    out.push(chunk);
+    used += chunk.length + 1;
+    i = j + 1;
+  }
+  return { text: out.join('\n'), cut: false };
+}
 async function notifyDemandCallback(d, status, text) {
   if (!d?.callback_session_id) return;
   const sessionId = d.callback_session_id;
@@ -1503,11 +1534,8 @@ async function notifyDemandCallback(d, status, text) {
   await sb.from('team_demands').update({ callback_sent_at: null }).eq('id', d.id).then(() => {}, () => {});
   const icon = status === 'done' ? '✅' : '⚠️';
   const head = status === 'done' ? 'Demanda concluída' : 'Demanda falhou';
-  const body = String(text || '').trim();
-  const shown = body.length > CALLBACK_MAX_CHARS
-    ? `${body.slice(0, CALLBACK_MAX_CHARS)}\n\n_(resposta completa no quadro de demandas)_`
-    : body;
-  const content = `${icon} **${head}:** ${d.title}\n\n${shown}`;
+  const { text: shown, cut } = clampCallbackBody(String(text || '').trim(), CALLBACK_MAX_CHARS);
+  const content = `${icon} **${head}:** ${d.title}\n\n${shown}${cut ? '\n\n_(resposta completa no quadro de demandas)_' : ''}`;
   return runOnLane(`chat:${sessionId}`, async () => {
     const { data: sess } = await sb.from('chat_sessions').select('agent_id').eq('id', sessionId).maybeSingle();
     if (!sess) { // conversa apagada — nada a entregar
