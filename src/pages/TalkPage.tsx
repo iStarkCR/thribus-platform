@@ -46,7 +46,7 @@ const FOLDER_COLORS = ['#6B8F5E', '#3b82f6', '#8b5cf6', '#ef4444', '#f59e0b', '#
 import { AgentInfoModal } from '@/components/agents/AgentInfoModal';
 import { AgentDetailModal } from '@/components/agents/AgentDetailModal';
 import { getVoiceConfig, ttsBlob, transcribeBlob, quickAck, greetLine, type VoiceConfig } from '@/services/voiceSkill';
-import { getCortexConfig, updateContextLimit, getRoutingForRefs, CONTEXT_LIMIT_MIN, CONTEXT_LIMIT_MAX, CONTEXT_LIMIT_STEP, type RoutingInfo } from '@/services/cortexBrain';
+import { getCortexConfig, getSessionContextLimit, saveSessionContextLimit, getRoutingForRefs, CONTEXT_LIMIT_MIN, CONTEXT_LIMIT_MAX, CONTEXT_LIMIT_STEP, type RoutingInfo } from '@/services/cortexBrain';
 
 const BUKOWISKI_ID = 'bukowiski-thribus';
 
@@ -1462,10 +1462,11 @@ export function TalkPage() {
     { id: 'voz', label: 'Modo voz', hint: 'conversar falando', icon: <AudioLines size={15} />, keywords: ['voz', 'voice', 'falar', 'audio'], run: () => startPanelVoice() },
     { id: 'usage', label: 'Uso do contexto', hint: 'quanto da janela já usei', icon: <BarChart3 size={15} />, keywords: ['usage', 'uso', 'contexto', 'context', 'tokens', 'janela'], run: () => {
       const tokens = active?.contextTokens ?? 0;
-      getCortexConfig().then((c) => {
-        const pct = Math.min(100, Math.round((tokens / c.contextLimitTokens) * 100));
+      Promise.all([getCortexConfig(), active ? getSessionContextLimit(active.id) : Promise.resolve(null)]).then(([c, own]) => {
+        const limit = own ?? c.contextLimitTokens;
+        const pct = Math.min(100, Math.round((tokens / limit) * 100));
         const fmt = (n: number) => (n >= 1_000_000 ? `${(n / 1e6).toFixed(2)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
-        useAppStore.getState().addToast(`Contexto: ${fmt(tokens)} / ${fmt(c.contextLimitTokens)} (${pct}%)`, 'green');
+        useAppStore.getState().addToast(`Contexto: ${fmt(tokens)} / ${fmt(limit)} (${pct}%)`, 'green');
       }).catch(() => useAppStore.getState().addToast('Não consegui checar o uso agora.', 'red'));
     } },
     { id: 'compress', label: 'Comprimir contexto', hint: 'resume e libera a janela', icon: <Archive size={15} />, keywords: ['compress', 'comprimir', 'resumir', 'compact', 'limpar contexto'], run: () => compactConversation() },
@@ -2314,7 +2315,7 @@ export function TalkPage() {
                 </button>
               )}
             </div>
-            {active && active.contextTokens > 0 && <ContextMeter tokens={active.contextTokens} />}
+            {active && active.contextTokens > 0 && <ContextMeter key={active.id} sessionId={active.id} tokens={active.contextTokens} />}
           </div>
 
           {editingFrom && (
@@ -2448,7 +2449,7 @@ export function TalkPage() {
             {/* Celular: chips de modelo e contexto dentro do composer (somem com o teclado) */}
             <div className="md:hidden flex items-center gap-1 min-w-0 flex-1 self-center">
               {!composerFocused && <CortexBrainBar sessionId={activeId} compact />}
-              {!composerFocused && active && active.contextTokens > 0 && <ContextMeter tokens={active.contextTokens} compact />}
+              {!composerFocused && active && active.contextTokens > 0 && <ContextMeter key={active.id} sessionId={active.id} tokens={active.contextTokens} compact />}
             </div>
             <button
               onClick={() => setComposerExpanded((v) => !v)}
@@ -2890,16 +2891,30 @@ function MenuRow({ icon, label, hint, onClick, disabled, active, chevron }: {
   );
 }
 
-// Janela de contexto da conversa: uso atual vs TETO configurável. Clique abre o
-// slider pra ajustar o teto na hora (mesmo valor do /cortex-brain, global).
-function ContextMeter({ tokens, compact = false }: { tokens: number; compact?: boolean }) {
-  const [limit, setLimit] = useState(CONTEXT_LIMIT_MIN);
+// Janela de contexto da conversa: uso atual vs TETO desta conversa. O padrão do time
+// vem do /cortex-brain; o slider aqui libera mais (ou menos) só pra ESTA conversa
+// (chat_sessions.context_limit_override) — processo longo sem mudar o padrão.
+function ContextMeter({ tokens, sessionId, compact = false }: { tokens: number; sessionId: string; compact?: boolean }) {
+  const [teamLimit, setTeamLimit] = useState(CONTEXT_LIMIT_MIN);
+  const [own, setOwn] = useState<number | null>(null);
+  const [draft, setDraft] = useState<number | null>(null);
   const [open, setOpen] = useState(false);
-  useEffect(() => { getCortexConfig().then((c) => setLimit(c.contextLimitTokens)).catch(() => {}); }, []);
+  useEffect(() => {
+    getCortexConfig().then((c) => setTeamLimit(c.contextLimitTokens)).catch(() => {});
+    getSessionContextLimit(sessionId).then(setOwn).catch(() => {});
+  }, [sessionId]);
+  const limit = draft ?? own ?? teamLimit;
   const pct = Math.min(100, (tokens / limit) * 100);
   const fmt = (n: number) => (n >= 1_000_000 ? `${(n / 1e6).toFixed(2)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
   const fmtLimit = (n: number) => (n >= 1_000_000 ? `${(n / 1e6).toFixed(n % 1e6 === 0 ? 0 : 1)}M` : `${Math.round(n / 1000)}k`);
-  const save = async (v: number) => { setLimit(v); try { await updateContextLimit(v); } catch { /* noop */ } };
+  const save = async (v: number | null) => {
+    const prev = own;
+    const next = v === teamLimit ? null : v;
+    setOwn(next);
+    setDraft(null);
+    try { await saveSessionContextLimit(sessionId, next); }
+    catch { setOwn(prev); useAppStore.getState().addToast('Não consegui salvar o teto desta conversa.', 'red'); }
+  };
   return (
     <div className="relative shrink-0">
       {compact ? (
@@ -2919,7 +2934,7 @@ function ContextMeter({ tokens, compact = false }: { tokens: number; compact?: b
       <button
         onClick={() => setOpen((o) => !o)}
         className="flex items-center gap-2 text-[12.5px] text-creme-faint hover:text-creme-mute transition-colors"
-        title="Teto de contexto — clique pra ajustar. Quando a conversa passa de 70% do teto, ela reseta resumindo o fio."
+        title="Teto de contexto desta conversa — clique pra ajustar. Ao passar do teto, ela compacta resumindo o fio."
       >
         <span>contexto</span>
         <div className="w-16 h-1.5 rounded-full bg-surface-3 overflow-hidden">
@@ -2933,7 +2948,7 @@ function ContextMeter({ tokens, compact = false }: { tokens: number; compact?: b
           <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
           <div className={`absolute ${compact ? 'left-0' : 'right-0'} bottom-full mb-2 z-50 w-64 rounded-xl border border-default bg-surface-2 p-3 shadow-[0_16px_40px_-12px_rgba(0,0,0,0.6)]`}>
             <div className="flex items-center justify-between mb-2">
-              <span className="text-[12px] font-semibold text-creme">Teto de contexto</span>
+              <span className="text-[12px] font-semibold text-creme">Teto desta conversa</span>
               <span className="text-[11px] font-mono text-creme-mute">{fmtLimit(limit)} tokens</span>
             </div>
             <input
@@ -2942,7 +2957,7 @@ function ContextMeter({ tokens, compact = false }: { tokens: number; compact?: b
               max={CONTEXT_LIMIT_MAX}
               step={CONTEXT_LIMIT_STEP}
               value={limit}
-              onChange={(e) => setLimit(Number(e.target.value))}
+              onChange={(e) => setDraft(Number(e.target.value))}
               onPointerUp={() => save(limit)}
               onKeyUp={() => save(limit)}
               className="w-full accent-brand-bright cursor-pointer"
@@ -2951,8 +2966,13 @@ function ContextMeter({ tokens, compact = false }: { tokens: number; compact?: b
               <span>100k · enxuto</span><span>1M · memória longa</span>
             </div>
             <p className="text-[11px] text-creme-mute mt-1.5 leading-snug">
-              Quando a conversa passa de <strong className="text-creme-mute font-semibold">{fmtLimit(Math.round(limit * 0.7))}</strong> (70% do teto), o time reseta resumindo o fio. Menor = mais barato; maior = lembra mais.
+              Ao passar de <strong className="text-creme-mute font-semibold">{fmtLimit(limit)}</strong>, a conversa compacta: resume o fio e segue. Aumente pra processos longos; o padrão do time ({fmtLimit(teamLimit)}) fica em /cortex-brain.
             </p>
+            {own != null && (
+              <button onClick={() => save(null)} className="mt-2 text-[11px] text-brand-bright hover:underline">
+                Voltar ao padrão do time ({fmtLimit(teamLimit)})
+              </button>
+            )}
           </div>
         </>
       )}

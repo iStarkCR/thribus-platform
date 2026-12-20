@@ -38,7 +38,11 @@
  */
 
 import { createClient } from '@supabase/supabase-js';
-import { initMemory, recall, saveFacts, memoryReady, listAllFacts, applyOp } from './memory.mjs';
+import { initMemory, memoryReady, ensureMemory, listAllFacts, insertFact, patchFact, applyOp } from './memory.mjs';
+import {
+  configureMemory, refreshIndex, flushQueue, memoryStats, seedBlock, relevantBlock, saveFacts, deactivateFact,
+  extractRememberBlocks,
+} from './cortex-memory.mjs';
 import { spawn, execFileSync } from 'node:child_process';
 import { readFileSync, mkdirSync, writeFileSync, readdirSync, existsSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -99,6 +103,21 @@ const HISTORY = 20; // últimas N msgs do thread como contexto
 // a sessão limpa (re-seed persona + histórico recente) em vez de resumir infinito.
 const CONTEXT_WINDOW = Number(process.env.BRIDGE_CONTEXT_WINDOW || 1_000_000);
 const CONTEXT_RESET_TOKENS = Math.round(CONTEXT_WINDOW * Number(process.env.BRIDGE_CONTEXT_RESET_PCT || 0.70));
+// Tira cwd/env/git status do system prompt (vão pra 1ª mensagem). O prefixo fixo
+// (~70k: prompt do CLI + skills + agents + CLAUDE.md + GUARD) fica idêntico entre
+// sessões e o cache é reaproveitado: medido em 20/12, 2ª sessão nova = 71k lidos do
+// cache e 0 gravados ($0,02) contra 39k regravados ($0,24) sem a flag. Nada sai do
+// contexto, só muda de lugar. Desligar: BRIDGE_EXCLUDE_DYNAMIC=0.
+const EXCLUDE_DYNAMIC = process.env.BRIDGE_EXCLUDE_DYNAMIC !== '0';
+// Menor teto de contexto aceito por conversa (CHECK de chat_sessions.context_limit_override).
+const MIN_CONTEXT_LIMIT = 100_000;
+// Orquestração de processo longo: quando a conversa cruza 60% e 80% do teto dela, o
+// turno ganha um aviso pra delegar o pesado (subagentes/demandas) e consolidar aqui.
+// Fica FORA do GUARD de propósito: A/B de 20/12 mostrou que o Bukowiski já delega
+// sozinho em tarefa pesada de um turno, e a regra sempre ligada só fez ele disparar
+// subagentes demais (custo maior, estourou o teto de gasto). Desligar: BRIDGE_ORCHESTRATE=0.
+const ORCHESTRATE = process.env.BRIDGE_ORCHESTRATE !== '0';
+const DELEGATE_BANDS = [0.6, 0.8];
 
 // Log com data/hora (fuso Brasil). Sem isso o log não dizia QUANDO a ponte caiu
 // ou reiniciou — impossível correlacionar queda com reboot/deploy.
@@ -125,6 +144,13 @@ try {
 } catch { /* noop */ }
 
 const sb = createClient(URL, KEY, { auth: { persistSession: false } });
+// Memória: fonte da verdade no banco da VPS (memory.mjs); busca num índice local
+// (cortex-memory.mjs) que sobrevive a queda do túnel. O Supabase só entra pra ler a
+// chave OpenAI do embedding (agent_voice_config) e pro espelho do painel.
+configureMemory({
+  sb,
+  store: { ready: memoryReady, listAll: listAllFacts, insert: insertFact, patch: patchFact },
+});
 
 // ── Rede pós-boot: NÃO derrubar o processo por blip transitório ──────────────
 // Logo após o Mac reiniciar, DNS/rede ainda instabiliza e chamadas assíncronas
@@ -577,7 +603,10 @@ const GUARD =
   'JSON: [{"fact":"frase curta auto-contida","category":"preferencia|decisao|projeto|pessoa|sistema|fato",' +
   '"entity":"opcional"}]. A ponte grava sozinha e remove o bloco — você só confirma em 1 frase ' +
   'natural ("Guardado: …"). Seja PARCIMONIOSO: nada de tarefa pontual, estado efêmero, óbvio, ' +
-  'nem repetir fato que você já sabe. Qualidade, não volume.\n\n' +
+  'nem repetir fato que você já sabe. Qualidade, não volume. A cada mensagem, os fatos da memória ' +
+  'ligados ao assunto chegam num bloco [Memória relevante…]: use quando ajudar, sem repetir de volta. ' +
+  'Se um fato dali estiver ERRADO ou DESATUALIZADO, grave o certo com "replaces":"<trecho literal do ' +
+  'fato antigo>" no mesmo item do ```remember — a ponte desativa o antigo.\n\n' +
   'DESPACHO (só você, supervisor): quando o Charles pedir pra CRIAR/DESPACHAR tarefas pro time ' +
   '("manda o Atlas fazer X", "cria uma demanda pra Y", "quebra isso e distribui pro time"), emita um ' +
   'bloco ```demands com array JSON: [{"title":"…","description":"…","agent":"<id ou nome do colaborador>",' +
@@ -625,6 +654,65 @@ function applyReplyContext(content) {
   return `[O Charles está respondendo a ${origem}: "${reply.text}"]\n\n${body}`;
 }
 
+// ── Memória (Supabase cortex_memory) ─────────────────────────────────────────
+// Texto que vira a busca de memória: o corpo da mensagem + a citação, se houver.
+function memoryQuery(content) {
+  const { reply, body } = parseReplyContent(content);
+  return reply ? `${body}\n${reply.text}` : body;
+}
+// Fatos já injetados por sessão do claude: o bloco por mensagem só manda o que é
+// NOVO pra ela (senão o mesmo fato entraria de novo a cada turno e inflaria a sessão).
+const memInjected = new Map(); // chat_session_id → { claudeId, ids: Set }
+function injectedIds(sessionId, claudeId) {
+  const e = sessionId && claudeId ? memInjected.get(sessionId) : null;
+  return e && e.claudeId === claudeId ? e.ids : new Set();
+}
+function rememberInjected(sessionId, claudeId, ids, fresh) {
+  if (!sessionId || !claudeId) return;
+  let e = memInjected.get(sessionId);
+  if (fresh || !e || e.claudeId !== claudeId) {
+    e = { claudeId, ids: new Set() };
+    memInjected.set(sessionId, e);
+  }
+  for (const id of ids) e.ids.add(id);
+}
+// Gatilho de delegação: avisa 1x por faixa (60%, 80% do teto) por sessão do claude.
+const delegateBand = new Map(); // chat_session_id → { claudeId, band }
+function delegateNote(agent, sessionId, claudeId, ctxTokens, ctxLimit) {
+  if (!ORCHESTRATE || !sessionId || !claudeId || !ctxTokens || !ctxLimit) return { text: '', band: 0 };
+  const pct = ctxTokens / ctxLimit;
+  const band = DELEGATE_BANDS.filter((b) => pct >= b).pop() || 0;
+  const prev = delegateBand.get(sessionId);
+  const seen = prev && prev.claudeId === claudeId ? prev.band : 0;
+  if (!band || band <= seen) return { text: '', band: 0 };
+  const k = (n) => `${Math.round(n / 1000)}k`;
+  const longStep = agent.id === BUKOWISKI_ID ? ' Etapa longa que pode rodar em background vai num bloco ```demands.' : '';
+  return {
+    band,
+    text:
+      `[SISTEMA — esta conversa já usa ${Math.round(pct * 100)}% do teto de contexto (${k(ctxTokens)} de ${k(ctxLimit)}). ` +
+      `Daqui pra frente, o que for pesado (ler muitos arquivos, tabelas, logs ou sistemas) vai pra subagentes pela ` +
+      `tool Task, com o especialista certo, pedindo de volta só os dados concretos (tabela, números, IDs, paths) e até ` +
+      `3 linhas de conclusão.${longStep} Aqui fica o plano, as decisões e a consolidação final, completa como sempre. ` +
+      `Se o processo precisar de mais espaço, o Charles pode aumentar o teto desta conversa no chat.]\n\n`,
+  };
+}
+
+// Grava os fatos de um bloco ```remember; item com "replaces" desativa o fato antigo.
+async function persistRemember(agent, facts) {
+  if (!facts.length) return 0;
+  for (const f of facts) {
+    if (typeof f.replaces === 'string') await deactivateFact(agent.id, f.replaces).catch(() => {});
+  }
+  return saveFacts(agent.id, facts).catch(() => 0);
+}
+// Demanda nasce em sessão nova: leva o bloco fixo + os fatos ligados à tarefa.
+async function demandMemory(agentId, query) {
+  const rel = await relevantBlock(agentId, query, new Set());
+  const seed = await seedBlock(agentId, new Set(rel.ids));
+  return [seed.text, rel.text].filter(Boolean).join('\n\n');
+}
+
 function buildPrompt(agent, history, content, seed = null, memoryBlock = '') {
   let ctx = '';
   if (seed) {
@@ -633,17 +721,22 @@ function buildPrompt(agent, history, content, seed = null, memoryBlock = '') {
     ctx =
       `Resumo do contexto desta conversa até aqui (ela foi COMPACTADA — você não tem ` +
       `o histórico completo; use este resumo como sua memória):\n${seed}\n\n`;
-  } else {
-    const transcript = history
-      .map((m) => {
-        // Mensagens do histórico podem carregar o marcador de reply — expande em
-        // texto legível ("[respondendo a: …] corpo") em vez de vazar o marcador cru.
-        const { reply, body } = parseReplyContent(m.content);
-        const c = reply ? `[resp. a: "${reply.text}"] ${body}` : body;
-        return `${m.role === 'user' ? 'Charles' : agent.name}: ${c}`;
-      })
-      .join('\n');
-    ctx = transcript ? `Histórico recente da conversa:\n${transcript}\n\n` : '';
+  }
+  const transcript = history
+    .map((m) => {
+      // Mensagens do histórico podem carregar o marcador de reply — expande em
+      // texto legível ("[respondendo a: …] corpo") em vez de vazar o marcador cru.
+      const { reply, body } = parseReplyContent(m.content);
+      const c = reply ? `[resp. a: "${reply.text}"] ${body}` : body;
+      return `${m.role === 'user' ? 'Charles' : agent.name}: ${c}`;
+    })
+    .join('\n');
+  // Com resumo, o histórico são só as mensagens DEPOIS da compactação (antes elas
+  // sumiam: todo reinício semeava só o resumo velho).
+  if (transcript) {
+    ctx += seed
+      ? `Mensagens trocadas depois desse resumo:\n${transcript}\n\n`
+      : `Histórico recente da conversa:\n${transcript}\n\n`;
   }
   const mem = memoryBlock ? `${memoryBlock}\n\n` : '';
   const task = `${mem}${ctx}Nova mensagem do Charles:\n${content}`;
@@ -740,7 +833,8 @@ function runClaude(prompt, opts = {}) {
     // time interno → acesso total; gates ficam por conta da persona do agente
     const args = [
       '-p', prompt,
-      '--append-system-prompt', GUARD,
+      ...(opts.noGuard ? [] : ['--append-system-prompt', GUARD]),
+      ...(EXCLUDE_DYNAMIC ? ['--exclude-dynamic-system-prompt-sections'] : []),
       '--output-format', 'stream-json',
       '--verbose',
       '--include-partial-messages', // deltas de texto → streaming ao vivo no painel
@@ -916,6 +1010,7 @@ async function stampFinished(msgId, startedAt, patch = {}) {
 // modelo ainda não viu — entram como contexto no próximo turno, pra conversa
 // continuar em cima do que a demanda entregou. Só marca como consumido DEPOIS que
 // o turno deu certo (markCallbacksConsumed) — turno cancelado/falho não perde o retorno.
+const CALLBACK_CTX_CHARS = 4000; // por retorno; o completo fica no card da demanda
 async function takeDemandCallbacks(sessionId) {
   const none = { ctx: '', rows: [] };
   if (!sessionId) return none;
@@ -928,7 +1023,10 @@ async function takeDemandCallbacks(sessionId) {
       .order('created_at', { ascending: true })
       .limit(5);
     if (!data?.length) return none;
-    const items = data.map((r) => `- ${r.content.replace(/<!--[\s\S]*?-->/g, '').slice(0, 2500)}`).join('\n\n');
+    const items = data.map((r) => {
+      const c = r.content.replace(/<!--[\s\S]*?-->/g, '');
+      return `- ${c.length > CALLBACK_CTX_CHARS ? `${c.slice(0, CALLBACK_CTX_CHARS)}… (completo no card da demanda)` : c}`;
+    }).join('\n\n');
     return {
       ctx: `[RETORNO DE DEMANDAS — enquanto isso, demandas que saíram desta conversa terminaram no quadro. ` +
         `Use como contexto pra continuar:\n${items}]\n\n`,
@@ -971,14 +1069,14 @@ async function processMessageInner(msg, startedAt) {
   // Sessão do claude desta conversa (memória otimizada via --resume).
   const { data: sess } = await sb
     .from('chat_sessions')
-    .select('claude_session_id,context_tokens,working_dir,context_seed,model_override,effort_override')
+    .select('claude_session_id,context_tokens,working_dir,context_seed,compacted_at,model_override,effort_override,context_limit_override')
     .eq('id', msg.session_id)
     .maybeSingle();
   let resumeId = sess?.claude_session_id || null;
-  // Anti-bloat: se o contexto acumulado passou do teto (cortex_brain_config — o
-  // Charles controla em /cortex-brain, 250k a 1M), NÃO resume — reinicia a sessão
-  // limpa (re-seed persona + histórico recente) e zera o acúmulo.
-  const ctxLimit = BRAIN.contextLimitTokens || CONTEXT_RESET_TOKENS;
+  // Anti-bloat: se o contexto acumulado passou do teto, NÃO resume — reinicia a sessão
+  // limpa (re-seed persona + histórico recente) e zera o acúmulo. Teto = o desta
+  // conversa (slider do chat, processo longo) ou o padrão do time (/cortex-brain).
+  const ctxLimit = sess?.context_limit_override || BRAIN.contextLimitTokens || CONTEXT_RESET_TOKENS;
   if (msg.is_voice) {
     const vs = voiceSessions.get(msg.session_id);
     resumeId = vs && vs.ctx < VOICE_CONTEXT_RESET ? vs.claudeId : null;
@@ -1010,6 +1108,15 @@ async function processMessageInner(msg, startedAt) {
     : '';
   const callbacks = msg.is_voice ? { ctx: '', rows: [] } : await takeDemandCallbacks(msg.session_id);
   const content = recoveredNote + callbacks.ctx + voiceContext + applyReplyContext(msg.content) + attachNote(files) + voiceNote;
+  // Memória por mensagem: fatos ligados AO QUE FOI PERGUNTADO, fora os que esta sessão
+  // do claude já recebeu. Voz pula (latência); a sessão de voz nasce com o bloco fixo.
+  const memQuery = memoryQuery(msg.content);
+  const noMem = { text: '', ids: [] };
+  const turnMem = msg.is_voice ? noMem : await relevantBlock(agent.id, memQuery, injectedIds(msg.session_id, resumeId));
+  const withMem = (m, c) => (m.text ? `${m.text}\n\n${c}` : c);
+  let memIds = turnMem.ids;
+  let freshSession = false;
+  const delegate = msg.is_voice ? { text: '', band: 0 } : delegateNote(agent, msg.session_id, resumeId, sess?.context_tokens, ctxLimit);
 
   let evSeq = msg.meta?.recovered ? await nextStepSeq(msg.id) : 0;
   const onEvent = (e) => {
@@ -1106,7 +1213,11 @@ async function processMessageInner(msg, startedAt) {
     if (resumeId) {
       // retoma a sessão: manda SÓ a mensagem nova (persona/histórico já estão lá)
       try {
-        r = await runClaude(content, { ...opts, resumeSessionId: resumeId });
+        r = await runClaude(withMem(turnMem, delegate.text + content), { ...opts, resumeSessionId: resumeId });
+        if (delegate.band) {
+          delegateBand.set(msg.session_id, { claudeId: r.sessionId || resumeId, band: delegate.band });
+          console.log(`[orquestração] conversa ${msg.session_id} em ${Math.round(delegate.band * 100)}%+ do teto → aviso de delegação`);
+        }
       } catch (e) {
         if (ctl.cancelled) throw e;
         // Timeout NÃO é "sessão inválida": re-executar do zero dobrava a espera
@@ -1119,38 +1230,36 @@ async function processMessageInner(msg, startedAt) {
     }
     if (!r) {
       if (ctl.cancelled) throw new Error('cancelado');
-      // inicia (ou reinicia) a sessão semeando o contexto. Se a conversa foi
-      // COMPACTADA (caminho C), semeia com o resumo curado; senão, com o
-      // histórico RECENTE cru (comportamento padrão).
+      // inicia (ou reinicia) a sessão semeando o contexto: histórico RECENTE cru ou,
+      // se a conversa foi COMPACTADA (caminho C), o resumo curado + as mensagens que
+      // vieram DEPOIS dele (antes essas sumiam em todo reinício pós-compactação).
       let recent = [];
-      if (!sess?.context_seed) {
-        const { data: history } = await sb
+      if (!sess?.context_seed || sess?.compacted_at) {
+        let histQ = sb
           .from('collaborator_messages')
           .select('role,content,created_at')
           .eq('session_id', msg.session_id)
+          .neq('id', msg.id) // a msg atual já vai como "Nova mensagem"
+          .neq('role', 'system') // marcador de compactação
           .or('role.eq.user,status.eq.done') // user: sempre (mesmo se erraram); assistant: só done (respostas completas)
           .order('created_at', { ascending: false })
           .limit(HISTORY);
+        if (sess?.context_seed) histQ = histQ.gt('created_at', sess.compacted_at);
+        const { data: history } = await histQ;
         recent = (history ?? []).reverse(); // mais recentes, em ordem cronológica
       }
-      // Recall só no (re)seed → entra 1x e fica cacheado na sessão (custo ~zero/turno).
-      const memoryBlock = await recall(agent.id).catch(() => '');
-      r = await runClaude(buildPrompt(agent, recent, content, sess?.context_seed || null, memoryBlock), opts);
+      // Sessão nova não recebeu nada ainda: se o resume falhou, refaz a busca sem
+      // excluir o que só a sessão antiga tinha visto. O bloco fixo entra 1x e fica no cache.
+      const seedMem = resumeId && !msg.is_voice ? await relevantBlock(agent.id, memQuery, new Set()) : turnMem;
+      const seed = await seedBlock(agent.id, new Set(seedMem.ids));
+      memIds = [...seed.ids, ...seedMem.ids];
+      freshSession = true;
+      r = await runClaude(buildPrompt(agent, recent, withMem(seedMem, content), sess?.context_seed || null, seed.text), opts);
     }
     if (ctl.cancelled) throw new Error('cancelado');
+    if (!msg.is_voice) rememberInjected(msg.session_id, r.sessionId, memIds, freshSession);
 
     let reply = r.text;
-    // Comando de memória: o colaborador emite um bloco ```remember pra gravar fatos
-    // de longo prazo sob comando ("guarda na memória que X") ou proativamente. A ponte
-    // salva e remove o bloco do texto — a confirmação natural dele permanece.
-    if (memoryReady() && /```remember/i.test(reply)) {
-      const { facts, clean } = extractRememberBlocks(reply);
-      if (facts.length) {
-        const n = await saveFacts(agent.id, facts).catch(() => 0);
-        if (n) console.log(`[memory] +${n} fato(s) sob comando (${agent.name})`);
-      }
-      reply = clean || 'Guardado na memória.';
-    }
     // Despacho: o Bukowiski (supervisor) pode emitir ```demands no chat pra jogar
     // tarefas na fila do time — a ponte cria as demandas e remove o bloco do texto.
     let demandsCreated = false;
@@ -1220,6 +1329,16 @@ async function processMessageInner(msg, startedAt) {
       } catch (e) {
         console.error(`[anti-promessa] re-execução falhou: ${e.message} — mantendo resposta original`);
       }
+    }
+
+    // Comando de memória: o colaborador emite um bloco ```remember pra gravar fatos
+    // de longo prazo sob comando ("guarda na memória que X") ou proativamente. A ponte
+    // salva e remove o bloco do texto (sempre — com a VPS fora, o fato vai pra fila).
+    if (/```remember/i.test(reply)) {
+      const { facts, clean } = extractRememberBlocks(reply);
+      const n = await persistRemember(agent, facts);
+      if (n) console.log(`[memória] +${n} fato(s) sob comando (${agent.name})`);
+      reply = clean || 'Guardado na memória.';
     }
 
     if (!reply && !asstId) throw new Error('resposta vazia do claude');
@@ -1413,27 +1532,8 @@ async function compactSession(sess, agent) {
   extractAndSaveMemory(sess.agent_id, agent, summary, cwd).catch((e) => console.error('[memory] extract falhou:', e.message));
 }
 
-// Extrai blocos ```remember [...] da resposta → fatos pra memória + texto limpo (sem o
-// bloco). Aceita array ou objeto único; bloco malformado é só removido do texto.
-function extractRememberBlocks(text) {
-  const facts = [];
-  const clean = String(text || '')
-    .replace(/```remember\s*([\s\S]*?)```/gi, (_, body) => {
-      try {
-        const parsed = JSON.parse(body.trim());
-        for (const f of (Array.isArray(parsed) ? parsed : [parsed])) {
-          if (f && typeof f.fact === 'string' && f.fact.trim()) facts.push(f);
-        }
-      } catch { /* malformado: ignora os fatos, mas remove o bloco do texto */ }
-      return '';
-    })
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-  return { facts, clean };
-}
-
 // Extrai fatos duráveis do resumo da conversa e grava na memória de longo prazo.
-// Roda só se a memória estiver no ar; usa Haiku (centavos) sobre texto curto.
+// Usa Haiku (centavos) sobre texto curto, sem o GUARD do chat.
 const EXTRACT_FACTS_PROMPT =
   'Do RESUMO abaixo, extraia apenas FATOS DURÁVEIS que valha a pena LEMBRAR em conversas ' +
   'futuras: preferências do Charles, decisões firmes, fatos sobre a Thribus/produtos/pessoas/' +
@@ -1443,11 +1543,11 @@ const EXTRACT_FACTS_PROMPT =
   '"entity":"opcional","confidence":0.5-1.0}]. Máx 8 itens. Se não houver nada durável, devolva [].';
 
 async function extractAndSaveMemory(agentId, agent, summary, cwd) {
-  if (!memoryReady() || !summary || summary.length < 80) return;
+  if (!summary || summary.length < 80) return;
   let r;
   try {
     r = await runClaude(`${EXTRACT_FACTS_PROMPT}\n\nRESUMO:\n${summary}`, {
-      model: 'haiku', maxBudgetUsd: 0.1, cwd, timeoutMs: 60000,
+      model: 'haiku', maxBudgetUsd: 0.1, cwd, timeoutMs: 60000, noGuard: true,
     });
   } catch (e) { console.error('[memory] extract claude falhou:', e.message); return; }
   const m = String(r?.text || '').match(/\[[\s\S]*\]/); // primeiro array JSON
@@ -1456,7 +1556,7 @@ async function extractAndSaveMemory(agentId, agent, summary, cwd) {
   try { facts = JSON.parse(m[0]); } catch { return; }
   if (!Array.isArray(facts) || !facts.length) return;
   const n = await saveFacts(agentId, facts);
-  if (n) console.log(`[memory] +${n} fato(s) de ${agent.name} (sessão compactada)`);
+  if (n) console.log(`[memória] +${n} fato(s) de ${agent.name} (sessão compactada)`);
 }
 
 // Sessões com compactação EM ANDAMENTO — a compactação leva ~10-30s (chamada ao
@@ -1465,18 +1565,29 @@ async function extractAndSaveMemory(agentId, agent, summary, cwd) {
 const _compacting = new Set();
 async function tickCompaction(teamIds) {
   // Manual (botão "Compactar" → compact_requested) OU automático (contexto passou
-  // do teto do painel). Em ambos, gera resumo curado em vez do corte cego.
-  const ctxLimit = BRAIN.contextLimitTokens || CONTEXT_RESET_TOKENS;
+  // do teto). Em ambos, gera resumo curado em vez do corte cego. Teto = o da conversa
+  // (context_limit_override) ou o padrão do time; o filtro grosso vai no banco (o
+  // menor teto possível) e o fino aqui.
+  const teamLimit = BRAIN.contextLimitTokens || CONTEXT_RESET_TOKENS;
   // MANUAL (botão → compact_requested) funciona pra qualquer conversa, inclusive
   // espelho. AUTO (passou do teto) só nas DIGITADAS (source='panel') — não dispara
-  // sozinho nas sessões do Claude Code (que o Charles controla no próprio CC).
+  // sozinho nas sessões do Claude Code (que o Charles controla no próprio CC) — e só
+  // nas ATIVAS (mexidas nas últimas 2h): baixar o teto não pode disparar uma rajada
+  // de compactações caras em conversas paradas há semanas (eram 22 acima de 250k em
+  // 20/12). Conversa parada que voltar acima do teto recomeça semeada (resumo +
+  // mensagens recentes + memória), sem chamada extra.
+  const activeSince = new Date(Date.now() - 2 * 3600_000).toISOString();
   const { data: rows, error } = await sb
     .from('chat_sessions')
-    .select('id,agent_id,user_id,claude_session_id,working_dir,context_tokens,compact_requested,source')
-    .or(`compact_requested.eq.true,and(context_tokens.gt.${ctxLimit},source.eq.panel)`)
-    .limit(3);
+    .select('id,agent_id,user_id,claude_session_id,working_dir,context_tokens,compact_requested,source,context_limit_override')
+    .or(`compact_requested.eq.true,and(context_tokens.gt.${MIN_CONTEXT_LIMIT},source.eq.panel,updated_at.gt.${activeSince})`)
+    .order('context_tokens', { ascending: false })
+    .limit(20);
   if (error) { console.error('[compact poll erro]', error.message); return; }
-  for (const sess of rows ?? []) {
+  const due = (rows ?? [])
+    .filter((r) => r.compact_requested || r.context_tokens > (r.context_limit_override || teamLimit))
+    .slice(0, 3);
+  for (const sess of due) {
     if (!teamIds.has(sess.agent_id)) continue;
     if (_compacting.has(sess.id)) continue; // já em andamento → não re-enfileira
     _compacting.add(sess.id);
@@ -1617,7 +1728,12 @@ async function processDemandInner(d, teamIds) {
     (d.description ? `\n\n${detailLabel}:\n${d.description}` : '') +
     orchestrateNote +
     `\n\nExecute a demanda de ponta a ponta. No final, devolva um resumo curto do que foi feito ` +
-    `e, se algo precisa da decisão do Charles (gastar dinheiro, mexer em produção, etc.), diga claramente o que falta.`;
+    `e, se algo precisa da decisão do Charles (gastar dinheiro, mexer em produção, etc.), diga claramente o que falta.` +
+    (ORCHESTRATE && d.callback_session_id
+      ? `\n\nEsta demanda é parte de um processo maior: o resultado volta pra conversa de origem e é consolidado lá. ` +
+        `Entregue o RESULTADO completo primeiro (o entregável, tabelas, números, IDs, paths, links), sem narrar o ` +
+        `processo, e feche com no máximo 3 linhas de conclusão + o que falta decidir.`
+      : '');
 
   let evSeq = await nextStepSeq(d.id);
   const onEvent = (e) => {
@@ -1625,13 +1741,20 @@ async function processDemandInner(d, teamIds) {
     recordRunEvent({ userId: d.user_id, scope: 'demand', refId: d.id, seq: evSeq++, label: e.label, detail: e.detail, input: e.input, toolUseId: e.toolUseId });
   };
   const runOpts = demandRunOpts(d, onEvent, await demandCwd(d));
-  const r = await runClaude(buildPrompt(agent, [], task), runOpts);
+  const mem = await demandMemory(agent.id, `${d.title}\n${d.description || ''}`);
+  const r = await runClaude(buildPrompt(agent, [], task, null, mem), runOpts);
   // Persiste o custo no ledger ASSIM QUE o run volta — antes de qualquer throw/
   // decomposição. Se algo abaixo falhar e a demanda cair no auto-retry, o gasto já
   // está em cortex_usage (recordUsage tem try/catch interno, não muda o fluxo).
   await recordUsage({ userId: d.user_id, agentId: d.agent_id, kind: 'demand', refId: d.id, usage: r.usage, routing: demandRouting(d, runOpts) });
   let result = r.text;
   if (!result) throw new Error('resposta vazia do claude');
+  if (/```remember/i.test(result)) {
+    const { facts, clean } = extractRememberBlocks(result);
+    const n = await persistRemember(agent, facts);
+    if (n) console.log(`[memória] +${n} fato(s) na demanda (${agent.name})`);
+    result = clean || 'Guardado na memória.';
+  }
 
   // Decomposição: SÓ o orquestrador (demanda orchestrate, ou o próprio Bukowiski) pode
   // emitir ```demands → sub-demandas na fila. Espelha o gate do chat — sem isso um
@@ -1965,9 +2088,16 @@ async function processDemandReply(m) {
     recordRunEvent({ userId: d.user_id, scope: 'demand', refId: d.id, seq: evSeq++, label: e.label, detail: e.detail, input: e.input, toolUseId: e.toolUseId });
   };
   const runOpts = demandRunOpts(d, onEvent, await demandCwd(d));
-  const r = await runClaude(buildPrompt(agent, [], thread), runOpts);
-  const result = r.text;
+  const mem = await demandMemory(agent.id, `${d.title}\n${m.content}`);
+  const r = await runClaude(buildPrompt(agent, [], thread, null, mem), runOpts);
+  let result = r.text;
   if (!result) throw new Error('resposta vazia do claude');
+  if (/```remember/i.test(result)) {
+    const { facts, clean } = extractRememberBlocks(result);
+    const n = await persistRemember(agent, facts);
+    if (n) console.log(`[memória] +${n} fato(s) na demanda (${agent.name})`);
+    result = clean || 'Guardado na memória.';
+  }
 
   await sb.from('demand_messages').insert({
     demand_id: d.id, user_id: d.user_id, role: 'assistant',
@@ -2152,11 +2282,20 @@ console.log(
     '  chat + demandas (Kanban) + respostas no thread · uso em cortex_usage\n' +
     '  agentes de cliente: ignorados',
 );
-// Espelho da memória de longo prazo pro painel (padrão fs_browse_requests): PUSH das
-// ops que o painel marcou (pending_op) → VPS, e PULL (throttle 30s) dos fatos → mirror.
+// Memória (fonte da verdade: VPS). A cada ciclo: reabre o túnel se caiu; sobe a
+// fila do que foi gravado com a VPS fora; recarrega o índice de busca (60s); PUSH
+// das edições do painel (cortex_memory.pending_op) → VPS; PULL (30s) VPS → espelho.
 let _lastMemPull = 0;
+let _lastIndexRefresh = 0;
 async function tickMemorySync() {
+  await ensureMemory();
   if (!memoryReady()) return;
+  const flushed = await flushQueue();
+  if (flushed) console.log(`[memória] ${flushed} gravação(ões) da fila subiram pra VPS`);
+  if (flushed || Date.now() - _lastIndexRefresh > 60_000) {
+    _lastIndexRefresh = Date.now();
+    await refreshIndex();
+  }
   // PUSH — ops do painel (add/edit/delete) → VPS
   try {
     const { data: ops } = await sb.from('cortex_memory').select('*').not('pending_op', 'is', null).limit(50);
@@ -2180,23 +2319,33 @@ async function tickMemorySync() {
   try {
     const facts = await listAllFacts();
     if (!facts) return; // indisponível: não mexe no mirror
-    const { data: mirror } = await sb.from('cortex_memory').select('id,remote_id,pending_op');
+    const { data: mirror } = await sb
+      .from('cortex_memory')
+      .select('id,remote_id,pending_op,agent_id,category,entity,fact,confidence,active');
     const byRemote = new Map((mirror ?? []).filter((m) => m.remote_id != null).map((m) => [String(m.remote_id), m]));
     const pendingRemote = new Set((mirror ?? []).filter((m) => m.pending_op).map((m) => String(m.remote_id)));
-    const seen = new Set();
+    const same = (a, b) =>
+      a.agent_id === b.agent_id && (a.category ?? null) === (b.category ?? null) &&
+      (a.entity ?? null) === (b.entity ?? null) && a.fact === b.fact &&
+      Math.abs(Number(a.confidence) - Number(b.confidence)) < 1e-6 && !!a.active === !!b.active;
+    let changed = 0;
     for (const f of facts) {
-      seen.add(String(f.id));
       if (pendingRemote.has(String(f.id))) continue; // não sobrescreve edição local pendente
       const row = {
         remote_id: f.id, agent_id: f.agent_id, category: f.category, entity: f.entity,
         fact: f.fact, confidence: f.confidence, active: f.active,
-        pending_op: null, synced_at: new Date().toISOString(),
       };
       const existing = byRemote.get(String(f.id));
-      if (existing) await sb.from('cortex_memory').update(row).eq('id', existing.id);
-      else await sb.from('cortex_memory').insert(row);
+      // Antes: UPDATE em TODAS as linhas a cada 30s (554 requests + updated_at reescrito no espelho).
+      if (existing && same(existing, row)) continue;
+      const stamped = { ...row, pending_op: null, synced_at: new Date().toISOString() };
+      if (existing) await sb.from('cortex_memory').update(stamped).eq('id', existing.id);
+      else await sb.from('cortex_memory').insert(stamped);
+      changed++;
     }
+    if (changed) console.log(`[memória] espelho do painel: ${changed} fato(s) atualizado(s)`);
     // some da VPS (e sem op local) → remove do espelho
+    const seen = new Set(facts.map((f) => String(f.id)));
     for (const m of mirror ?? []) {
       if (m.remote_id != null && !seen.has(String(m.remote_id)) && !m.pending_op) {
         await sb.from('cortex_memory').delete().eq('id', m.id);
@@ -2454,7 +2603,15 @@ try {
   }
 } catch (e) { console.error('[boot] reclaim de demandas órfãs falhou:', e.message); }
 
-await initMemory(); // memória de longo prazo (best-effort: se falhar, segue sem)
+await initMemory(); // banco da VPS (best-effort; ensureMemory reabre se cair)
+await refreshIndex();
+{
+  const st = memoryStats();
+  console.log(
+    `[memória] banco da VPS ${memoryReady() ? 'no ar' : 'fora (reconecta sozinho; busca segue no índice local)'} · ` +
+      `índice: ${st.facts} fatos, ${st.withVector} com embedding · fila: ${st.queued}`,
+  );
+}
 try { lastTeamIds = await loadTeamIds(); } catch { /* o loop tenta de novo */ }
 startChatPoller();
 startMemorySync();

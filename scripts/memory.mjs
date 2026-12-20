@@ -7,10 +7,10 @@
  * por um TÚNEL SSH: descobre o IP do container na rede Docker no boot e abre
  * `ssh -L <porta local>:<ip do container>:5432`. O pg client conecta em localhost.
  *
- * Filosofia de custo (ver método no chat): o RECALL entra UMA vez no seed da sessão
- * (cacheado pelo prompt cache; ~zero por turno) e tem TETO de tokens; a ESCRITA pega
- * carona na compactação (input curto, modelo barato). Tudo best-effort: se a memória
- * cair, a ponte segue normal — memória nunca derruba o chat.
+ * É a FONTE DA VERDADE da memória. A busca por relevância roda num índice local na
+ * ponte (cortex-memory.mjs), recarregado daqui; o painel vê o espelho cortex_memory
+ * no Supabase (tickMemorySync). Se o túnel cair, ensureMemory() reabre sozinho com
+ * backoff (antes ficava fora até alguém reiniciar a ponte — caso de 19/12/2026).
  *
  * Env (todas opcionais — sem elas a memória fica desligada e a ponte avisa):
  *   MEMORY_ENABLED=1
@@ -22,8 +22,6 @@
  *   MEMORY_PG_USER="postgres"
  *   MEMORY_PG_PASSWORD="..."                 # senha do Postgres (fica só aqui, no Mac)
  *   MEMORY_LOCAL_PORT="6543"                 # porta local do túnel
- *   MEMORY_RECALL_LIMIT="40"                 # nº máx de fatos no recall
- *   MEMORY_RECALL_MAXCHARS="2000"            # teto de chars do bloco de memória
  */
 
 import { spawn, execFile } from 'node:child_process';
@@ -41,8 +39,6 @@ const cfg = {
   user: process.env.MEMORY_PG_USER || 'postgres',
   password: process.env.MEMORY_PG_PASSWORD || '',
   localPort: Number(process.env.MEMORY_LOCAL_PORT || 6543),
-  recallLimit: Number(process.env.MEMORY_RECALL_LIMIT || 40),
-  recallMaxChars: Number(process.env.MEMORY_RECALL_MAXCHARS || 2000),
 };
 
 let pool = null;
@@ -93,6 +89,10 @@ function openTunnel(ip) {
     let exited = false;
     child.stderr.on('data', (d) => console.error('[memory ssh]', String(d).trim()));
     child.on('exit', () => { exited = true; ready = false; });
+    // Sem este listener, um erro de spawn (ENOENT/recurso pós-boot) vira 'error'
+    // sem handler → uncaughtException → mata o Node. Loga e rejeita a promise
+    // (initMemory tem try/catch e segue sem memória).
+    child.on('error', (e) => { ready = false; if (!exited) reject(e); });
     waitPort(cfg.localPort)
       .then(() => { if (exited) reject(new Error('túnel ssh saiu antes de abrir')); else resolve(child); })
       .catch(reject);
@@ -110,6 +110,9 @@ export async function initMemory() {
       host: '127.0.0.1', port: cfg.localPort, database: cfg.db, user: cfg.user, password: cfg.password,
       max: 2, idleTimeoutMillis: 30000, connectionTimeoutMillis: 8000,
     });
+    // pg emite 'error' em cliente idle (ex.: túnel ssh cai com rede instável no
+    // boot). Sem este listener o evento vira uncaughtException → mata o Node.
+    pool.on('error', (e) => { console.error('[memory pool]', e.message); ready = false; });
     await pool.query('select 1');
     ready = true;
     console.log(`[memory] no ar · ${cfg.db}.memory_facts via túnel ssh (container ${cfg.container} ${ip}:5432 → localhost:${cfg.localPort})`);
@@ -119,72 +122,6 @@ export async function initMemory() {
     ready = false;
     return false;
   }
-}
-
-/**
- * Bloco de memória pro seed do colaborador. Top-N fatos ATIVOS por confiança ×
- * recência, com teto de chars. Devolve '' se vazio/indisponível (nunca lança).
- */
-export async function recall(agentId) {
-  if (!ready || !pool) return '';
-  try {
-    const { rows } = await pool.query(
-      `select category, entity, fact
-         from memory_facts
-        where agent_id = $1 and active
-        order by confidence desc, updated_at desc
-        limit $2`,
-      [agentId, cfg.recallLimit],
-    );
-    if (!rows.length) return '';
-    const lines = [];
-    let used = 0;
-    for (const r of rows) {
-      const tag = [r.category, r.entity].filter(Boolean).join(' · ');
-      const line = tag ? `- (${tag}) ${r.fact}` : `- ${r.fact}`;
-      if (used + line.length > cfg.recallMaxChars) break;
-      lines.push(line);
-      used += line.length + 1;
-    }
-    if (!lines.length) return '';
-    return `O que você já sabe (memória de longo prazo — use quando ajudar, não repita de volta):\n${lines.join('\n')}`;
-  } catch (e) {
-    console.error('[memory] recall falhou:', e.message);
-    return '';
-  }
-}
-
-/**
- * Grava fatos novos deduplicando: se já existe um fato igual (mesmo agent_id, texto
- * case-insensitive), só atualiza updated_at/confidence; senão insere. Best-effort.
- * facts: [{ fact, category?, entity?, confidence? }]
- */
-export async function saveFacts(agentId, facts) {
-  if (!ready || !pool || !Array.isArray(facts) || !facts.length) return 0;
-  let n = 0;
-  for (const f of facts) {
-    const fact = String(f?.fact || '').trim();
-    if (!fact || fact.length > 600) continue;
-    try {
-      const { rowCount } = await pool.query(
-        `update memory_facts set updated_at = now(), active = true,
-                confidence = greatest(confidence, $3)
-          where agent_id = $1 and lower(fact) = lower($2)`,
-        [agentId, fact, Number(f?.confidence) || 0.8],
-      );
-      if (rowCount === 0) {
-        await pool.query(
-          `insert into memory_facts (agent_id, category, entity, fact, confidence)
-           values ($1, $2, $3, $4, $5)`,
-          [agentId, f?.category || null, f?.entity || null, fact, Number(f?.confidence) || 0.8],
-        );
-      }
-      n++;
-    } catch (e) {
-      console.error('[memory] saveFact falhou:', e.message);
-    }
-  }
-  return n;
 }
 
 /** Todos os fatos (pra o espelho cortex_memory no Supabase do painel). */
@@ -200,6 +137,28 @@ export async function listAllFacts() {
     console.error('[memory] listAllFacts falhou:', e.message);
     return null;
   }
+}
+
+/** Fato novo. Devolve { id, updated_at }. Lança se falhar (o caller enfileira). */
+export async function insertFact(agentId, f) {
+  if (!ready || !pool) throw new Error('memória indisponível');
+  const { rows } = await pool.query(
+    `insert into memory_facts (agent_id, category, entity, fact, confidence)
+     values ($1, $2, $3, $4, $5) returning id, updated_at`,
+    [agentId, f.category || null, f.entity || null, f.fact, Number(f.confidence) || 0.8],
+  );
+  return rows[0];
+}
+
+/** Muda confiança e/ou ativo de um fato. Lança se falhar (o caller enfileira). */
+export async function patchFact(id, { confidence = null, active = null }) {
+  if (!ready || !pool) throw new Error('memória indisponível');
+  await pool.query(
+    `update memory_facts
+        set confidence = coalesce($2, confidence), active = coalesce($3, active), updated_at = now()
+      where id = $1`,
+    [id, confidence, active],
+  );
 }
 
 /**
@@ -236,9 +195,35 @@ export async function applyOp(op) {
 }
 
 export async function closeMemory() {
-  try { await pool?.end(); } catch { /* ok */ }
-  try { tunnel?.kill('SIGTERM'); } catch { /* ok */ }
+  const p = pool;
+  const t = tunnel;
+  pool = null;
+  tunnel = null;
   ready = false;
+  try { await p?.end(); } catch { /* ok */ }
+  try { t?.kill('SIGTERM'); } catch { /* ok */ }
+}
+
+// Reconexão: o túnel cai com rede instável e nada o reabria (memória ficou fora de
+// 19/12 até o próximo restart). Chamado a cada ciclo do sync; tenta de novo com
+// backoff de 15 s → 5 min enquanto estiver fora.
+let reconnecting = false;
+let lastAttempt = 0;
+let backoffMs = 15_000;
+export async function ensureMemory() {
+  if (!cfg.enabled || !cfg.password || ready || reconnecting) return ready;
+  if (Date.now() - lastAttempt < backoffMs) return false;
+  reconnecting = true;
+  lastAttempt = Date.now();
+  try {
+    await closeMemory();
+    const ok = await initMemory();
+    backoffMs = ok ? 15_000 : Math.min(backoffMs * 2, 300_000);
+    if (ok) console.log('[memory] banco da VPS reconectado');
+    return ok;
+  } finally {
+    reconnecting = false;
+  }
 }
 
 export const memoryReady = () => ready;

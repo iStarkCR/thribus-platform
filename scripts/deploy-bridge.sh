@@ -15,15 +15,18 @@
 # ============================================================================
 set -euo pipefail
 
-REPO_BRIDGE="$(cd "$(dirname "$0")/.." && pwd)/scripts/bukowiski-bridge.mjs"
+REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)/scripts"
 PROD_DIR="$HOME/.thribus/bridge"
-PROD_BRIDGE="$PROD_DIR/bukowiski-bridge.mjs"
 LABEL="com.thribus.bukowiski-bridge"
-
-[ -f "$REPO_BRIDGE" ] || { echo "❌ repo bridge não encontrado: $REPO_BRIDGE"; exit 1; }
+# A ponte importa os módulos de memória por caminho relativo — os três sobem juntos
+# (antes só a ponte era copiada e o memory.mjs de produção divergia do repo).
+FILES=(bukowiski-bridge.mjs memory.mjs cortex-memory.mjs)
 
 echo "🔎 Validando sintaxe do repo…"
-node --check "$REPO_BRIDGE" || { echo "❌ sintaxe inválida — abortado (produção intacta)"; exit 1; }
+for f in "${FILES[@]}"; do
+  [ -f "$REPO_DIR/$f" ] || { echo "❌ não encontrado no repo: $f"; exit 1; }
+  node --check "$REPO_DIR/$f" || { echo "❌ sintaxe inválida em $f — abortado (produção intacta)"; exit 1; }
+done
 
 # A ponte depende das colunas da migration 20261210_demands_schedule_callback_timing
 # (scheduled_at, started_at, meta…). Subir a ponte ANTES da migration derruba o
@@ -38,6 +41,9 @@ for probe in "team_demands?select=scheduled_at,callback_session_id,callback_sent
   code=$(curl -s -o /dev/null -w '%{http_code}' "$SUPA_URL/rest/v1/$probe" -H "apikey: $SUPA_KEY" -H "Authorization: Bearer $SUPA_KEY")
   [ "$code" = "200" ] || { echo "❌ schema desatualizado ($probe → HTTP $code). Aplique supabase/migrations/20261210_demands_schedule_callback_timing.sql antes. Produção intacta."; exit 1; }
 done
+# Teto de contexto por conversa: a ponte lê chat_sessions.context_limit_override.
+code=$(curl -s -o /dev/null -w '%{http_code}' "$SUPA_URL/rest/v1/chat_sessions?select=context_limit_override&limit=1" -H "apikey: $SUPA_KEY" -H "Authorization: Bearer $SUPA_KEY")
+[ "$code" = "200" ] || { echo "❌ chat_sessions sem context_limit_override (HTTP $code). Aplique supabase/migrations/20261220_chat_session_context_limit.sql antes. Produção intacta."; exit 1; }
 echo "✅ schema ok"
 
 # Reiniciar com execução em voo interrompe o trabalho (e a ponte antiga não grava
@@ -54,18 +60,22 @@ if [ "${FORCE:-0}" != "1" ]; then
 fi
 
 mkdir -p "$PROD_DIR"
-if [ -f "$PROD_BRIDGE" ]; then
-  TS=$(date +%Y%m%d-%H%M%S)
-  cp "$PROD_BRIDGE" "$PROD_BRIDGE.bak-$TS"
-  echo "💾 Backup: bukowiski-bridge.mjs.bak-$TS"
-  if diff -q "$REPO_BRIDGE" "$PROD_BRIDGE" >/dev/null; then
-    echo "✅ Já idênticos — nada a deployar."
-    exit 0
+TS=$(date +%Y%m%d-%H%M%S)
+changed=0
+for f in "${FILES[@]}"; do
+  if [ -f "$PROD_DIR/$f" ] && diff -q "$REPO_DIR/$f" "$PROD_DIR/$f" >/dev/null; then continue; fi
+  changed=1
+  if [ -f "$PROD_DIR/$f" ]; then
+    cp "$PROD_DIR/$f" "$PROD_DIR/$f.bak-$TS"
+    echo "💾 Backup: $f.bak-$TS"
   fi
-fi
+done
+[ "$changed" = "1" ] || { echo "✅ Já idênticos — nada a deployar."; exit 0; }
 
-cp "$REPO_BRIDGE" "$PROD_BRIDGE"
-node --check "$PROD_BRIDGE" || { echo "❌ check pós-cópia falhou — restaure o backup!"; exit 1; }
+for f in "${FILES[@]}"; do cp "$REPO_DIR/$f" "$PROD_DIR/$f"; done
+for f in "${FILES[@]}"; do
+  node --check "$PROD_DIR/$f" || { echo "❌ check pós-cópia falhou em $f — restaure os backups .bak-$TS!"; exit 1; }
+done
 
 echo "♻️  Reiniciando $LABEL…"
 launchctl kickstart -k "gui/$(id -u)/$LABEL"

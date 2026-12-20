@@ -229,13 +229,27 @@ export async function getRoutingForRefs(refIds: string[]): Promise<Record<string
   return out;
 }
 
-/** Atualiza só o teto de contexto (usado pelo controle rápido dentro do chat). */
-export async function updateContextLimit(tokens: number): Promise<void> {
-  if (!supabase) throw new Error('Supabase não configurado');
+// ─── Teto de contexto POR conversa ──────────────────────────────────────────
+// chat_sessions.context_limit_override: null = segue o padrão do time
+// (cortex_brain_config.context_limit_tokens, ajustado em /cortex-brain). Serve pra
+// liberar mais contexto numa conversa de processo longo sem mudar o padrão.
+export async function getSessionContextLimit(sessionId: string): Promise<number | null> {
+  if (!supabase || !sessionId) return null;
+  const { data, error } = await supabase
+    .from('chat_sessions')
+    .select('context_limit_override')
+    .eq('id', sessionId)
+    .maybeSingle();
+  if (error || !data?.context_limit_override) return null;
+  return Number(data.context_limit_override);
+}
+
+export async function saveSessionContextLimit(sessionId: string, tokens: number | null): Promise<void> {
+  if (!supabase || !sessionId) throw new Error('sessão inválida');
   const { error } = await supabase
-    .from('cortex_brain_config')
-    .update({ context_limit_tokens: clampContext(tokens), updated_at: new Date().toISOString() })
-    .eq('scope', 'global');
+    .from('chat_sessions')
+    .update({ context_limit_override: tokens == null ? null : clampContext(tokens) })
+    .eq('id', sessionId);
   if (error) throw error;
 }
 
