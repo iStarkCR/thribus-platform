@@ -58,6 +58,21 @@ patch("app/Sources/FreefallCore/BrainLaunch.swift",
       '        Provider(name: "Claude (Thribus)", vendor: "claude-code", keyAccount: nil,\n'
       '                 defaultModel: "haiku", keyHint: "Claude da Thribus pelo CLI (token do Bukowiski), sem chave de API"),\n',
       'vendor: "claude-code"')
+
+# Monitor ultrawide (5120x1440): 1280 px vira 1280x358 e o clique erra. 1568 é o
+# maior lado que o Claude aproveita; os 3 defaults têm que bater (captura x clique).
+for rel, old, new in [
+    ("app/Sources/FreefallCore/Mapping.swift", "scale: Double, maxEdge: Int = 1280)", "scale: Double, maxEdge: Int = 1568)"),
+    ("app/Sources/FreefallClient/Capture.swift", "public var maxEdge: Int = 1280", "public var maxEdge: Int = 1568"),
+    ("app/Sources/FreefallClient/Displays.swift", "DisplayGeometry, maxEdge: Int = 1280)", "DisplayGeometry, maxEdge: Int = 1568)"),
+]:
+    p = ff / rel
+    s = p.read_text()
+    if new not in s:
+        if old not in s:
+            sys.exit(f"❌ âncora não encontrada em {rel}: {old!r}")
+        p.write_text(s.replace(old, new, 1))
+        print(f"   patch: {rel} (maxEdge 1568)")
 PY
 
 echo "🏗️  Recompilando o Freefall.app…"
