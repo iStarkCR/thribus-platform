@@ -6,11 +6,10 @@
  *   - `workspace_modules(workspace_id, module_path)` → módulos habilitados por conta.
  *
  * `allowedPaths` (pra conta ativa = activeWorkspaceId):
- *   - conta COM módulos configurados → exatamente esses (+ '/profile').
- *       · super-admin ainda mantém '/access' e '/clients' (não se tranca de fora).
- *   - conta SEM configuração:
- *       · super-admin → null (vê tudo — conta nova ainda não configurada)
- *       · cliente     → defaults `client` de nav.ts
+ *   - super-admin → null (vê tudo, em qualquer conta). Os módulos da conta
+ *     restringem só os usuários dela, não o operador Thribus.
+ *   - cliente, conta COM módulos configurados → exatamente esses (+ '/profile').
+ *   - cliente, conta SEM configuração → defaults `client` de nav.ts
  *
  * Sem Supabase (dev/demo) → admin, pra não travar o painel local.
  */
@@ -20,8 +19,6 @@ import { supabase } from '@/lib/supabase';
 import { useSession } from './useSession';
 import { useAppStore } from './useAppStore';
 import { CLIENT_PATHS } from '@/lib/nav';
-
-const ADMIN_SAFE = ['/access', '/clients']; // super-admin nunca perde acesso à gestão
 
 export interface AccessState {
   isAdmin: boolean;
@@ -59,20 +56,14 @@ export function useAccess(): AccessState {
       if (!active) return;
 
       const isAdmin = Boolean(profile?.is_super_admin);
-      const mods = (modsRes.data ?? []).map((r) => r.module_path);
-
-      if (mods.length === 0) {
-        // conta ainda não configurada
-        setState(
-          isAdmin
-            ? { isAdmin, allowedPaths: null, loading: false }
-            : { isAdmin, allowedPaths: new Set([...CLIENT_PATHS, '/profile']), loading: false },
-        );
+      if (isAdmin) {
+        setState({ isAdmin, allowedPaths: null, loading: false });
         return;
       }
 
-      const extra = isAdmin ? ADMIN_SAFE : [];
-      setState({ isAdmin, allowedPaths: new Set([...mods, '/profile', ...extra]), loading: false });
+      const mods = (modsRes.data ?? []).map((r) => r.module_path);
+      const base = mods.length > 0 ? mods : [...CLIENT_PATHS];
+      setState({ isAdmin, allowedPaths: new Set([...base, '/profile']), loading: false });
     })();
 
     return () => {

@@ -61,6 +61,7 @@ import { ImageLightbox } from '@/components/shared/ImageLightbox';
 import { useAppStore } from '@/hooks/useAppStore';
 import { useSession } from '@/hooks/useSession';
 import { useAccess } from '@/hooks/useRole';
+import { NAV_ITEMS } from '@/lib/nav';
 import { Navigate, useLocation, useParams } from 'react-router-dom';
 
 // Permite forçar o id da cobrança (testes / futuro Worker). Opcional.
@@ -203,12 +204,15 @@ function GlobalPrompt() {
   );
 }
 
-// Usuário sem acesso à rota (por URL direta) → volta pro Dashboard.
+// Usuário sem acesso à rota → primeira rota liberada (Dashboard se permitido).
 function RoleGuard({ children }: { children: React.ReactNode }) {
   const { allowedPaths, loading } = useAccess();
   const { pathname } = useLocation();
   if (!loading && allowedPaths && !allowedPaths.has(pathname)) {
-    return <Navigate to="/" replace />;
+    const fallback = allowedPaths.has('/')
+      ? '/'
+      : NAV_ITEMS.flatMap((g) => g.items).find((i) => allowedPaths.has(i.path))?.path ?? '/profile';
+    return <Navigate to={fallback} replace />;
   }
   return <>{children}</>;
 }
