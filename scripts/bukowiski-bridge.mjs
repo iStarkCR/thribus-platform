@@ -97,6 +97,18 @@ const RECOVER_WINDOW_MS = Number(process.env.BRIDGE_RECOVER_WINDOW_MS || 1_800_0
 // BRIDGE_BUKOWISKI_CWD pro cwd do bridge.
 const BUKOWISKI_AGENT = 'bukowiski-thribus';
 const BUKOWISKI_CWD = process.env.BRIDGE_BUKOWISKI_CWD || '/Users/charlesandrade/projects/Bukowiski';
+// Freefall (MCP de tela/mouse/teclado do Mac): SÓ o Bukowiski e SÓ quando quem
+// pediu é um dos donos. A RLS de collaborator_messages/team_demands só deixa uma
+// conta comum gravar com o próprio user_id, então o filtro por dono impede que
+// outra conta logada dirija a tela. Sem BRIDGE_FREEFALL_OWNER_IDS → desligado.
+const FREEFALL_MCP_CONFIG = process.env.BRIDGE_FREEFALL_MCP_CONFIG || join(homedir(), '.thribus/bridge/freefall.mcp.json');
+const FREEFALL_OWNER_IDS = new Set(
+  (process.env.BRIDGE_FREEFALL_OWNER_IDS || '').split(',').map((s) => s.trim()).filter(Boolean),
+);
+function freefallMcpConfig(agentId, userId) {
+  if (agentId !== BUKOWISKI_AGENT || !userId || !FREEFALL_OWNER_IDS.has(userId)) return undefined;
+  return existsSync(FREEFALL_MCP_CONFIG) ? FREEFALL_MCP_CONFIG : undefined;
+}
 const HISTORY = 20; // últimas N msgs do thread como contexto
 // Anti-bloat de contexto: a sessão do claude é resumida a cada turno e ACUMULA
 // (dumps de tool, etc.). Quando passa de ~70% da janela (1M no Max), reiniciamos
@@ -835,6 +847,8 @@ function runClaude(prompt, opts = {}) {
       '-p', prompt,
       ...(opts.noGuard ? [] : ['--append-system-prompt', GUARD]),
       ...(EXCLUDE_DYNAMIC ? ['--exclude-dynamic-system-prompt-sections'] : []),
+      // soma aos MCPs do ~/.claude.json (sem --strict-mcp-config)
+      ...(opts.mcpConfig ? ['--mcp-config', opts.mcpConfig] : []),
       '--output-format', 'stream-json',
       '--verbose',
       '--include-partial-messages', // deltas de texto → streaming ao vivo no painel
@@ -1154,7 +1168,10 @@ async function processMessageInner(msg, startedAt) {
     routing = { model: runModel, effort: effortApplies(runModel) ? runEffort : null, tier: rt.tier, reason: rt.reason };
     console.log(`[router] ${runModel}${routing.effort ? ' · ' + routing.effort : ''} (${rt.tier} — ${rt.reason})${sticky ? ` · sticky=${sticky}` : ''}`);
   }
-  const opts = { model: runModel, effort: runEffort, ...voice, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent, cwd };
+  const opts = {
+    model: runModel, effort: runEffort, ...voice, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent, cwd,
+    mcpConfig: freefallMcpConfig(msg.agent_id, msg.user_id),
+  };
   // Grava o id da sessão do claude ASSIM QUE ela nasce (não só no fim): se a ponte
   // cair no meio, a mensagem re-enfileirada retoma esta sessão com o trabalho feito.
   if (!msg.is_voice && msg.session_id) {
@@ -1796,7 +1813,10 @@ function demandRunOpts(d, onEvent, cwd) {
   const model = d.model && DEMAND_MODELS.has(d.model) ? d.model : BRAIN.model;
   const effort = d.effort && DEMAND_EFFORTS.has(d.effort) ? d.effort : BRAIN.effort;
   const timeoutMs = Number(d.max_minutes) > 0 ? Number(d.max_minutes) * 60_000 : DEMAND_TIMEOUT_MS;
-  return { timeoutMs, model, effort, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent, cwd };
+  return {
+    timeoutMs, model, effort, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent, cwd,
+    mcpConfig: freefallMcpConfig(d.agent_id, d.user_id),
+  };
 }
 // Demanda com modelo/esforço próprios grava o que REALMENTE rodou no cortex_usage
 // (sem isso aparecia o modelo global). Sem override → null (comportamento antigo).
