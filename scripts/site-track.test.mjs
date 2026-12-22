@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cleanText, deviceOf, isBot, parseEvents, siteDomain, sourceOf } from '../../supabase/functions/site-track/normalize';
+import { cleanText, deviceOf, isBot, parseEvents, siteDomain, sourceOf } from '../supabase/functions/site-track/normalize.ts';
 
 const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1';
 const ANDROID = 'Mozilla/5.0 (Linux; Android 14; SM-A155M) AppleWebKit/537.36 Chrome/143.0 Mobile Safari/537.36';
@@ -33,7 +33,7 @@ describe('navegador', () => {
 });
 
 describe('sourceOf', () => {
-  const src = (raw: Parameters<typeof sourceOf>[0], ua = MAC) => sourceOf(raw, ua, D);
+  const src = (raw, ua = MAC) => sourceOf(raw, ua, D);
 
   it('reconhece a origem pelo site anterior', () => {
     expect(src({ ref: 'www.google.com.br' })).toBe('google');
