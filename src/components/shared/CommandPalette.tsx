@@ -59,6 +59,7 @@ const ITEMS: CmdItem[] = [
   { id: 'stack', group: 'Cortex Brain', label: 'Cortex Stack (M1-M3)', href: '/stack' },
   // Analytics & Sistema
   { id: 'analytics', group: 'Analytics', label: 'Métricas', href: '/analytics' },
+  { id: 'sites', group: 'Analytics', label: 'Sites', href: '/sites', hint: 'visitas e WhatsApp' },
   { id: 'logs', group: 'Analytics', label: 'Logs', href: '/logs' },
   { id: 'settings', group: 'Sistema', label: 'Configurações', href: '/settings' },
   { id: 'workspaces', group: 'Sistema', label: 'Workspaces', href: '/clients' },

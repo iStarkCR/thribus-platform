@@ -54,6 +54,8 @@ done
 # Webhook do Chatwoot — sem JWT (vem de fora)
 echo "   - talki-webhook (no-verify-jwt)"
 supabase functions deploy talki-webhook --no-verify-jwt
+echo "   - site-track (no-verify-jwt)"
+supabase functions deploy site-track --no-verify-jwt
 
 # ─── 4. Scheduled Functions (pg_cron) ───────────────────────────────────────
 echo ""

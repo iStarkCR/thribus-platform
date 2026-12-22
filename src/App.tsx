@@ -10,6 +10,7 @@ import { WorkspacesPage } from '@/pages/WorkspacesPage';
 import { SkillsPage } from '@/pages/SkillsPage';
 import { TemplatesPage } from '@/pages/TemplatesPage';
 import { MetricsPage } from '@/pages/MetricsPage';
+import { SitesPage } from '@/pages/SitesPage';
 import { SettingsPage } from '@/pages/SettingsPage';
 import { CortexPage } from '@/pages/CortexPage';
 import { CortexBrainPage } from '@/pages/CortexBrainPage';
@@ -226,6 +227,7 @@ function InnerRoutes() {
           <Route path="/skills" element={<SkillsPage />} />
           <Route path="/templates" element={<TemplatesPage />} />
           <Route path="/analytics" element={<MetricsPage />} />
+          <Route path="/sites" element={<SitesPage />} />
           <Route path="/logs" element={<LogsPage />} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="/clients" element={<WorkspacesPage />} />
