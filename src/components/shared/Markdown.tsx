@@ -3,7 +3,7 @@
  * em markdown; aqui renderizamos de forma rica e DINÂMICA:
  *   • tabelas (GFM) → tabela estilizada, com scroll horizontal (dados!)
  *   • blocos de código ``` ``` → <pre> mono
- *   • títulos, listas, citações, negrito, código inline
+ *   • títulos, listas, citações, divisores, negrito, itálico, código inline
  *   • LINKS clicáveis (markdown e nus), abrem em nova aba
  *
  * Não é um parser completo, mas cobre o que o time usa pra mostrar dados.
@@ -24,8 +24,12 @@ const URLCORE = 'https?:\\/\\/[^\\s()]*(?:\\([^\\s()]*\\)[^\\s()]*)*';
 const INLINE = new RegExp(
   '(\\[([^\\]]+)\\]\\((' + URLCORE + ')\\))|(' + URLCORE + ')|(\\*\\*([^*]+?)\\*\\*)|(`([^`]+?)`)' +
     // itálico _…_ : fronteira não-palavra dos dois lados (m[9]=fronteira, m[10]=_…_, m[11]=conteúdo)
-    // — evita snake_case / path_com_underscore. Só `_`, não `*` (colidiria com **bold**/bullets).
-    '|(^|[^\\w*])(_([^\\s_][^_]*?)_)(?![\\w])',
+    // — evita snake_case / path_com_underscore.
+    '|(^|[^\\w*])(_([^\\s_][^_]*?)_)(?![\\w])' +
+    // itálico *…* (m[12]=fronteira, m[13]=*…*, m[14]=conteúdo, que pode ter **negrito**).
+    // Colado no texto dos dois lados e na mesma linha, senão pegaria conta (2 * 3 * 4),
+    // nota de rodapé (valor*) e glob (*.ts, *.tsx) — daí a pontuação barrada na abertura.
+    '|(^|[^\\wÀ-ÿ*\\\\])(\\*(?!(?:\\*\\*)?[\\s.,;:)\\]/])((?:\\*\\*[^*\\n]+\\*\\*|[^*\\n])*(?:\\*\\*[^*\\n]+\\*\\*|[^*\\s]))\\*)(?![\\wÀ-ÿ*])',
   'g',
 );
 const linkCls = 'text-brand-bright underline underline-offset-2 hover:text-brand break-words';
@@ -74,9 +78,14 @@ function renderInline(text: string): ReactNode[] {
       } else {
         out.push(<code key={key++} className="font-mono text-[0.88em] bg-surface-3 text-brand-bright px-1.5 py-0.5 rounded-md">{code}</code>);
       }
-    } else if (m[10]) {
-      if (m[9]) out.push(m[9]); // re-emite o char de fronteira consumido pelo match
-      out.push(<em key={key++} className="italic">{m[11]}</em>);
+    } else if (m[10] || m[13]) {
+      const edge = m[9] || m[12];
+      if (edge) out.push(edge); // re-emite o char de fronteira consumido pelo match
+      // Recursivo pra link/negrito/código dentro do itálico; INLINE é global, então
+      // o cursor precisa voltar pra onde estava.
+      const resume = INLINE.lastIndex;
+      out.push(<em key={key++} className="italic">{renderInline(m[11] ?? m[14])}</em>);
+      INLINE.lastIndex = resume;
     }
     last = INLINE.lastIndex;
   }
@@ -96,6 +105,8 @@ function splitRow(line: string): string[] {
 const isUl = (l: string) => /^\s*[-*]\s+/.test(l);
 const isOl = (l: string) => /^\s*\d+\.\s+/.test(l);
 const isHeading = (l: string) => /^#{1,4}\s+/.test(l);
+// Só `-` e `*`: linha de `____` costuma ser campo de assinatura em contrato.
+const isHr = (l: string) => /^\s*([-*])(?:\s*\1){2,}\s*$/.test(l);
 const isQuote = (l: string) => /^\s*>\s?/.test(l);
 const isFence = (l: string) => /^\s*```/.test(l);
 const isTableRow = (l: string) => /^\s*\|.*\|\s*$/.test(l);
@@ -571,10 +582,17 @@ function MarkdownImpl({ text, className, onAction, onOpenArtifact }: { text: str
       continue;
     }
 
+    // ── divisor (antes da lista: `- - -` também casa com isUl) ───────────
+    if (isHr(line)) {
+      blocks.push(<hr key={key++} className="my-2 border-0 border-t border-default" />);
+      i++;
+      continue;
+    }
+
     // ── lista não ordenada ───────────────────────────────────────────────
     if (isUl(line)) {
       const items: ReactNode[] = [];
-      while (i < lines.length && isUl(lines[i])) {
+      while (i < lines.length && isUl(lines[i]) && !isHr(lines[i])) {
         items.push(<li key={i}>{renderInline(lines[i].replace(/^\s*[-*]\s+/, ''))}</li>);
         i++;
       }
@@ -601,7 +619,7 @@ function MarkdownImpl({ text, className, onAction, onOpenArtifact }: { text: str
     while (
       i < lines.length && lines[i].trim() !== '' &&
       !isHeading(lines[i]) && !isUl(lines[i]) && !isOl(lines[i]) &&
-      !isQuote(lines[i]) && !isFence(lines[i]) &&
+      !isQuote(lines[i]) && !isFence(lines[i]) && !isHr(lines[i]) &&
       // só PARA numa linha de tabela se ela REALMENTE inicia tabela (tem o separador
       // na seguinte); uma `| x |` solta é prosa — senão o laço travava nela.
       !(isTableRow(lines[i]) && i + 1 < lines.length && isTableSep(lines[i + 1]))
