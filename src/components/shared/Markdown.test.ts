@@ -45,3 +45,70 @@ describe('Markdown — bloco ```artifact', () => {
     expect(html).toContain('incompleto');
   });
 });
+
+describe('Markdown — divisor', () => {
+  it.each(['---', '-----', '***', '- - -', '  ---  '])('%j vira linha divisória', (hr) => {
+    const html = render(`antes\n\n${hr}\n\ndepois`);
+    expect(html).toContain('<hr');
+    expect(html).not.toContain('--');
+    expect(html).not.toContain('<li');
+  });
+
+  it('colado no parágrafo ou na lista também separa', () => {
+    expect(render('antes\n---\ndepois')).toMatch(/antes<\/p><hr[^>]*><p[^>]*>depois/);
+    expect(render('- a\n- - -\n- b').match(/<ul/g)).toHaveLength(2);
+  });
+
+  it('não mexe em separador de tabela, código, `--` nem linha de assinatura', () => {
+    expect(render('| a | b |\n| --- | --- |\n| 1 | 2 |')).not.toContain('<hr');
+    expect(render('```\n---\n```')).not.toContain('<hr');
+    expect(render('--')).not.toContain('<hr');
+    expect(render('______________')).toContain('______________');
+  });
+});
+
+describe('Markdown — itálico com asterisco', () => {
+  const em = (html: string) => [...html.matchAll(/<em[^>]*>(.*?)<\/em>/g)].map((m) => m[1]);
+
+  it.each([
+    ['*texto*', ['texto']],
+    ['um *a* e *b*, fim', ['a', 'b']],
+    ['(*nota de rodapé*).', ['nota de rodapé']],
+    ['- item com *ênfase*', ['ênfase']],
+    ['_antigo_ e *novo*', ['antigo', 'novo']],
+  ])('%j', (text, expected) => {
+    const html = render(text);
+    expect(em(html)).toEqual(expected);
+    expect(html).not.toContain('*');
+  });
+
+  it('mantém negrito, link e código dentro do itálico', () => {
+    const html = render('*Fonte: [IBGE](https://ibge.gov.br), **2026**, `x`* e **fora**');
+    expect(html).toMatch(/<em[^>]*>Fonte: <a href="https:\/\/ibge\.gov\.br"/);
+    expect(html.match(/<strong/g)).toHaveLength(2);
+    expect(html).toContain('<code');
+    expect(html).not.toContain('*');
+  });
+
+  it('***x*** vira negrito + itálico', () => {
+    expect(render('***x***')).toMatch(/<em[^>]*><strong[^>]*>x<\/strong><\/em>/);
+  });
+
+  it.each([
+    '2 * 3 * 4', 'a*b*c', 'média*peso*índice', 'valor* e prazo*', '*Sujeito a alteração',
+    '*.ts,*.tsx', '*.ts e *.tsx', 'count(*), sum(*)', '*/5 * * * *', '*um\ndois*', '\\*escapado\\*',
+  ])('%j fica como está', (text) => {
+    const html = render(text);
+    expect(html).not.toContain('<em');
+    expect(html).toContain(text);
+  });
+
+  it('entrada hostil não trava', () => {
+    const t0 = performance.now();
+    for (const s of ['*a ', '*a **b** ', ' *a **b', '**a *', '- ', '* a*b ']) render(s.repeat(5000));
+    render(`*${'a '.repeat(20000)}`);
+    render(`*a${' '.repeat(20000)}*`);
+    render(`${'- '.repeat(20000)}x`);
+    expect(performance.now() - t0).toBeLessThan(2000);
+  });
+});
