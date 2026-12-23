@@ -51,6 +51,15 @@ export interface ChatMessageMeta {
   reply_to?: string;
   /** Msg do usuário lida no meio de uma tarefa → id do pedido que estava rodando (a resposta sai nele). */
   steered_into?: string;
+  /** O plano do modelo escolhido estava sem limite e o outro motor respondeu. */
+  swap?: EngineSwap;
+}
+
+export interface EngineSwap {
+  from: 'claude' | 'gpt';
+  model: string;
+  effort: string | null;
+  until: string | null; // renovação do plano esgotado; null = horário desconhecido
 }
 
 // ─── Reply / quote (estilo WhatsApp) ────────────────────────────────────────

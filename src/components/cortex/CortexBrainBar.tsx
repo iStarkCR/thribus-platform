@@ -160,7 +160,7 @@ export function CortexBrainBar({ className, sessionId, compact = false, draft, o
             <div className="px-1.5 py-1 text-[10px] font-bold uppercase tracking-wider text-creme-faint">{ENGINES[open].label}</div>
             {hasLimits(openLimits || null) && (
               <div className="px-1.5 pt-1 pb-2.5 mb-1.5 border-b border-default">
-                <PlanLimits limits={openLimits as NonNullable<typeof openLimits>} note={ENGINES[open].note} />
+                <PlanLimits limits={openLimits as NonNullable<typeof openLimits>} note={showGpt ? `${ENGINES[open].note} Se esgotar, o ${ENGINES[open === 'gpt' ? 'claude' : 'gpt'].label} responde no lugar até renovar.` : ENGINES[open].note} />
               </div>
             )}
             {locked && (

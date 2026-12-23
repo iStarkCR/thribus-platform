@@ -15,7 +15,7 @@ export const userLine = (text, uuid = randomUUID()) =>
   `${JSON.stringify({ type: 'user', uuid, message: { role: 'user', content: text } })}\n`;
 
 /**
- * prepare(msg) → texto pra entregar, ou null se não pode (cancelada, foi pro GPT…).
+ * prepare(msg, model) → texto pra entregar, ou null se não pode (cancelada, modelo trocado…).
  * onRead(msg, runMsgId) → chamado uma vez, quando o claude leu.
  */
 export function makeSteering({ prepare, onRead }) {
@@ -37,7 +37,7 @@ export function makeSteering({ prepare, onRead }) {
       while (!run.closed && run.tools.size) {
         const msg = queueOf(run.sessionId).find((m) => !run.refused.has(m.id));
         if (!msg) break;
-        const text = await prepare(msg).catch(() => null);
+        const text = await prepare(msg, run.model).catch(() => null);
         if (!text) { run.refused.add(msg.id); continue; }
         // o preparo é assíncrono: o passo pode ter acabado ou a raia já ter pego a mensagem
         if (run.closed || !run.tools.size || !queueOf(run.sessionId).includes(msg)) break;
@@ -66,9 +66,9 @@ export function makeSteering({ prepare, onRead }) {
       read.delete(msg.id);
       return into;
     },
-    /** Abre a entrega pra um claude rodando nesta conversa. */
-    open({ sessionId, msgId, write }) {
-      const run = { sessionId, write, tools: new Set(), sent: new Map(), refused: new Set(), closed: false, pumping: false };
+    /** Abre a entrega pra um claude rodando nesta conversa (model = escolha da conversa ao começar). */
+    open({ sessionId, msgId, model = null, onRead: onRunRead, write }) {
+      const run = { sessionId, model, write, tools: new Set(), sent: new Map(), refused: new Set(), closed: false, pumping: false };
       runs.set(sessionId, run);
       return {
         toolStart(id) { run.tools.add(id); pump(run); },
@@ -79,6 +79,7 @@ export function makeSteering({ prepare, onRead }) {
           run.sent.delete(uuid);
           read.set(msg.id, msgId);
           onRead(msg, msgId);
+          onRunRead?.(msg);
         },
         /** Fecha e devolve quantas foram entregues mas não lidas (vão rodar pela raia). */
         close() {

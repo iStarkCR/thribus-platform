@@ -33,6 +33,7 @@
  *     #   MEMORY_PG_DB=bukowiski_memory, MEMORY_PG_USER=postgres, MEMORY_LOCAL_PORT=6543.
  *     # GPT no chat (codex-engine.mjs, plano ChatGPT): donos liberados; vazio = os do Freefall.
  *     #   export BRIDGE_GPT_OWNER_IDS="<user_id>"
+ *     #   export BRIDGE_ENGINE_SWAP="0"   # desliga a troca automática Claude/GPT no limite
  *     #   Recall: MEMORY_RECALL_LIMIT=40, MEMORY_RECALL_MAXCHARS=2000 (teto cacheável no seed).
  *
  * Uso:
@@ -49,6 +50,7 @@ import { overLimit, sessionLimit, shouldCompact, summaryCutoff } from './compact
 import { runCodex, readCodexLimits, codexUnavailable, isGptModel } from './codex-engine.mjs';
 import { makeKeyLock } from './key-lock.mjs';
 import { makeSteering, userLine } from './steering.mjs';
+import { claudeLimit, engineOfModel, limitMessage, makeLimitBook, swapModel, swapNote, whenLabel } from './engine-swap.mjs';
 import { spawn, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, mkdirSync, writeFileSync, readdirSync, existsSync, rmSync } from 'node:fs';
@@ -124,6 +126,9 @@ const GPT_OWNER_IDS = new Set(
 // Colaborador sem pasta escolhida: o Claude usa o cwd da ponte; o GPT edita a pasta em
 // que roda, então ganha uma neutra (nunca o código da própria ponte).
 const GPT_DEFAULT_CWD = join(homedir(), '.thribus/gpt-workspace');
+// Plano sem limite → o outro motor responde a mensagem (engine-swap.mjs).
+const ENGINE_SWAP = process.env.BRIDGE_ENGINE_SWAP !== '0';
+const planLimits = makeLimitBook();
 const HISTORY = 20; // últimas N msgs do thread como contexto
 // Anti-bloat de contexto: a sessão do claude é resumida a cada turno e ACUMULA
 // (dumps de tool, etc.). Quando passa de ~70% da janela (1M no Max), reiniciamos
@@ -323,7 +328,7 @@ async function fetchUsageLimits() {
     const iso = (k) => { const v = num(k); return v ? new Date(v * 1000).toISOString() : null; };
     const fiveH = num('anthropic-ratelimit-unified-5h-utilization');
     if (fiveH == null) return; // proxy não repassou os headers → não regrava
-    await sb.from('cortex_brain_limits').upsert({
+    const row = {
       id: 'global',
       five_h_utilization: fiveH,
       five_h_reset: iso('anthropic-ratelimit-unified-5h-reset'),
@@ -333,7 +338,10 @@ async function fetchUsageLimits() {
       seven_d_status: h.get('anthropic-ratelimit-unified-7d-status'),
       overall_status: h.get('anthropic-ratelimit-unified-status'),
       updated_at: new Date().toISOString(),
-    });
+    };
+    // 'rejected' com resposta 200 = crédito extra cobrindo: ainda dá pra usar.
+    planLimits.sync('claude', row, res.status === 429 && row.overall_status === 'rejected');
+    await sb.from('cortex_brain_limits').upsert(row);
   } catch (e) {
     console.error('[limits]', e.message);
   }
@@ -343,12 +351,17 @@ async function fetchUsageLimits() {
 // roda junto de um turno (login não pode ser usado em paralelo) e não segura o loop.
 const GPT_LIMITS_EVERY_MS = 300_000;
 let gptLimitsAt = 0; // zerado ao fim de cada turno GPT → relê no próximo ciclo
+async function saveGptLimits() { // chamar com a trava do GPT na mão
+  const row = await readCodexLimits({ kill: killTree });
+  if (!row) return;
+  planLimits.sync('gpt', row);
+  await sb.from('cortex_brain_limits').upsert(row);
+}
 async function fetchGptLimits() {
   if (locks.busy(GPT_KEY) || Date.now() - gptLimitsAt < GPT_LIMITS_EVERY_MS || codexUnavailable()) return;
   gptLimitsAt = Date.now();
   try {
-    const row = await locks.withKey(GPT_KEY, 'exclusive', () => readCodexLimits({ kill: killTree }));
-    if (row) await sb.from('cortex_brain_limits').upsert(row);
+    await locks.withKey(GPT_KEY, 'exclusive', saveGptLimits);
   } catch (e) {
     console.error('[limits gpt]', e.message);
   }
@@ -946,6 +959,7 @@ function runClaude(prompt, opts = {}) {
     let streamedText = ''; // texto acumulado dos deltas (streaming ao vivo)
     let pendingBreak = false; // houve tool entre rajadas de texto → quebra de parágrafo
     let usedTools = false; // o turno executou ao menos uma tool? (guarda anti-promessa)
+    let rateInfo = null; // último rate_limit_event: qual limite e quando renova
     // Uso da ÚLTIMA mensagem do assistant — reflete a janela de contexto real do
     // último turno (input+cache da chamada final), ao contrário do uso do evento
     // 'result', que SOMA todos os round-trips de tool calls e infla o número.
@@ -1018,6 +1032,8 @@ function runClaude(prompt, opts = {}) {
             catch { /* nunca derruba o parse */ }
           }
         }
+      } else if (evt.type === 'rate_limit_event') {
+        rateInfo = evt.rate_limit_info || rateInfo;
       } else if (evt.type === 'result' && !result) {
         result = parseResultEvent(evt);
         // Entregue mas não lida (o último passo acabou no mesmo instante): encerra antes
@@ -1043,8 +1059,15 @@ function runClaude(prompt, opts = {}) {
       if (buf.trim()) handleLine(buf); // última linha sem \n final
       run?.close();
       if (result) {
-        if (result.isError) reject(new Error(result.text || 'claude retornou erro'));
-        else {
+        if (result.isError) {
+          const e = new Error(result.text || 'claude retornou erro');
+          const limit = claudeLimit(result.text, rateInfo);
+          if (limit) {
+            planLimits.hit(limit.scope, limit.resetsAt);
+            Object.assign(e, { code: 'ELIMIT', partial: streamedText });
+          }
+          reject(e);
+        } else {
           const lu = lastAssistantUsage;
           const contextTokens = lu
             ? (lu.input_tokens || 0) + (lu.cache_creation_input_tokens || 0) + (lu.cache_read_input_tokens || 0) + (lu.output_tokens || 0)
@@ -1070,7 +1093,7 @@ function whenFree(key, mode, waiting, opts, fn) {
   }, (giveUp) => {
     opts.onWaiting?.(giveUp);
     stepId = `wait-${randomUUID()}`;
-    opts.onEvent?.({ kind: 'tool', toolUseId: stepId, label: 'Na fila', detail: waiting, input: waiting });
+    opts.onEvent?.({ kind: 'tool', toolUseId: stepId, label: 'Na fila', detail: waiting, input: waiting, fromBridge: true });
   });
 }
 
@@ -1094,6 +1117,12 @@ function runEngine(engine, prompt, opts) {
           child.on('exit', () => activeChildren.delete(child));
           opts.onSpawn?.(child);
         },
+      }).catch(async (e) => {
+        if (e.code === 'ELIMIT') {
+          planLimits.hit('gpt');
+          await saveGptLimits().catch(() => {}); // o erro não traz o horário de renovação; a leitura traz
+        }
+        throw e;
       }).finally(() => { gptLimitsAt = 0; })));
 }
 
@@ -1106,6 +1135,18 @@ async function gptBlocked(msg, sess) {
   const { data } = await sb.from('collaborator_messages').select('id')
     .eq('session_id', msg.session_id).neq('channel', 'thribus').limit(1);
   return data?.length ? 'O GPT ainda não atende conversa de WhatsApp/Telegram. Abra uma conversa nova no painel.' : null;
+}
+
+// Modelo sem limite e o outro motor pode atender? → quem assume. `tried` = motores que já
+// falharam por limite nesta mensagem.
+async function swapFor(msg, sess, model, effort, tried = []) {
+  const from = engineOfModel(model);
+  const out = planLimits.out(model);
+  if (!ENGINE_SWAP || !sess || (!out && !tried.includes(from))) return null;
+  const to = swapModel(model);
+  if (!to || tried.includes(engineOfModel(to)) || planLimits.out(to)) return null;
+  if (isGptModel(to) && (codexUnavailable() || await gptBlocked(msg, sess))) return null;
+  return { from, model: to, effort: effortApplies(model) ? effort : 'medium', resetsAt: out?.resetsAt ?? null };
 }
 
 // Conversa com os dois motores: cada um tem a própria sessão e só viu os próprios
@@ -1134,12 +1175,13 @@ async function otherEngineTurns(msg, engine, agent) {
 }
 
 const steering = makeSteering({
-  async prepare(msg) {
+  async prepare(msg, model) {
     const [{ data: cur }, { data: sess }] = await Promise.all([
       sb.from('collaborator_messages').select('status').eq('id', msg.id).maybeSingle(),
       sb.from('chat_sessions').select('model_override').eq('id', msg.session_id).maybeSingle(),
     ]);
-    if (cur?.status !== 'processing' || isGptModel(sess?.model_override)) return null;
+    // Trocou o modelo da conversa depois que a tarefa começou: quer a resposta no novo.
+    if (cur?.status !== 'processing' || (sess?.model_override ?? null) !== model) return null;
     const files = await downloadAttachments(msg.attachments);
     return (
       '[O Charles mandou isto ENQUANTO você trabalha. Se muda, corrige ou interrompe a tarefa, ajuste o rumo agora; ' +
@@ -1227,7 +1269,9 @@ async function markCallbacksConsumed(rows) {
   }
 }
 
-async function processMessageInner(msg, startedAt) {
+// `carry` = segunda volta da MESMA mensagem: um motor bateu no limite e o outro assume com o
+// que já foi feito ({ tried, steps, partial, asstId, evSeq }).
+async function processMessageInner(msg, startedAt, carry = null) {
   // A msg já foi reivindicada ('processing') no tick, mas pode ter esperado na
   // raia/pool: se o Charles clicou Parar nesse meio-tempo, NÃO executa (antes o
   // update pra 'processing' apagava o 'cancelled' e rodava mesmo assim).
@@ -1257,13 +1301,48 @@ async function processMessageInner(msg, startedAt) {
     .eq('id', msg.session_id)
     .maybeSingle()).data;
   let sess = await loadSess();
-  // Motor: o modelo escolhido na conversa decide (gpt-* → Codex). Voz é sempre Claude.
-  const engine = !msg.is_voice && isGptModel(sess?.model_override) ? 'gpt' : 'claude';
-  const gpt = engine === 'gpt';
-  if (gpt) {
+  // anexos (imagem/PDF/vídeo) → baixa pro Mac e referencia no prompt
+  const files = await downloadAttachments(msg.attachments);
+
+  // ─── Roteamento (por sessão) ───────────────────────────────────────────────
+  // Prioridade: override da sessão (pin manual em chat_sessions) > roteador
+  // automático (route(), profile 'painel', sticky por sessão, imagem→sonnet) >
+  // fallback do BRAIN global (só se route não carregar). Voz tem modelo próprio
+  // (VOICE_*), então pula o roteamento. O modo `manual` GLOBAL do
+  // cortex_brain_config NÃO força mais todas as sessões — default é sempre auto.
+  let runModel = BRAIN.model;
+  let runEffort = BRAIN.effort;
+  let routing = null;
+  if (sess?.model_override && !msg.is_voice) {
+    runModel = sess.model_override;
+    runEffort = sess.effort_override || BRAIN.effort;
+    routing = { model: runModel, effort: effortApplies(runModel) ? runEffort : null, tier: null, reason: 'pin manual (sessão)' };
+    console.log(`[router] ${runModel}${routing.effort ? ' · ' + routing.effort : ''} (pin manual — sessão)`);
+  } else if (route && !msg.is_voice) {
+    const hasImage = files.some((f) => /^image\//.test(f.mime));
+    const sticky = (msg.session_id && stickyByCortexSession.get(msg.session_id)) || null;
+    const rt = route({ text: parseReplyContent(msg.content).body, hasImage, currentModel: sticky, profile: 'painel' });
+    runModel = rt.model;
+    runEffort = rt.effort || BRAIN.effort; // route() devolve effort null em modelo sem esforço/sticky
+    if (rt.stickyModel && msg.session_id) stickyByCortexSession.set(msg.session_id, rt.stickyModel);
+    routing = { model: runModel, effort: effortApplies(runModel) ? runEffort : null, tier: rt.tier, reason: rt.reason };
+    console.log(`[router] ${runModel}${routing.effort ? ' · ' + routing.effort : ''} (${rt.tier} — ${rt.reason})${sticky ? ` · sticky=${sticky}` : ''}`);
+  }
+  if (!msg.is_voice && isGptModel(runModel)) {
     const blocked = await gptBlocked(msg, sess);
     if (blocked) throw new Error(blocked);
   }
+  const wanted = { model: runModel, effort: runEffort };
+  const swap = msg.is_voice ? null : await swapFor(msg, sess, runModel, runEffort, carry?.tried);
+  if (swap) {
+    runModel = swap.model;
+    runEffort = swap.effort;
+    routing = { model: runModel, effort: effortApplies(runModel) ? runEffort : null, tier: null, reason: `troca: limite do ${swap.from === 'gpt' ? 'GPT' : 'Claude'}` };
+    console.log(`[troca] ${wanted.model} sem limite${swap.resetsAt ? ` (volta ${whenLabel(swap.resetsAt)})` : ''} → ${runModel}${carry ? ', no meio da mensagem' : ''}`);
+  }
+  // Motor: o modelo decide (gpt-* → Codex). Voz é sempre Claude.
+  const engine = !msg.is_voice && isGptModel(runModel) ? 'gpt' : 'claude';
+  const gpt = engine === 'gpt';
   // Passou do teto: compacta ANTES de responder (já estamos na raia da conversa). Sem isto,
   // a mensagem que estava na fila respondia numa sessão nova só com as últimas mensagens e
   // o resumo, feito depois, não via essa resposta. O Codex compacta sozinho.
@@ -1291,8 +1370,6 @@ async function processMessageInner(msg, startedAt) {
     resumeId = null;
   }
 
-  // anexos (imagem/PDF/vídeo) → baixa pro Mac e referencia no prompt
-  const files = await downloadAttachments(msg.attachments);
   // Modo voz: o usuário está FALANDO e a resposta será LIDA em voz alta (TTS).
   // Avisa o agente pra responder pra ser ouvido — e NUNCA dizer que "não fala".
   const voiceNote = msg.is_voice
@@ -1313,7 +1390,18 @@ async function processMessageInner(msg, startedAt) {
       'confira o que já foi feito antes de refazer (não repita ação com efeito externo) e conclua.]\n\n'
     : '';
   const callbacks = msg.is_voice ? { ctx: '', rows: [] } : await takeDemandCallbacks(msg.session_id);
-  const content = recoveredNote + callbacks.ctx + voiceContext + applyReplyContext(msg.content) + attachNote(files, gpt) + voiceNote;
+  const swapped = swap ? swapNote({ ...swap, steps: carry?.steps, partial: carry?.partial }) : '';
+  const mainAttach = attachNote(files, gpt);
+  // Lidas no meio pelo motor que parou no limite: já saíram da fila, então vão por aqui.
+  const steered = carry?.steered ?? [];
+  const inPrompt = new Set(steered.map((m) => m.id)); // não repetir no histórico
+  let steeredCtx = '';
+  for (const m of steered) {
+    const own = await downloadAttachments(m.attachments);
+    files.push(...own);
+    steeredCtx += `\n\n[O Charles mandou isto DURANTE a tarefa, atenda junto:]\n${applyReplyContext(m.content)}${attachNote(own, gpt)}`;
+  }
+  const content = recoveredNote + swapped + callbacks.ctx + voiceContext + applyReplyContext(msg.content) + mainAttach + steeredCtx + voiceNote;
   // Só na retomada: sessão nova já nasce com o histórico recente dos dois.
   const handoff = resumeId && !msg.is_voice && sess?.codex_thread_id ? await otherEngineTurns(msg, engine, agent) : '';
   // Memória por mensagem: fatos ligados AO QUE FOI PERGUNTADO, fora os que esta sessão
@@ -1326,11 +1414,19 @@ async function processMessageInner(msg, startedAt) {
   let freshSession = false;
   const delegate = msg.is_voice || gpt ? { text: '', band: 0 } : delegateNote(agent, msg.session_id, resumeId, sess?.context_tokens, ctxLimit);
 
-  let evSeq = msg.meta?.recovered ? await nextStepSeq(msg.id) : 0;
+  let evSeq = carry?.evSeq ?? (msg.meta?.recovered ? await nextStepSeq(msg.id) : 0);
+  const steps = carry?.steps ?? []; // o que já foi executado nesta mensagem (vai pro outro motor se trocar)
   const onEvent = (e) => {
     if (e.kind === 'tool_result') { recordRunEventResult(msg.id, e.toolUseId, e.result); return; }
+    if (!e.fromBridge) steps.push({ label: e.label, detail: e.detail });
     recordRunEvent({ userId: msg.user_id, scope: 'chat', refId: msg.id, seq: evSeq++, label: e.label, detail: e.detail, input: e.input, toolUseId: e.toolUseId });
   };
+  if (swap) {
+    const id = `swap-${randomUUID()}`;
+    const why = `${swap.from === 'gpt' ? 'GPT' : 'Claude'} sem limite${swap.resetsAt ? `, volta ${whenLabel(swap.resetsAt)}` : ''} → ${gpt ? 'GPT' : 'Claude'} assume`;
+    onEvent({ kind: 'tool', toolUseId: id, label: 'Troca', detail: why, input: why, fromBridge: true });
+    onEvent({ kind: 'tool_result', toolUseId: id, result: runModel });
+  }
   // Modo voz → modelo leve/rápido (conversa falada). A execução normal (texto/
   // painel/demandas) é decidida POR sessão: override da sessão vence; sem
   // override, o roteador automático (route()) escolhe por mensagem. O
@@ -1343,36 +1439,14 @@ async function processMessageInner(msg, startedAt) {
     cwd = GPT_DEFAULT_CWD;
   }
 
-  // ─── Roteamento (por sessão) ───────────────────────────────────────────────
-  // Prioridade: override da sessão (pin manual em chat_sessions) > roteador
-  // automático (route(), profile 'painel', sticky por sessão, imagem→sonnet) >
-  // fallback do BRAIN global (só se route não carregar). Voz tem modelo próprio
-  // (VOICE_*), então pula o roteamento. O modo `manual` GLOBAL do
-  // cortex_brain_config NÃO força mais todas as sessões — default é sempre auto.
-  let runModel = BRAIN.model;
-  let runEffort = BRAIN.effort;
-  let routing = null;
-  if (sess?.model_override && !msg.is_voice) {
-    runModel = sess.model_override;
-    runEffort = sess.effort_override || BRAIN.effort;
-    routing = { model: runModel, effort: effortApplies(runModel) ? runEffort : null, tier: null, reason: 'pin manual (sessão)' };
-    console.log(`[router] ${runModel}${routing.effort ? ' · ' + routing.effort : ''} (pin manual — sessão)`);
-  } else if (route && !msg.is_voice) {
-    const hasImage = files.some((f) => /^image\//.test(f.mime));
-    const sticky = (msg.session_id && stickyByCortexSession.get(msg.session_id)) || null;
-    const rt = route({ text: parseReplyContent(msg.content).body, hasImage, currentModel: sticky, profile: 'painel' });
-    runModel = rt.model;
-    runEffort = rt.effort || BRAIN.effort; // route() devolve effort null em modelo sem esforço/sticky
-    if (rt.stickyModel && msg.session_id) stickyByCortexSession.set(msg.session_id, rt.stickyModel);
-    routing = { model: runModel, effort: effortApplies(runModel) ? runEffort : null, tier: rt.tier, reason: rt.reason };
-    console.log(`[router] ${runModel}${routing.effort ? ' · ' + routing.effort : ''} (${rt.tier} — ${rt.reason})${sticky ? ` · sticky=${sticky}` : ''}`);
-  }
   const opts = {
     model: runModel, effort: runEffort, ...voice, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent, cwd, lockDir,
     mcpConfig: freefallMcpConfig(msg.agent_id, msg.user_id),
     images: gpt ? files.filter((f) => /^image\//.test(f.mime)).map((f) => f.local) : undefined,
   };
-  if (!gpt && !msg.is_voice && msg.session_id) opts.steer = { sessionId: msg.session_id, msgId: msg.id };
+  if (!gpt && !msg.is_voice && msg.session_id) {
+    opts.steer = { sessionId: msg.session_id, msgId: msg.id, model: sess?.model_override ?? null, onRead: (m) => steered.push(m) };
+  }
   // Grava o id da sessão do claude ASSIM QUE ela nasce (não só no fim): se a ponte
   // cair no meio, a mensagem re-enfileirada retoma esta sessão com o trabalho feito.
   if (!msg.is_voice && msg.session_id) {
@@ -1391,20 +1465,31 @@ async function processMessageInner(msg, startedAt) {
   // (throttle ~400ms). Antes do texto, o indicador "pensando/executando" segue
   // (a msg só existe quando o texto começa). Modo voz não faz streaming (curto +
   // falado). Tudo best-effort: o write final (done) é o autoritativo.
-  let asstId = null;
+  let asstId = carry?.asstId ?? null;
   let lastFlush = 0;
   let finalized = false;
-  async function writeStream(text, done) {
-    if (finalized && !done) return;
-    if (done) finalized = true;
+  let writing = null; // uma gravação por vez: duas juntas no 1º trecho criavam a resposta em dobro
+  const meta = {
+    reply_to: msg.id,
+    ...(gpt || swap ? { engine, model: runModel } : {}),
+    ...(swap ? { swap: { from: swap.from, model: runModel, effort: routing.effort, until: swap.resetsAt ? new Date(swap.resetsAt).toISOString() : null } } : {}),
+  };
+  async function saveReply(text, done) {
     if (!asstId) {
       const { data } = await sb.from('collaborator_messages')
-        .insert({ session_id: msg.session_id, agent_id: msg.agent_id, user_id: msg.user_id, role: 'assistant', content: text, status: done ? 'done' : 'processing', channel: msg.channel, meta: { reply_to: msg.id, ...(gpt ? { engine, model: runModel } : {}) } })
+        .insert({ session_id: msg.session_id, agent_id: msg.agent_id, user_id: msg.user_id, role: 'assistant', content: text, status: done ? 'done' : 'processing', channel: msg.channel, meta })
         .select('id').single();
       asstId = data?.id ?? null;
     } else {
-      await sb.from('collaborator_messages').update(done ? { content: text, status: 'done' } : { content: text }).eq('id', asstId);
+      await sb.from('collaborator_messages').update({ content: text, ...(done ? { status: 'done' } : {}), ...(carry ? { meta } : {}) }).eq('id', asstId);
     }
+  }
+  async function writeStream(text, done) {
+    if (!done && (writing || finalized)) return; // o próximo trecho já traz o texto inteiro
+    if (done) finalized = true;
+    await writing?.catch(() => {});
+    writing = saveReply(text, done).finally(() => { writing = null; });
+    await writing;
   }
   if (!msg.is_voice) {
     opts.onText = (text) => {
@@ -1443,7 +1528,7 @@ async function processMessageInner(msg, startedAt) {
         // Timeout NÃO é "sessão inválida": re-executar do zero dobrava a espera
         // (15min + 15min) e quase sempre estourava de novo. Só recomeça sessão
         // quando o --resume falhou de fato (sessão expirada/corrompida).
-        if (e.code === 'ETIMEOUT') throw e;
+        if (e.code === 'ETIMEOUT' || e.code === 'ELIMIT') throw e;
         if (gpt && e.code !== 'ERPC') throw e; // limite/login/queda: sessão nova não resolve
         console.error(`[resume falhou, recomeçando sessão] ${e.message}`);
         r = null;
@@ -1458,7 +1543,7 @@ async function processMessageInner(msg, startedAt) {
       if (!sess?.context_seed || sess?.compacted_at) {
         let histQ = sb
           .from('collaborator_messages')
-          .select('role,content,created_at')
+          .select('id,role,content,created_at')
           .eq('session_id', msg.session_id)
           .neq('id', msg.id) // a msg atual já vai como "Nova mensagem"
           .neq('role', 'system') // marcador de compactação
@@ -1467,7 +1552,7 @@ async function processMessageInner(msg, startedAt) {
           .limit(HISTORY);
         if (sess?.context_seed) histQ = histQ.gt('created_at', sess.compacted_at);
         const { data: history } = await histQ;
-        recent = (history ?? []).reverse(); // mais recentes, em ordem cronológica
+        recent = (history ?? []).filter((m) => !inPrompt.has(m.id)).reverse(); // mais recentes, em ordem cronológica
       }
       // Sessão nova não recebeu nada ainda: se o resume falhou, refaz a busca sem
       // excluir o que só a sessão antiga tinha visto. O bloco fixo entra 1x e fica no cache.
@@ -1593,6 +1678,21 @@ async function processMessageInner(msg, startedAt) {
         `${msg.is_voice ? ` · voz ${ctx ?? '?'} tok` : ''})`,
     );
   } catch (e) {
+    await writing?.catch(() => {}); // o 1º trecho pode estar sendo gravado: sem o id ele ficaria órfão
+    if (e.code === 'ELIMIT' && !ctl.cancelled) {
+      const tried = [...(carry?.tried ?? []), engine];
+      if (await swapFor(msg, sess, wanted.model, wanted.effort, tried)) {
+        clearInterval(pollCancel);
+        try {
+          return await processMessageInner(msg, startedAt, { tried, steps, steered, partial: e.partial, asstId, evSeq });
+        } finally {
+          // Parado ou caiu antes de retomar a escrita: não deixa o texto parcial preso.
+          if (asstId) await sb.from('collaborator_messages').update({ status: 'done' }).eq('id', asstId).eq('status', 'processing');
+        }
+      }
+      const other = GPT_OWNER_IDS.has(msg.user_id) && swapModel(runModel);
+      e.message = limitMessage(engine, planLimits.out(runModel), other && planLimits.out(other));
+    }
     // Timeout: não some em silêncio. Mantém o que já foi escrito e diz o que houve
     // + como seguir (reenviar ou mandar pro quadro, que roda sem teto de chat).
     if (e.code === 'ETIMEOUT' && !ctl.cancelled) {
@@ -1679,6 +1779,9 @@ const COMPACT_PROMPT =
   'no topo (o painel já rotula), sem saudação, sem "neste resumo", sem repetir. Direto.';
 
 const COMPACT_COLS = 'id,agent_id,user_id,claude_session_id,codex_thread_id,working_dir,context_tokens,compact_requested,source,context_limit_override';
+const COMPACT_RETRY_MS = 600_000;
+const compactRetryAt = new Map(); // sessão → quando a compactação automática pode tentar de novo
+const compactPaused = (id) => Boolean(planLimits.out(BRAIN.model)) || compactRetryAt.get(id) > Date.now();
 const clearCompactFlag = (id) => sb.from('chat_sessions').update({ compact_requested: false }).eq('id', id);
 
 async function compactSession(sessionId, agent) {
@@ -1696,7 +1799,7 @@ async function compactSession(sessionId, agent) {
   let usage = null;
   // 1ª tentativa: --resume (barato — o modelo já tem o contexto na sessão).
   // Conversa que passou pelo GPT: a sessão do claude não viu tudo → resume pelo histórico.
-  if (sess.claude_session_id && !sess.codex_thread_id) {
+  if (sess.claude_session_id && !sess.codex_thread_id && !planLimits.out(BRAIN.model)) {
     try {
       const r = await runClaude(COMPACT_PROMPT, {
         resumeSessionId: sess.claude_session_id,
@@ -1725,9 +1828,14 @@ async function compactSession(sessionId, agent) {
       .join('\n');
     if (transcript.trim()) {
       try {
-        const r = await runClaude(`${COMPACT_PROMPT}\n\nConversa a resumir:\n${transcript}`, {
-          model: BRAIN.model, effort: BRAIN.effort, maxBudgetUsd: BRAIN.maxBudgetUsd, cwd,
-        });
+        const prompt = `${COMPACT_PROMPT}\n\nConversa a resumir:\n${transcript}`;
+        const out = planLimits.out(BRAIN.model);
+        const swap = await swapFor({ session_id: sess.id, user_id: sess.user_id }, sess, BRAIN.model, BRAIN.effort);
+        if (out && !swap) throw new Error(limitMessage('claude', out, null));
+        if (swap) mkdirSync(GPT_DEFAULT_CWD, { recursive: true });
+        const r = swap
+          ? await runEngine('gpt', prompt, { model: swap.model, effort: swap.effort, cwd: GPT_DEFAULT_CWD })
+          : await runClaude(prompt, { model: BRAIN.model, effort: BRAIN.effort, maxBudgetUsd: BRAIN.maxBudgetUsd, cwd });
         summary = (r.text || '').trim();
         usage = r.usage;
       } catch (e) {
@@ -1736,7 +1844,9 @@ async function compactSession(sessionId, agent) {
     }
   }
   if (!summary) {
-    // Nada deu certo: baixa a flag (não fica em loop) e deixa o reset cego agir no teto.
+    // Nada deu certo: baixa a flag e espera pra tentar de novo — o contexto segue acima do
+    // teto, então sem a espera o poll repetia a cada 3s (906 falhas no log até 22/12).
+    compactRetryAt.set(sess.id, Date.now() + COMPACT_RETRY_MS);
     await clearCompactFlag(sess.id);
     return;
   }
@@ -1820,7 +1930,7 @@ async function tickCompaction(teamIds) {
     .limit(20);
   if (error) { console.error('[compact poll erro]', error.message); return; }
   const due = (rows ?? [])
-    .filter((r) => shouldCompact(r, teamLimit))
+    .filter((r) => shouldCompact(r, teamLimit) && (r.compact_requested || !compactPaused(r.id)))
     .slice(0, 3);
   for (const sess of due) {
     if (!teamIds.has(sess.agent_id)) continue;
