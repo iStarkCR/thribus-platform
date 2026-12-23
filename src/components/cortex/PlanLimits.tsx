@@ -17,19 +17,19 @@ function renova(iso: string | null): string {
 
 const pctOf = (u: number | null) => (u == null ? 0 : Math.round(u * 100));
 const toneOf = (u: number | null, status: string | null) => {
-  if (status && status !== 'allowed') return 'text-semantic-red';
+  if (status === 'rejected') return 'text-semantic-red';
   const p = pctOf(u);
   return p >= 90 ? 'text-semantic-red' : p >= 70 ? 'text-amber-400' : 'text-creme-mute';
 };
 const barOf = (u: number | null, status: string | null) => {
-  if (status && status !== 'allowed') return 'bg-red-400';
+  if (status === 'rejected') return 'bg-red-400';
   const p = pctOf(u);
   return p >= 90 ? 'bg-red-400' : p >= 70 ? 'bg-amber-400' : 'bg-brand';
 };
 
 function LimitRow({ label, util, reset, status }: { label: string; util: number | null; reset: string | null; status: string | null }) {
   const p = pctOf(util);
-  const blocked = !!status && status !== 'allowed';
+  const blocked = status === 'rejected'; // 'allowed_warning' = perto do fim, ainda responde
   return (
     <div>
       <div className="flex items-baseline justify-between gap-2 text-[12px] mb-1">
@@ -51,7 +51,7 @@ export const hasLimits = (lim: BrainLimits | null | undefined): lim is BrainLimi
 
 // Em tela menor a semana só aparece quando já pesa; o popover sempre mostra as duas.
 export function LimitsInline({ limits }: { limits: BrainLimits }) {
-  const weekMatters = pctOf(limits.sevenDUtil) >= 70 || (!!limits.sevenDStatus && limits.sevenDStatus !== 'allowed');
+  const weekMatters = pctOf(limits.sevenDUtil) >= 70 || limits.sevenDStatus === 'rejected';
   return (
     <span className="font-mono text-[12px] whitespace-nowrap">
       <span className={toneOf(limits.fiveHUtil, limits.fiveHStatus)}>5h {pctOf(limits.fiveHUtil)}%</span>
