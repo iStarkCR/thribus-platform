@@ -28,7 +28,7 @@ interface BarState {
   effort: CortexEffort;
 }
 
-const HEADER_PX = 72;
+const MENU_GAP_PX = 84; // cabeçalho do chat (68) + margens do menu
 
 const DEFAULT_BAR: BarState = { mode: 'auto', model: 'opus', effort: 'high' };
 
@@ -117,7 +117,9 @@ export function CortexBrainBar({ className, sessionId, compact = false, draft, o
         key={id}
         onClick={(e) => {
           if (open !== id) load();
-          setRoom(e.currentTarget.getBoundingClientRect().top - HEADER_PX);
+          const rect = e.currentTarget.getBoundingClientRect();
+          const zoom = rect.height / e.currentTarget.offsetHeight; // o painel usa zoom CSS: rect vem escalado, maxHeight não
+          setRoom(rect.top / zoom - MENU_GAP_PX);
           setOpen((o) => (o === id ? null : id));
         }}
         aria-expanded={open === id}
