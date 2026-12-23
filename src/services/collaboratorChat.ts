@@ -49,6 +49,15 @@ export interface ChatMessageMeta {
   recovered?: boolean;
   /** Resposta do assistente → id da msg do usuário que ela responde. */
   reply_to?: string;
+  /** O plano do modelo escolhido estava sem limite e o outro motor respondeu. */
+  swap?: EngineSwap;
+}
+
+export interface EngineSwap {
+  from: 'claude' | 'gpt';
+  model: string;
+  effort: string | null;
+  until: string | null; // renovação do plano esgotado; null = horário desconhecido
 }
 
 // ─── Reply / quote (estilo WhatsApp) ────────────────────────────────────────

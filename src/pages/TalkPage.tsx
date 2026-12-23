@@ -2233,7 +2233,7 @@ export function TalkPage() {
                           />
                         );
                       })()}
-                      <RoutingBadge info={routingMap[precedingUserId.get(m.id) ?? '']} />
+                      <RoutingBadge info={routingMap[precedingUserId.get(m.id) ?? '']} swap={m.meta?.swap} />
                       {/* Ações: hover no desktop, toque na mensagem no celular */}
                       {m.status === 'done' && (
                         <div className={`items-center gap-1 mt-1.5 flex-wrap ${isMobile ? (actionsFor === m.id ? 'flex' : 'hidden') : 'flex opacity-0 group-hover:opacity-100 transition-opacity'}`}>
