@@ -1341,17 +1341,23 @@ async function processMessageInner(msg, startedAt) {
   let asstId = null;
   let lastFlush = 0;
   let finalized = false;
-  async function writeStream(text, done) {
-    if (finalized && !done) return;
-    if (done) finalized = true;
+  let writing = null; // uma gravação por vez: duas juntas no 1º trecho criavam a resposta em dobro
+  async function saveReply(text, done) {
     if (!asstId) {
       const { data } = await sb.from('collaborator_messages')
         .insert({ session_id: msg.session_id, agent_id: msg.agent_id, user_id: msg.user_id, role: 'assistant', content: text, status: done ? 'done' : 'processing', channel: msg.channel, meta: { reply_to: msg.id, ...(gpt ? { engine, model: runModel } : {}) } })
         .select('id').single();
       asstId = data?.id ?? null;
     } else {
-      await sb.from('collaborator_messages').update(done ? { content: text, status: 'done' } : { content: text }).eq('id', asstId);
+      await sb.from('collaborator_messages').update({ content: text, ...(done ? { status: 'done' } : {}) }).eq('id', asstId);
     }
+  }
+  async function writeStream(text, done) {
+    if (!done && (writing || finalized)) return; // o próximo trecho já traz o texto inteiro
+    if (done) finalized = true;
+    await writing?.catch(() => {});
+    writing = saveReply(text, done).finally(() => { writing = null; });
+    await writing;
   }
   if (!msg.is_voice) {
     opts.onText = (text) => {
@@ -1540,6 +1546,7 @@ async function processMessageInner(msg, startedAt) {
         `${msg.is_voice ? ` · voz ${ctx ?? '?'} tok` : ''})`,
     );
   } catch (e) {
+    await writing?.catch(() => {}); // o 1º trecho pode estar sendo gravado: sem o id ele ficaria órfão
     // Timeout: não some em silêncio. Mantém o que já foi escrito e diz o que houve
     // + como seguir (reenviar ou mandar pro quadro, que roda sem teto de chat).
     if (e.code === 'ETIMEOUT' && !ctl.cancelled) {
