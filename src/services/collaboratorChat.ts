@@ -51,6 +51,10 @@ export interface ChatMessageMeta {
   reply_to?: string;
   /** Msg do usuário lida no meio de uma tarefa → id do pedido que estava rodando (a resposta sai nele). */
   steered_into?: string;
+  /** Passagem da tarefa em andamento pro time: o painel pede, a ponte responde. */
+  to_team?: 'requested' | 'unavailable' | 'moved';
+  /** Sessão do claude que foi junto com a demanda (o chat segue numa cópia). */
+  moved_session?: string;
   /** O plano do modelo escolhido estava sem limite e o outro motor respondeu. */
   swap?: EngineSwap;
 }
@@ -242,6 +246,19 @@ export async function deleteMessagesFrom(sessionId: string, fromCreatedAt: strin
     .eq('session_id', sessionId)
     .gte('created_at', fromCreatedAt);
   if (error) throw error;
+}
+
+/** Pede pra tarefa em andamento virar demanda sem parar. A ponte faz a passagem em ~2s. */
+export async function requestTeamHandoff(messageId: string, meta: ChatMessageMeta | null): Promise<void> {
+  if (!supabase) return;
+  const { data, error } = await supabase
+    .from('collaborator_messages')
+    .update({ meta: { ...(meta ?? {}), to_team: 'requested' } })
+    .eq('id', messageId)
+    .eq('status', 'processing')
+    .select('id');
+  if (error) throw error;
+  if (!data?.length) throw new Error('a tarefa já terminou');
 }
 
 /** Botão "Parar": marca a msg do usuário como cancelada → a ponte mata o claude. */

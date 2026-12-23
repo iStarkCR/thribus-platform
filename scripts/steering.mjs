@@ -66,9 +66,21 @@ export function makeSteering({ prepare, onRead }) {
       read.delete(msg.id);
       return into;
     },
+    /** A tarefa foi pro time: não recebe mais nada do chat. O já entregue ele ainda lê. */
+    detach(sessionId) {
+      const run = runs.get(sessionId);
+      if (!run) return;
+      run.closed = true;
+      runs.delete(sessionId);
+      for (const msg of run.sent.values()) {
+        read.set(msg.id, run.msgId);
+        onRead(msg, run.msgId);
+      }
+      run.sent.clear();
+    },
     /** Abre a entrega pra um claude rodando nesta conversa (model = escolha da conversa ao começar). */
     open({ sessionId, msgId, model = null, onRead: onRunRead, write }) {
-      const run = { sessionId, model, write, tools: new Set(), sent: new Map(), refused: new Set(), closed: false, pumping: false };
+      const run = { sessionId, msgId, model, write, tools: new Set(), sent: new Map(), refused: new Set(), closed: false, pumping: false };
       runs.set(sessionId, run);
       return {
         toolStart(id) { run.tools.add(id); pump(run); },

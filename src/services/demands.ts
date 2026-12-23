@@ -96,6 +96,24 @@ export async function listDemands(_userId: string): Promise<Demand[]> {
   return (data as Row[]).map(toDemand); // RLS já filtra por usuário / super-admin
 }
 
+export async function getDemand(id: string): Promise<Demand | null> {
+  if (!supabase) return null;
+  const { data, error } = await supabase.from('team_demands').select('*').eq('id', id).maybeSingle();
+  if (error) throw error;
+  return data ? toDemand(data as Row) : null;
+}
+
+/** Para uma demanda na fila ou rodando: a ponte vê o status e encerra a execução. */
+export async function stopDemand(id: string): Promise<void> {
+  if (!supabase) return;
+  const { error } = await supabase
+    .from('team_demands')
+    .update({ status: 'error', error: 'Parada por você.', finished_at: new Date().toISOString() })
+    .eq('id', id)
+    .in('status', ['todo', 'doing']);
+  if (error) throw error;
+}
+
 export async function createDemand(
   userId: string,
   input: {
@@ -244,6 +262,17 @@ export async function deleteDemand(id: string): Promise<void> {
   if (!supabase) return;
   const { error } = await supabase.from('team_demands').delete().eq('id', id);
   if (error) throw error;
+}
+
+/** Realtime de uma demanda só (cartão de andamento no chat). */
+export function subscribeDemand(id: string, onChange: () => void): () => void {
+  const sb = supabase;
+  if (!sb) return () => {};
+  const ch = sb
+    .channel(`team-demand:${id}:${++demandsSeq}`)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'team_demands', filter: `id=eq.${id}` }, () => onChange())
+    .subscribe();
+  return () => { sb.removeChannel(ch); };
 }
 
 /** Realtime — o Kanban vê as demandas moverem sozinhas (todo→doing→done). */

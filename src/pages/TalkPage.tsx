@@ -25,7 +25,8 @@ import { WorkFolderBar } from '@/components/cortex/WorkFolderBar';
 import { ThinkingActivity, MessageSteps, type StepAction } from '@/components/shared/ThinkingActivity';
 import { type RunEvent } from '@/services/runEvents';
 import { listMessages, sendMessage, cancelMessage, waitForReply, deleteMessagesFrom, subscribeChat, chatConfigured, uploadAttachment, improvePrompt, buildReplyContent, parseReply, summarizeForQuote, recordSentToDemands, type ChatMessage, type Attachment, type ReplyRef } from '@/services/collaboratorChat';
-import { looksLongTask } from '@/lib/longTask';
+import { demandDescription, demandTitle } from '@/lib/demandContext';
+import { DemandCard, TeamAsk } from '@/components/chat/TeamHandoff';
 import { MessageAttachments } from '@/components/chat/MessageAttachments';
 import { ReplyQuote } from '@/components/chat/ReplyQuote';
 import { createDemand } from '@/services/demands';
@@ -136,12 +137,9 @@ export function TalkPage() {
   const [editingFrom, setEditingFrom] = useState<{ id: string; sessionId: string; createdAt: string } | null>(null);
   // "Responder" (reply/quote estilo WhatsApp): mensagem citada no próximo envio.
   const [replyTo, setReplyTo] = useState<ReplyRef | null>(null);
-  // Pedido longo detectado no envio: pergunta se vai pro quadro de demandas (roda
-  // em background e o resultado volta aqui) ou processa no chat mesmo.
-  const [longAsk, setLongAsk] = useState<{ text: string; reply: ReplyRef | null; sessionId: string | null } | null>(null);
-  const [longAskBusy, setLongAskBusy] = useState(false);
-  const bypassLongAskRef = useRef(false);
-  const noLongAskSessionsRef = useRef<Set<string>>(new Set()); // "não perguntar nesta conversa"
+  // Tarefa longa em andamento: "mando pro time?" (TeamAsk). Aqui, o que já foi dispensado.
+  const [teamAskOff, setTeamAskOff] = useState<Set<string>>(new Set()); // ids de mensagem ou de conversa
+  const [toTeamBusy, setToTeamBusy] = useState(false);
   // Pasta de trabalho escolhida na landing → vira o working_dir da 1ª conversa criada.
   const [pendingWorkingDir, setPendingWorkingDir] = useState<string | null>(null);
   const pendingWorkingDirRef = useRef<string | null>(null);
@@ -224,6 +222,7 @@ export function TalkPage() {
     () => [...agents].sort((a, b) => (a.id === BUKOWISKI_ID ? -1 : b.id === BUKOWISKI_ID ? 1 : a.name.localeCompare(b.name))),
     [agents],
   );
+  const agentNames = useMemo(() => Object.fromEntries(collaborators.map((c) => [c.id, c.name])), [collaborators]);
 
   // Voz (STT/TTS no navegador) + saudação tipo CORTEX.
   const voice = useVoice();
@@ -336,7 +335,6 @@ export function TalkPage() {
   useEffect(() => { setReplyTo(null); }, [activeId]);
   // O card "isso parece um processo longo" é da conversa onde nasceu: trocou de
   // conversa, some (senão mandava o texto/pedido pra conversa errada).
-  useEffect(() => { setLongAsk((a) => (a && a.sessionId !== activeId ? null : a)); }, [activeId]);
   // Anexos são por conversa: ao trocar de sessão, os que ainda não foram enviados
   // (selecionados no composer) não devem "vazar" pra próxima conversa.
   useEffect(() => {
@@ -790,7 +788,8 @@ export function TalkPage() {
   // como cancelar. A ponte cancela pelo id da msg do USUÁRIO (pollCancel + kill),
   // que segue 'processing' até o fim — então é esse id que devolvemos.
   const running = waiting || (lastTurn?.role === 'assistant' && lastTurn.status === 'processing');
-  const runningUserMsgId = running ? (runningRequest(messages)?.id ?? null) : null;
+  const runningMsg = running ? runningRequest(messages) : null;
+  const runningUserMsgId = runningMsg?.id ?? null;
 
   // Aurora reativa — o fundo (tema glass) pulsa quando o Bukowiski pensa e ganha
   // vida quando ele FALA (TTS). Limpa as classes ao desmontar.
@@ -1177,7 +1176,7 @@ export function TalkPage() {
   async function msgToDemand(text: string) {
     if (!userId || !agent) return;
     try {
-      await createDemand(userId, { title: text.slice(0, 100), description: text.length > 100 ? text : undefined, agentId: agent.id, callbackSessionId: activeId });
+      await createDemand(userId, { title: demandTitle(text), description: demandDescription(text, { messages, agentName: agent.name }), agentId: agent.id, callbackSessionId: activeId });
       useAppStore.getState().addToast(activeId ? 'Jogado nas Demandas — o resultado volta nesta conversa' : 'Jogado nas Demandas', 'green');
     } catch (e) { useAppStore.getState().addToast('Falha: ' + (e as Error).message, 'red'); }
   }
@@ -1196,26 +1195,20 @@ export function TalkPage() {
     send(prompts[action]);
   }
 
-  async function toDemand(targetAgentId: string) {
+  // "+" → Virar demanda / Delegar pra…: vai direto pro time, com o contexto da conversa.
+  function toDemand(targetAgentId: string) {
     const text = input.trim();
-    if (!text || !userId) return;
-    const name = collaborators.find((c) => c.id === targetAgentId)?.name ?? 'colaborador';
+    if (!text) return;
     setPlusOpen(false); setDelegateOpen(false);
-    try {
-      await createDemand(userId, { title: text.slice(0, 100), description: text.length > 100 ? text : undefined, agentId: targetAgentId, callbackSessionId: activeId });
-      setInput('');
-      useAppStore.getState().addToast(`Jogado nas Demandas — ${name} vai executar${activeId ? '; o resultado volta nesta conversa' : ''}`, 'green');
-    } catch (e) {
-      useAppStore.getState().addToast('Falha ao criar demanda: ' + (e as Error).message, 'red');
-    }
+    sendToDemands(text, replyTo, targetAgentId);
   }
 
   // Manda o pedido pro quadro de demandas: a demanda roda em background (sem
   // ocupar o chat nem o teto de tempo do chat) e o RESULTADO VOLTA NESTA CONVERSA
   // (callback da ponte), entrando no contexto do próximo turno.
-  async function sendToDemands(text: string, reply: ReplyRef | null) {
-    if (!agent || !userId || longAskBusy) return;
-    setLongAskBusy(true);
+  async function sendToDemands(text: string, reply: ReplyRef | null, targetAgentId: string) {
+    if (!agent || !userId || toTeamBusy) return;
+    setToTeamBusy(true);
     try {
       let sessionId = activeId;
       if (!sessionId) {
@@ -1226,27 +1219,18 @@ export function TalkPage() {
         setActiveId(s.id);
         sessionId = s.id;
       }
-      const recent = messages
-        .filter((m) => m.role !== 'system' && m.status === 'done')
-        .slice(-6)
-        .map((m) => `${m.role === 'user' ? 'Charles' : agent.name}: ${parseReply(m.content).body.replace(/\s+/g, ' ').slice(0, 600)}`)
-        .join('\n');
-      const firstLine = text.split('\n').find((l) => l.trim())?.trim() ?? text;
       const d = await createDemand(userId, {
-        title: firstLine.slice(0, 100),
-        description:
-          text +
-          (reply ? `\n\n[O Charles estava respondendo a: "${reply.text}"]` : '') +
-          (recent ? `\n\n---\nContexto recente da conversa de onde saiu este pedido:\n${recent}` : ''),
-        agentId: agent.id,
-        orchestrate: agent.id === 'bukowiski-thribus',
+        title: demandTitle(text),
+        description: demandDescription(text, { reply, messages, agentName: agent.name }),
+        agentId: targetAgentId,
+        orchestrate: targetAgentId === 'bukowiski-thribus',
         scheduledAt: new Date().toISOString(),
         workingDir: sessions.find((x) => x.id === sessionId)?.workingDir ?? pendingWorkingDir ?? null,
         callbackSessionId: sessionId,
       });
       // A demanda já existe: daqui pra frente nada pode reabrir o card (um 2º
       // clique criaria demanda duplicada). Falha no registro = sucesso parcial.
-      setInput(''); setReplyTo(null); setLongAsk(null);
+      setInput(''); setReplyTo(null);
       let recorded = true;
       try {
         await recordSentToDemands(sessionId, agent.id, userId, buildReplyContent(reply, text), d.id);
@@ -1268,7 +1252,7 @@ export function TalkPage() {
     } catch (e) {
       useAppStore.getState().addToast('Falha ao mandar pro quadro: ' + (e as Error).message, 'red');
     } finally {
-      setLongAskBusy(false);
+      setToTeamBusy(false);
     }
   }
 
@@ -1282,17 +1266,6 @@ export function TalkPage() {
     const reply = replyArg !== undefined ? replyArg : (textArg === undefined ? replyTo : null);
     const atts = attachments;
     if ((!raw && atts.length === 0) || !agent || !userId || sending || uploading > 0) return;
-    // Pedido longo vindo do composer → pergunta antes (quadro x aqui). Envio
-    // programático (sugestões, refazer), edição, anexo e modo plano não perguntam.
-    const bypass = bypassLongAskRef.current;
-    bypassLongAskRef.current = false;
-    if (
-      !bypass && textArg === undefined && !planMode && atts.length === 0 && !editingFrom &&
-      !(activeId && noLongAskSessionsRef.current.has(activeId)) && looksLongTask(raw)
-    ) {
-      setLongAsk({ text: raw, reply, sessionId: activeId });
-      return;
-    }
     stickToBottomRef.current = true; // ao enviar, volta a acompanhar o fundo
     setSending(true);
     setHistOpen(false);
@@ -1487,55 +1460,6 @@ export function TalkPage() {
 
   // "Processar aqui": usa o que está no composer (o card é desta conversa) ou o
   // texto original, se o composer foi esvaziado.
-  function processLongAskHere(dontAskAgain: boolean) {
-    if (!longAsk) return;
-    if (dontAskAgain && activeId) noLongAskSessionsRef.current.add(activeId);
-    const t = input.trim() || longAsk.text;
-    const r = longAsk.reply;
-    setLongAsk(null); setInput(''); setReplyTo(null);
-    bypassLongAskRef.current = true;
-    void send(t, r);
-  }
-  const longAskCard = longAsk && (
-    <div className="mb-2 rounded-2xl border border-brand/35 bg-brand/[0.07] px-4 py-3">
-      <div className="flex items-start gap-2.5">
-        <ListChecks size={16} className="text-brand-bright shrink-0 mt-0.5" />
-        <div className="min-w-0 flex-1">
-          <div className="text-[13.5px] font-semibold text-creme">Isso parece um processo longo</div>
-          <div className="text-[12.5px] text-creme-mute mt-0.5 leading-snug">
-            Mando pro <b className="text-creme-dim">quadro de demandas</b>? Roda em background sem ocupar o chat, e o resultado volta aqui nesta conversa quando terminar.
-          </div>
-          <div className="flex flex-wrap items-center gap-2 mt-2.5">
-            <button
-              onClick={() => sendToDemands(input.trim() || longAsk.text, longAsk.reply)}
-              disabled={longAskBusy}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-brand text-white text-[12.5px] font-semibold hover:bg-brand-bright disabled:opacity-50 transition-colors"
-            >
-              {longAskBusy ? <Loader2 size={13} className="animate-spin" /> : <ListChecks size={13} />} Mandar pro quadro
-            </button>
-            <button
-              onClick={() => processLongAskHere(false)}
-              disabled={longAskBusy}
-              className="px-3 py-1.5 rounded-lg bg-surface-3 border border-default text-[12.5px] font-semibold text-creme-dim hover:text-creme disabled:opacity-50 transition-colors"
-            >
-              Processar aqui
-            </button>
-            {activeId && (
-              <button
-                onClick={() => processLongAskHere(true)}
-                disabled={longAskBusy}
-                className="text-[11.5px] text-creme-faint hover:text-creme-mute underline underline-offset-2"
-              >
-                processar aqui e não perguntar mais nesta conversa
-              </button>
-            )}
-          </div>
-        </div>
-        <button onClick={() => setLongAsk(null)} title="Fechar" className="shrink-0 text-creme-faint hover:text-creme"><X size={14} /></button>
-      </div>
-    </div>
-  );
-
   return (
     <div className="relative flex-1 min-h-0 flex overflow-hidden">
       {/* Backdrop do drawer de conversas (mobile). absolute (não fixed): fica dentro
@@ -1962,7 +1886,6 @@ export function TalkPage() {
                       )}
                     </div>
                   )}
-                  {longAskCard}
                   <input ref={heroFileRef} type="file" multiple className="hidden" onChange={(e) => { addFiles(Array.from(e.target.files ?? [])); e.target.value = ''; }} />
                   {recording ? (
                     <AudioRecorderBar agentId={agentId ?? ''} onResult={(t) => { setRecording(false); if (t) setInput((c) => (c ? `${c} ${t}` : t)); }} onCancel={() => setRecording(false)} />
@@ -2151,14 +2074,8 @@ export function TalkPage() {
                         )}
                       </div>
                     </div>
-                    {m.meta?.type === 'sent_to_demands' && (
-                      <button
-                        onClick={(e) => { e.stopPropagation(); navigate('/demands'); }}
-                        className="flex items-center gap-1.5 mr-0.5 text-[11px] font-semibold text-brand-bright/90 hover:text-brand-bright"
-                        title="Roda em background no quadro de demandas; o resultado volta nesta conversa"
-                      >
-                        <ListChecks size={12} /> Enviado pro quadro de demandas · o resultado volta aqui
-                      </button>
+                    {m.meta?.type === 'sent_to_demands' && m.meta.demand_id && (
+                      <DemandCard demandId={m.meta.demand_id} agentNames={agentNames} onOpen={() => navigate('/demands')} onStepAct={handleStepAct} />
                     )}
                     {m.meta?.steered_into && (
                       <span className="flex items-center gap-1.5 mr-0.5 text-[11px] font-semibold text-creme-faint" title="Ele leu enquanto trabalhava no pedido anterior; a resposta sai junto">
@@ -2335,7 +2252,14 @@ export function TalkPage() {
             </div>
           )}
 
-          {longAskCard}
+          {inChat && runningMsg?.startedAt && active?.source === 'panel' && !runningMsg.meta?.demand_id && !teamAskOff.has(runningMsg.id) && !teamAskOff.has(runningMsg.sessionId ?? '') && (
+            <TeamAsk
+              key={runningMsg.id}
+              message={runningMsg}
+              onKeep={() => setTeamAskOff((x) => new Set(x).add(runningMsg.id))}
+              onMute={() => setTeamAskOff((x) => new Set(x).add(runningMsg.sessionId ?? runningMsg.id))}
+            />
+          )}
 
           {(attachments.length > 0 || uploading > 0) && (
             <div className="flex flex-wrap gap-2 mb-2 px-1">

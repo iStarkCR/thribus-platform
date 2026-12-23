@@ -248,12 +248,12 @@ export function MessageSteps({ refId, className, onAct, live, durationMs, starte
     <div className={className ?? 'mt-1.5'}>
       <button
         onClick={() => setOpen((o) => !o)}
-        className={`flex items-center gap-1.5 text-[11.5px] transition-colors ${live ? 'text-brand-bright/90 hover:text-brand-bright' : 'text-creme-faint hover:text-creme-mute'}`}
+        className={`flex items-center gap-1.5 max-w-full text-[11.5px] transition-colors ${live ? 'text-brand-bright/90 hover:text-brand-bright' : 'text-creme-faint hover:text-creme-mute'}`}
       >
         {live ? <Loader2 size={12} className="animate-spin shrink-0" /> : open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-        <span>{live ? 'Executando' : 'Executado'} {events.length} {events.length === 1 ? 'passo' : 'passos'}</span>
-        {totalLabel && <span className="font-mono tabular-nums" title={live ? 'rodando há' : 'tempo total do pedido'}>· {live ? '' : 'levou '}{totalLabel}</span>}
-        {live && <span className="text-creme-faint font-normal truncate max-w-[280px]">· {latestLabel}</span>}
+        <span className="shrink-0">{live ? 'Executando' : 'Executado'} {events.length} {events.length === 1 ? 'passo' : 'passos'}</span>
+        {totalLabel && <span className="shrink-0 font-mono tabular-nums" title={live ? 'rodando há' : 'tempo total do pedido'}>· {live ? '' : 'levou '}{totalLabel}</span>}
+        {live && <span className="min-w-0 text-creme-faint font-normal truncate max-w-[280px]">· {latestLabel}</span>}
       </button>
       {open && (
         <div className="mt-1 ml-1 border-l border-default pl-3 space-y-0.5">

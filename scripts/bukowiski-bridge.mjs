@@ -50,6 +50,7 @@ import { overLimit, sessionLimit, shouldCompact, summaryCutoff } from './compact
 import { runCodex, readCodexLimits, codexUnavailable, isGptModel } from './codex-engine.mjs';
 import { makeKeyLock } from './key-lock.mjs';
 import { makeSteering, userLine } from './steering.mjs';
+import { canMove, demandText, resumeNote, runningNote } from './to-team.mjs';
 import { claudeLimit, engineOfModel, limitMessage, makeLimitBook, swapModel, swapNote, whenLabel } from './engine-swap.mjs';
 import { spawn, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -498,13 +499,13 @@ async function nextStepSeq(refId) {
 
 // Anexa o resultado (saída) de um tool ao passo correspondente (pelo tool_use_id)
 // + carimba o fim do passo (duração = finished_at - created_at no painel).
-async function recordRunEventResult(refId, toolUseId, result) {
+async function recordRunEventResult(refId, toolUseId, result) { // refId: um id ou lista (passos que mudaram de dono)
   if (!toolUseId) return;
   const patch = { finished_at: new Date().toISOString() };
   await _stepInserts.get(toolUseId)?.catch(() => {});
   if (result) patch.result = String(result).slice(0, 4000);
   try {
-    await sb.from('run_events').update(patch).eq('ref_id', refId).eq('tool_use_id', toolUseId);
+    await sb.from('run_events').update(patch).in('ref_id', [].concat(refId)).eq('tool_use_id', toolUseId);
   } catch { /* best-effort */ }
 }
 
@@ -899,7 +900,7 @@ function parseResultEvent(evt) {
 // absoluto `timeoutMs`. O erro carrega { code:'ETIMEOUT', kind, partial } pra
 // quem chamou não re-executar do zero nem perder o que já foi escrito.
 function runClaude(prompt, opts = {}) {
-  const timeoutMs = opts.timeoutMs || TIMEOUT_MS;
+  const maxMs = () => opts.cap?.ms || opts.timeoutMs || TIMEOUT_MS; // `cap` muda em voo (tarefa que foi pro time)
   const idleMs = opts.idleMs || IDLE_TIMEOUT_MS;
   const model = opts.model || BRAIN.model;
   return new Promise((resolve, reject) => {
@@ -921,7 +922,7 @@ function runClaude(prompt, opts = {}) {
     if (opts.maxBudgetUsd && Number(opts.maxBudgetUsd) > 0) {
       args.push('--max-budget-usd', String(opts.maxBudgetUsd));
     }
-    if (opts.resumeSessionId) args.push('--resume', opts.resumeSessionId); // memória otimizada
+    if (opts.resumeSessionId) args.push('--resume', opts.resumeSessionId, ...(opts.fork ? ['--fork-session'] : [])); // memória otimizada
     // Remove envs de sessão herdadas (se a ponte for iniciada de dentro de um
     // Claude Code) que apontariam pro proxy errado. PRESERVA o CLAUDE_CODE_OAUTH_TOKEN
     // (token de `claude setup-token`) — é assim que o daemon autentica headless,
@@ -968,7 +969,7 @@ function runClaude(prompt, opts = {}) {
     let lastActivity = startedAt;
     let sessionAnnounced = false;
     const timeoutErr = (kind) => {
-      const mins = Math.round((kind === 'idle' ? idleMs : timeoutMs) / 60000);
+      const mins = Math.round((kind === 'idle' ? idleMs : maxMs()) / 60000);
       const e = new Error(kind === 'idle'
         ? `sem atividade há ${mins}min (travou) — execução interrompida`
         : `passou do teto de ${mins}min — execução interrompida`);
@@ -979,7 +980,7 @@ function runClaude(prompt, opts = {}) {
     };
     const timer = setInterval(() => {
       const now = Date.now();
-      const kind = now - startedAt > timeoutMs ? 'max' : now - lastActivity > idleMs ? 'idle' : null;
+      const kind = now - startedAt > maxMs() ? 'max' : now - lastActivity > idleMs ? 'idle' : null;
       if (!kind) return;
       clearInterval(timer);
       killTree(child);
@@ -1416,10 +1417,11 @@ async function processMessageInner(msg, startedAt, carry = null) {
 
   let evSeq = carry?.evSeq ?? (msg.meta?.recovered ? await nextStepSeq(msg.id) : 0);
   const steps = carry?.steps ?? []; // o que já foi executado nesta mensagem (vai pro outro motor se trocar)
+  const owner = { scope: 'chat', refId: msg.id, refs: [msg.id] }; // muda se a tarefa for pro time
   const onEvent = (e) => {
-    if (e.kind === 'tool_result') { recordRunEventResult(msg.id, e.toolUseId, e.result); return; }
+    if (e.kind === 'tool_result') { recordRunEventResult(owner.refs, e.toolUseId, e.result); return; }
     if (!e.fromBridge) steps.push({ label: e.label, detail: e.detail });
-    recordRunEvent({ userId: msg.user_id, scope: 'chat', refId: msg.id, seq: evSeq++, label: e.label, detail: e.detail, input: e.input, toolUseId: e.toolUseId });
+    recordRunEvent({ userId: msg.user_id, scope: owner.scope, refId: owner.refId, seq: evSeq++, label: e.label, detail: e.detail, input: e.input, toolUseId: e.toolUseId });
   };
   if (swap) {
     const id = `swap-${randomUUID()}`;
@@ -1449,8 +1451,14 @@ async function processMessageInner(msg, startedAt, carry = null) {
   }
   // Grava o id da sessão do claude ASSIM QUE ela nasce (não só no fim): se a ponte
   // cair no meio, a mensagem re-enfileirada retoma esta sessão com o trabalho feito.
+  let liveSession = null; // sessão em que ESTA execução está rodando
+  opts.cap = { ms: TIMEOUT_MS };
+  // A sessão desta conversa ficou com uma tarefa que foi pro time: o chat segue numa cópia.
+  const moved = !gpt && !msg.is_voice ? await movedDemand(msg.session_id, resumeId) : null;
+  opts.fork = Boolean(moved);
   if (!msg.is_voice && msg.session_id) {
     opts.onSession = (sid) => {
+      liveSession = sid || null;
       if (sid && sid !== resumeId) {
         // sessão NOVA: zera também o contador de contexto — senão o valor antigo
         // (acima do teto) faria a retomada reiniciar a sessão de novo e perder o
@@ -1508,17 +1516,35 @@ async function processMessageInner(msg, startedAt, carry = null) {
   opts.onWaiting = (giveUp) => { ctl.giveUp = giveUp; };
   const pollCancel = setInterval(async () => {
     try {
-      const { data } = await sb.from('collaborator_messages').select('status').eq('id', msg.id).maybeSingle();
-      if (data?.status === 'cancelled') { ctl.cancelled = true; killTree(ctl.child); ctl.giveUp?.(); }
-    } catch { /* noop */ }
+      const { data } = await sb.from('collaborator_messages').select('status,meta').eq('id', msg.id).maybeSingle();
+      if (data?.status === 'cancelled') { ctl.cancelled = true; killTree(ctl.child); ctl.giveUp?.(); return; }
+      const move = canMove({ requested: data?.meta?.to_team === 'requested' && !ctl.moving, engine, source: sess?.source, sessionId: liveSession });
+      if (move === 'unavailable') {
+        ctl.moving = true;
+        await sb.from('collaborator_messages').update({ meta: { ...data.meta, to_team: 'unavailable' } }).eq('id', msg.id);
+      } else if (move === 'yes') {
+        ctl.moving = true;
+        const d = await createMovedDemand(msg, agent, { startedAt, model: runModel, effort: runEffort, workingDir: sess?.working_dir });
+        if (d && !ctl.settled && !ctl.cancelled) ctl.move({ d, meta: data.meta });
+        else if (d) await sb.from('team_demands').delete().eq('id', d.id); // terminou nesse meio-tempo: a resposta sai aqui
+      }
+    } catch (e) { console.error('[pro time]', e.message); }
   }, 1500);
+  // Espera o motor terminar OU a tarefa ir pro time (aí ele segue vivo, sem ninguém aqui esperando).
+  const moving = new Promise((res) => { ctl.move = res; });
+  const untilMoved = (running) => {
+    ctl.settled = false;
+    running.then(() => { ctl.settled = true; }, () => { ctl.settled = true; });
+    return Promise.race([running, moving.then((m) => { throw Object.assign(new Error('foi pro time'), { code: 'EMOVED', running, ...m }); })]);
+  };
 
   try {
     let r = null;
     if (resumeId) {
       // retoma a sessão: manda SÓ a mensagem nova (persona/histórico já estão lá)
       try {
-        r = await runEngine(engine, withMem(turnMem, delegate.text + handoff + content), { ...opts, resumeSessionId: resumeId });
+        const note = moved?.status === 'doing' ? runningNote(moved.title) : '';
+        r = await untilMoved(runEngine(engine, withMem(turnMem, note + delegate.text + handoff + content), { ...opts, resumeSessionId: resumeId }));
         if (delegate.band) {
           delegateBand.set(msg.session_id, { claudeId: r.sessionId || resumeId, band: delegate.band });
           console.log(`[orquestração] conversa ${msg.session_id} em ${Math.round(delegate.band * 100)}%+ do teto → aviso de delegação`);
@@ -1528,7 +1554,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
         // Timeout NÃO é "sessão inválida": re-executar do zero dobrava a espera
         // (15min + 15min) e quase sempre estourava de novo. Só recomeça sessão
         // quando o --resume falhou de fato (sessão expirada/corrompida).
-        if (e.code === 'ETIMEOUT' || e.code === 'ELIMIT') throw e;
+        if (e.code === 'ETIMEOUT' || e.code === 'ELIMIT' || e.code === 'EMOVED') throw e;
         if (gpt && e.code !== 'ERPC') throw e; // limite/login/queda: sessão nova não resolve
         console.error(`[resume falhou, recomeçando sessão] ${e.message}`);
         r = null;
@@ -1560,7 +1586,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
       const seed = await seedBlock(agent.id, new Set(seedMem.ids));
       memIds = [...seed.ids, ...seedMem.ids];
       freshSession = true;
-      r = await runEngine(engine, buildPrompt(agent, recent, withMem(seedMem, content), sess?.context_seed || null, seed.text), opts);
+      r = await untilMoved(runEngine(engine, buildPrompt(agent, recent, withMem(seedMem, content), sess?.context_seed || null, seed.text), opts));
     }
     if (ctl.cancelled) throw new Error('cancelado');
     if (!msg.is_voice) rememberInjected(msg.session_id, r.sessionId, memIds, freshSession);
@@ -1679,6 +1705,14 @@ async function processMessageInner(msg, startedAt, carry = null) {
     );
   } catch (e) {
     await writing?.catch(() => {}); // o 1º trecho pode estar sendo gravado: sem o id ele ficaria órfão
+    if (e.code === 'EMOVED') {
+      finalized = true;
+      await finishMove({ msg, agent, startedAt, d: e.d, meta: { ...e.meta, moved_session: liveSession }, asstId, owner, cap: opts.cap });
+      await markCallbacksConsumed(callbacks.rows);
+      inflight.demand.add(e.d.id);
+      runMovedDemand(e.d, agent, e.running, { startedAt, ctl, routing }).finally(() => inflight.demand.delete(e.d.id));
+      return;
+    }
     if (e.code === 'ELIMIT' && !ctl.cancelled) {
       const tried = [...(carry?.tried ?? []), engine];
       if (await swapFor(msg, sess, wanted.model, wanted.effort, tried)) {
@@ -1802,7 +1836,7 @@ async function compactSession(sessionId, agent) {
   if (sess.claude_session_id && !sess.codex_thread_id && !planLimits.out(BRAIN.model)) {
     try {
       const r = await runClaude(COMPACT_PROMPT, {
-        resumeSessionId: sess.claude_session_id,
+        resumeSessionId: sess.claude_session_id, fork: Boolean(await movedDemand(sess.id, sess.claude_session_id)),
         model: BRAIN.model, effort: BRAIN.effort, maxBudgetUsd: BRAIN.maxBudgetUsd, cwd,
       });
       summary = (r.text || '').trim();
@@ -2010,6 +2044,73 @@ async function notifyDemandCallback(d, status, text) {
   }).catch((e) => console.error('[callback]', e.message));
 }
 
+// ─── Tarefa do chat → time, no meio da execução (to-team.mjs) ────────────────
+/** Demanda que ficou com esta sessão do claude, se houver. */
+async function movedDemand(sessionId, claudeId) {
+  if (!sessionId || !claudeId) return null;
+  const { data: m } = await sb.from('collaborator_messages').select('meta')
+    .eq('session_id', sessionId).eq('meta->>moved_session', claudeId)
+    .order('created_at', { ascending: false }).limit(1);
+  const id = m?.[0]?.meta?.demand_id;
+  if (!id) return null;
+  const { data: d } = await sb.from('team_demands').select('id,title,status').eq('id', id).maybeSingle();
+  return d || { id, title: 'tarefa anterior', status: 'done' }; // demanda apagada: a sessão segue sendo dela
+}
+
+async function createMovedDemand(msg, agent, { startedAt, model, effort, workingDir }) {
+  const { reply, body } = parseReplyContent(msg.content);
+  const { data: prev } = await sb.from('collaborator_messages').select('role,content')
+    .eq('session_id', msg.session_id).neq('id', msg.id).neq('role', 'system').eq('status', 'done')
+    .order('created_at', { ascending: false }).limit(8);
+  const recent = (prev ?? []).reverse().map((m) => ({ who: m.role === 'user' ? 'Charles' : agent.name, text: parseReplyContent(m.content).body }));
+  const { data, error } = await sb.from('team_demands').insert({
+    user_id: msg.user_id, agent_id: msg.agent_id, ...demandText({ body, reply: reply?.text, recent }),
+    status: 'doing', priority: 0, tags: [], depends_on: [], orchestrate: false,
+    started_at: new Date(startedAt).toISOString(), scheduled_at: new Date().toISOString(),
+    model: DEMAND_MODELS.has(model) ? model : null, effort: DEMAND_EFFORTS.has(effort) ? effort : null,
+    working_dir: workingDir ?? null, callback_session_id: msg.session_id, origin_message_id: msg.id,
+  }).select('*').single();
+  if (error) { console.error('[pro time] não criou a demanda:', error.message); return null; }
+  return data;
+}
+
+// Passa mensagem, passos e texto parcial do chat pra demanda. A execução segue rodando.
+async function finishMove({ msg, startedAt, d, meta, asstId, owner, cap }) {
+  steering.detach(msg.session_id);
+  cap.ms = DEMAND_TIMEOUT_MS;
+  Object.assign(owner, { scope: 'demand', refId: d.id, refs: [msg.id, d.id] });
+  const moveSteps = () => sb.from('run_events').update({ scope: 'demand', ref_id: d.id }).eq('ref_id', msg.id);
+  await moveSteps();
+  // O texto parcial some do chat: a resposta inteira volta com o resultado da demanda.
+  if (asstId) await sb.from('collaborator_messages').delete().eq('id', asstId);
+  await stampFinished(msg.id, startedAt, { status: 'done', meta: { ...meta, type: 'sent_to_demands', demand_id: d.id, to_team: 'moved' } });
+  await moveSteps(); // passo que ainda estava sendo gravado na hora da troca
+  console.log(`[pro time] msg ${msg.id} segue como demanda ${d.id}, sem parar`);
+}
+
+async function runMovedDemand(d, agent, running, { startedAt, ctl, routing }) {
+  const stop = watchDemandStop(d.id, ctl);
+  try {
+    const r = await running;
+    await recordUsage({ userId: d.user_id, agentId: d.agent_id, kind: 'demand', refId: d.id, usage: r.usage, routing });
+    await finishDemand(d, agent, r, { startedAt, teamIds: lastTeamIds });
+  } catch (e) {
+    await failDemand(d, ctl.stopped ? Object.assign(e, { code: 'ESTOP' }) : e).catch((x) => console.error('[pro time]', x.message));
+  } finally {
+    clearInterval(stop);
+  }
+}
+
+// "Parar" da demanda: o painel marca 'error' enquanto ela roda; aqui a execução morre.
+function watchDemandStop(id, ctl) {
+  return setInterval(async () => {
+    try {
+      const { data } = await sb.from('team_demands').select('status').eq('id', id).maybeSingle();
+      if (data?.status === 'error') { ctl.stopped = true; killTree(ctl.child); ctl.giveUp?.(); }
+    } catch { /* noop */ }
+  }, 2000);
+}
+
 // ─── Fila de demandas (Kanban "Demandas do time") ───────────────────────────
 // O Charles adiciona demandas no painel; aqui o agente EXECUTA a tarefa.
 async function processDemand(d, teamIds = new Set()) {
@@ -2086,12 +2187,48 @@ async function processDemandInner(d, teamIds) {
     recordRunEvent({ userId: d.user_id, scope: 'demand', refId: d.id, seq: evSeq++, label: e.label, detail: e.detail, input: e.input, toolUseId: e.toolUseId });
   };
   const runOpts = demandRunOpts(d, onEvent, await demandCwd(d));
-  const mem = await demandMemory(agent.id, `${d.title}\n${d.description || ''}`);
-  const r = await runEngine('claude', buildPrompt(agent, [], task, null, mem), runOpts);
+  const ctl = { child: null, stopped: false };
+  runOpts.onSpawn = (c) => { ctl.child = c; };
+  runOpts.isCancelled = () => ctl.stopped;
+  runOpts.onWaiting = (giveUp) => { ctl.giveUp = giveUp; };
+  const stop = watchDemandStop(d.id, ctl);
+  let r = null;
+  try {
+    // Veio do chat já rodando e foi interrompida: retoma a sessão dela em vez de recomeçar.
+    const resumeSessionId = await movedSessionOf(d);
+    if (resumeSessionId) {
+      try {
+        r = await runEngine('claude', `${resumeNote(d.title)}\n\nPedido original:\n${d.title}`, { ...runOpts, resumeSessionId, cwd: await cwdForSession(d.agent_id, d.working_dir) });
+      } catch (e) {
+        if (ctl.stopped || e.code === 'ETIMEOUT' || e.code === 'ELIMIT') throw e;
+        console.error(`[demanda] retomada falhou, recomeçando do zero: ${e.message}`);
+      }
+    }
+    if (!r) {
+      const mem = await demandMemory(agent.id, `${d.title}\n${d.description || ''}`);
+      r = await runEngine('claude', buildPrompt(agent, [], task, null, mem), runOpts);
+    }
+  } catch (e) {
+    throw ctl.stopped ? Object.assign(e, { code: 'ESTOP' }) : e;
+  } finally {
+    clearInterval(stop);
+  }
   // Persiste o custo no ledger ASSIM QUE o run volta — antes de qualquer throw/
   // decomposição. Se algo abaixo falhar e a demanda cair no auto-retry, o gasto já
   // está em cortex_usage (recordUsage tem try/catch interno, não muda o fluxo).
   await recordUsage({ userId: d.user_id, agentId: d.agent_id, kind: 'demand', refId: d.id, usage: r.usage, routing: demandRouting(d, runOpts) });
+  await finishDemand(d, agent, r, { startedAt, teamIds });
+}
+
+/** Sessão do claude que esta demanda trouxe do chat, ou null. */
+async function movedSessionOf(d) {
+  if (!d.origin_message_id) return null;
+  const { data: m } = await sb.from('collaborator_messages').select('meta').eq('id', d.origin_message_id).maybeSingle();
+  return m?.meta?.demand_id === d.id ? m.meta.moved_session || null : null; // sub-demanda herda a origem, não a sessão
+}
+
+// Fecha a demanda com o que o motor devolveu: vale pra que saiu da fila e pra que veio do chat.
+async function finishDemand(d, agent, r, { startedAt, teamIds }) {
   let result = r.text;
   if (!result) throw new Error('resposta vazia do claude');
   if (/```remember/i.test(result)) {
@@ -2324,6 +2461,32 @@ async function flagDependencyCycles(blocked) {
   }
 }
 
+async function failDemand(d, e) {
+  if (shuttingDown) return; // o shutdown re-enfileira; não é falha da demanda
+  if (e.code === 'ESTOP') { console.log(`[parada] demanda ${d.id} parada pelo usuário`); return; } // o painel já fechou o card
+  console.error(`[erro] demanda ${d.id}:`, e.message);
+  // Timeout NÃO re-tenta: re-executar do zero dobrava o teto (tempo/custo) e
+  // repetia ações externas. Guarda o que foi feito até ali e marca erro.
+  if (e.code === 'ETIMEOUT') {
+    const partial = String(e.partial || '').trim();
+    await sb.from('team_demands').update({
+      status: 'error', error: String(e.message).slice(0, 500),
+      result: partial ? `${partial}\n\n---\n⏱️ _Interrompida: ${e.message}._` : null,
+      finished_at: new Date().toISOString(),
+    }).eq('id', d.id);
+    notifyDemandCallback(d, 'error', `${e.message}.${partial ? `\n\nO que foi feito até a interrupção:\n\n${partial}` : ''}`);
+    return;
+  }
+  const tries = d.retry_count || 0;
+  if (tries < DEMAND_AUTO_RETRY) {
+    await sb.from('team_demands').update({ status: 'todo', retry_count: tries + 1, started_at: null }).eq('id', d.id);
+    console.log(`[retry] demanda ${d.id} reenfileirada (${tries + 1}/${DEMAND_AUTO_RETRY})`);
+  } else {
+    await sb.from('team_demands').update({ status: 'error', error: String(e.message).slice(0, 500), finished_at: new Date().toISOString() }).eq('id', d.id);
+    notifyDemandCallback(d, 'error', `Erro: ${e.message}`);
+  }
+}
+
 async function tickDemands(teamIds) {
   // Pool cheio → nem reivindica: demanda em 'doing' esperando vaga parecia
   // "interrompida" no restart e gastava o limite de interrupções sem ter rodado.
@@ -2363,30 +2526,7 @@ async function tickDemands(teamIds) {
     // Claim atômico + raia da demanda — não bloqueia o loop (uma demanda longa de
     // 25min não trava o re-poll do chat).
     if (!(await claimRow('team_demands', d.id, 'todo', 'doing', { started_at: null }))) continue;
-    runOnLane(`demand:${d.id}`, () => processDemand(d, teamIds)).catch(async (e) => {
-      if (shuttingDown) return; // o shutdown re-enfileira; não é falha da demanda
-      console.error(`[erro] demanda ${d.id}:`, e.message);
-      // Timeout NÃO re-tenta: re-executar do zero dobrava o teto (tempo/custo) e
-      // repetia ações externas. Guarda o que foi feito até ali e marca erro.
-      if (e.code === 'ETIMEOUT') {
-        const partial = String(e.partial || '').trim();
-        await sb.from('team_demands').update({
-          status: 'error', error: String(e.message).slice(0, 500),
-          result: partial ? `${partial}\n\n---\n⏱️ _Interrompida: ${e.message}._` : null,
-          finished_at: new Date().toISOString(),
-        }).eq('id', d.id);
-        notifyDemandCallback(d, 'error', `${e.message}.${partial ? `\n\nO que foi feito até a interrupção:\n\n${partial}` : ''}`);
-        return;
-      }
-      const tries = d.retry_count || 0;
-      if (tries < DEMAND_AUTO_RETRY) {
-        await sb.from('team_demands').update({ status: 'todo', retry_count: tries + 1, started_at: null }).eq('id', d.id);
-        console.log(`[retry] demanda ${d.id} reenfileirada (${tries + 1}/${DEMAND_AUTO_RETRY})`);
-      } else {
-        await sb.from('team_demands').update({ status: 'error', error: String(e.message).slice(0, 500), finished_at: new Date().toISOString() }).eq('id', d.id);
-        notifyDemandCallback(d, 'error', `Erro: ${e.message}`);
-      }
-    });
+    runOnLane(`demand:${d.id}`, () => processDemand(d, teamIds)).catch((e) => failDemand(d, e));
     return; // rodou 1 demanda neste tick
   }
   // Nada rodou e há travadas por dependência → pode ser ciclo. Marca as envolvidas.
