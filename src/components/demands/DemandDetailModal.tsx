@@ -10,6 +10,7 @@ import {
   demandStartAt, isScheduledFuture, type Demand, type DemandMessage, type DemandStatus,
 } from '@/services/demands';
 import { formatElapsed, spanMs, useNow } from '@/lib/elapsed';
+import { brainOf, isGptModel } from '@/services/cortexBrain';
 import { Markdown } from '@/components/shared/Markdown';
 import { MessageSteps } from '@/components/shared/ThinkingActivity';
 import { PRIORITIES, priorityMeta, formatCost, formatDuration, formatTokens, dueMeta, dueTimeFromIso, brParts, brIso, formatStart, formatUntil } from './demandUtils';
@@ -175,7 +176,8 @@ export function DemandDetailModal({
               ) : (
                 demand.description && <Bubble who="Charles" side="user"><span className="whitespace-pre-wrap">{demand.description}</span></Bubble>
               )}
-              {!editing && demand.result && <Bubble who={name} side="agent"><Markdown text={demand.result} /></Bubble>}
+              {demand.status === 'todo' && demand.error && <div className="flex items-center gap-1.5 text-[12px] text-semantic-amber"><Timer size={12} className="shrink-0" /> {demand.error}</div>}
+              {!editing && demand.result && <Bubble who={name} side="agent"><Markdown text={demand.result} onAction={send} /></Bubble>}
               <MessageSteps refId={demand.id} className="-mt-1 ml-9" live={working} startedAt={demand.startedAt} durationMs={demand.durationMs || null} />
               {!editing && messages.map((m) =>
                 m.status === 'error' ? (
@@ -183,7 +185,7 @@ export function DemandDetailModal({
                 ) : m.role === 'user' ? (
                   <Bubble key={m.id} who="Charles" side="user"><span className="whitespace-pre-wrap">{m.content}</span></Bubble>
                 ) : (
-                  <Bubble key={m.id} who={name} side="agent"><Markdown text={m.content} /></Bubble>
+                  <Bubble key={m.id} who={name} side="agent"><Markdown text={m.content} onAction={send} /></Bubble>
                 ),
               )}
               {(working || hasPending) && (
@@ -231,7 +233,7 @@ export function DemandDetailModal({
               {demand.retryCount > 0 && <div className="text-[10.5px] text-creme-faint mt-1.5">{demand.retryCount} tentativa(s) de retry</div>}
               <div className="mt-2 space-y-0.5 text-[10.5px] text-creme-faint">
                 <div>Início: <span className="text-creme-dim">{formatStart(demandStartAt(demand))}</span>{demand.startedAt && <> · rodou {formatStart(demand.startedAt)}</>}</div>
-                {(demand.model || demand.effort) && <div>Modelo: <span className="text-creme-dim">{demand.model ?? 'padrão'}{demand.effort ? ` · ${demand.effort}` : ''}</span></div>}
+                {(demand.model || demand.effort) && <div>Modelo: <span className="text-creme-dim">{isGptModel(demand.model) ? brainOf(demand.model).name : demand.model ?? 'padrão'}{demand.effort ? ` · ${demand.effort}` : ''}</span></div>}
                 {demand.maxMinutes && <div>Tempo máximo: <span className="text-creme-dim">{demand.maxMinutes} min</span></div>}
                 {demand.workingDir && <div className="truncate" title={demand.workingDir}>Pasta: <span className="text-creme-dim font-mono">{demand.workingDir}</span></div>}
               </div>

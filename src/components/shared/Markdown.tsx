@@ -13,6 +13,7 @@ import { memo, useState, type ReactNode } from 'react';
 import { AlertTriangle, ChevronRight, FileText, Check } from 'lucide-react';
 import { CodeViewer } from '@/components/shared/CodeViewer';
 import { Chart } from '@/components/shared/Chart';
+import { GeneratedImage } from '@/components/shared/GeneratedImage';
 import { useAppStore } from '@/hooks/useAppStore';
 
 // URL aceita parênteses balanceados (ex.: .../Foo_(bar)) sem cortar no 1º ')'.
@@ -40,6 +41,8 @@ const isPdfUrl = (u: string) => /\.pdf(\?|#|$)/i.test(u);
 const fileName = (u: string) => { try { return decodeURIComponent(u.split(/[?#]/)[0].split('/').pop() || u); } catch { return u; } };
 // Linha que é SÓ uma imagem (markdown ![alt](url) ou URL de imagem nua) → bloco.
 const IMG_LINE = new RegExp('^\\s*(?:!\\[[^\\]]*\\]\\((' + URLCORE + ')\\)|(' + URLCORE + '))\\s*$');
+// Imagem gerada pelo GPT: `anexo:<caminho no bucket>` (scripts/chat-images.mjs).
+const GENERATED_LINE = /^\s*!\[([^\]]*)\]\(anexo:([^\s()]+)\)\s*$/;
 function PdfChip({ url }: { url: string }) {
   return (
     <a href={url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-surface-3 border border-default text-[12.5px] text-creme-dim hover:text-creme hover:border-brand/40 transition-colors align-middle no-underline">
@@ -561,6 +564,13 @@ function MarkdownImpl({ text, className, onAction, onOpenArtifact }: { text: str
       continue;
     }
 
+    const genM = line.match(GENERATED_LINE);
+    if (genM) {
+      blocks.push(<GeneratedImage key={key++} path={genM[2]} alt={genM[1]} />);
+      i++;
+      continue;
+    }
+
     // ── citação ──────────────────────────────────────────────────────────
     if (isQuote(line)) {
       const buf: string[] = [];
@@ -619,7 +629,7 @@ function MarkdownImpl({ text, className, onAction, onOpenArtifact }: { text: str
     while (
       i < lines.length && lines[i].trim() !== '' &&
       !isHeading(lines[i]) && !isUl(lines[i]) && !isOl(lines[i]) &&
-      !isQuote(lines[i]) && !isFence(lines[i]) && !isHr(lines[i]) &&
+      !isQuote(lines[i]) && !isFence(lines[i]) && !isHr(lines[i]) && !GENERATED_LINE.test(lines[i]) &&
       // só PARA numa linha de tabela se ela REALMENTE inicia tabela (tem o separador
       // na seguinte); uma `| x |` solta é prosa — senão o laço travava nela.
       !(isTableRow(lines[i]) && i + 1 < lines.length && isTableSep(lines[i + 1]))

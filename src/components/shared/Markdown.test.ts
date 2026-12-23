@@ -112,3 +112,19 @@ describe('Markdown — itálico com asterisco', () => {
     expect(performance.now() - t0).toBeLessThan(2000);
   });
 });
+
+describe('Markdown — imagem gerada pelo GPT', () => {
+  const img = '![Imagem gerada](anexo:u1/s1/1-abc-imagem-gpt.png)';
+
+  it('vira imagem, mesmo colada num parágrafo, e o caminho não aparece', () => {
+    for (const text of [`Pronto.\n\n${img}`, `Fico com esta:\n${img}\ne é isso`]) {
+      const html = render(text);
+      expect(html).toContain('Carregando imagem');
+      expect(html).not.toContain('anexo:');
+    }
+  });
+
+  it('duas imagens viram dois blocos', () => {
+    expect(render(`${img}\n\n${img}`).match(/Carregando imagem/g)).toHaveLength(2);
+  });
+});

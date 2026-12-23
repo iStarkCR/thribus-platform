@@ -46,6 +46,7 @@ const FOLDER_COLORS = ['#6B8F5E', '#3b82f6', '#8b5cf6', '#ef4444', '#f59e0b', '#
 import { AgentInfoModal } from '@/components/agents/AgentInfoModal';
 import { AgentDetailModal } from '@/components/agents/AgentDetailModal';
 import { getVoiceConfig, ttsBlob, transcribeBlob, quickAck, greetLine, type VoiceConfig } from '@/services/voiceSkill';
+import { plainImages } from '@/lib/generatedImage';
 import { isTurnMessage, runningRequest, waitingRequest } from '@/lib/chatTurn';
 import { getCortexConfig, getSessionContextLimit, saveSessionContextLimit, getRoutingForRefs, CONTEXT_LIMIT_MIN, CONTEXT_LIMIT_MAX, CONTEXT_LIMIT_STEP, type RoutingInfo } from '@/services/cortexBrain';
 
@@ -1149,7 +1150,7 @@ export function TalkPage() {
 
   // Vira o texto digitado numa DEMANDA (fila async), opcionalmente delegada a outro agente.
   // Ações por mensagem (hover): copiar, ouvir, refazer, virar demanda.
-  function copyMsg(text: string) { navigator.clipboard.writeText(text); useAppStore.getState().addToast('Copiado', 'green'); }
+  function copyMsg(text: string) { navigator.clipboard.writeText(plainImages(text).trim()); useAppStore.getState().addToast('Copiado', 'green'); }
   function startReply(m: ChatMessage) {
     setReplyTo({ id: m.id, role: m.role, text: summarizeForQuote(m.content) });
     requestAnimationFrame(() => composerRef.current?.focus());
@@ -1176,7 +1177,7 @@ export function TalkPage() {
   async function msgToDemand(text: string) {
     if (!userId || !agent) return;
     try {
-      await createDemand(userId, { title: demandTitle(text), description: demandDescription(text, { messages, agentName: agent.name }), agentId: agent.id, callbackSessionId: activeId });
+      await createDemand(userId, { title: demandTitle(plainImages(text)), description: demandDescription(text, { messages, agentName: agent.name }), agentId: agent.id, callbackSessionId: activeId });
       useAppStore.getState().addToast(activeId ? 'Jogado nas Demandas — o resultado volta nesta conversa' : 'Jogado nas Demandas', 'green');
     } catch (e) { useAppStore.getState().addToast('Falha: ' + (e as Error).message, 'red'); }
   }
@@ -1220,7 +1221,7 @@ export function TalkPage() {
         sessionId = s.id;
       }
       const d = await createDemand(userId, {
-        title: demandTitle(text),
+        title: demandTitle(plainImages(text)),
         description: demandDescription(text, { reply, messages, agentName: agent.name }),
         agentId: targetAgentId,
         orchestrate: targetAgentId === 'bukowiski-thribus',

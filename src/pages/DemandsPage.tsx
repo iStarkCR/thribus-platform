@@ -11,6 +11,7 @@ import {
 } from '@/services/demands';
 import { DateRangeFilter, dayRange, inRange, todayBR, ymdOf, type RangeValue } from '@/components/demands/DateRangeFilter';
 import { formatElapsed, spanMs, useNow } from '@/lib/elapsed';
+import { summarizeForQuote } from '@/services/collaboratorChat';
 import { AddDemandModal } from '@/components/demands/AddDemandModal';
 import { DemandDetailModal } from '@/components/demands/DemandDetailModal';
 import { RoutinesPanel } from '@/components/demands/RoutinesPanel';
@@ -308,7 +309,8 @@ function DemandCard({ d, agentName, onOpen, onRemove, onRetry, onDragStart }: {
         </div>
       </div>
       {d.description && <div className="text-[11.5px] text-creme-mute mt-1 line-clamp-2">{d.description}</div>}
-      {d.status === 'done' && d.result && <div className="text-[11px] text-semantic-green/90 mt-1.5 line-clamp-2">✓ {d.result}</div>}
+      {d.status === 'done' && d.result && <div className="text-[11px] text-semantic-green/90 mt-1.5 line-clamp-2">✓ {summarizeForQuote(d.result) || 'Concluída'}</div>}
+      {d.status === 'todo' && d.error && <div className="text-[11px] text-semantic-amber mt-1.5 line-clamp-2 flex items-start gap-1"><Timer size={11} className="mt-0.5 shrink-0" /> {d.error}</div>}
       {d.status === 'error' && d.error && <div className="text-[11px] text-semantic-red/90 mt-1.5 line-clamp-2 flex items-start gap-1"><AlertTriangle size={11} className="mt-0.5 shrink-0" /> {d.error}</div>}
       <div className="flex flex-wrap items-center gap-1.5 mt-2 text-[10.5px] text-creme-faint">
         <span className="px-1.5 py-0.5 rounded-full bg-surface-3 text-creme-dim font-medium">{agentName(d.agentId)}</span>

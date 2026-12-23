@@ -109,7 +109,7 @@ export function DemandCard({ demandId, agentNames, onOpen, onStepAct }: {
           </button>
         )}
       </div>
-      {d.status === 'error' && !stopped && d.error && <div className="mt-1 text-[11.5px] text-creme-mute line-clamp-2">{d.error}</div>}
+      {(d.status === 'error' || d.status === 'todo') && !stopped && d.error && <div className="mt-1 text-[11.5px] text-creme-mute line-clamp-2">{d.error}</div>}
       <MessageSteps refId={demandId} live={d.status === 'doing'} durationMs={null} onAct={onStepAct} className="mt-1" />
       <button onClick={onOpen} className="mt-1 text-[11px] text-creme-faint hover:text-creme-mute underline underline-offset-2">
         {active ? 'ver no quadro · o resultado volta aqui' : 'ver no quadro'}

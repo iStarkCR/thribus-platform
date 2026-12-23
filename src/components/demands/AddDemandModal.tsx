@@ -5,7 +5,9 @@ import {
 } from 'lucide-react';
 import { createDemand, type Demand } from '@/services/demands';
 import { listWorkFolders, listRecentSessions, type WorkFolder, type ChatSession } from '@/services/chatSessions';
-import { EFFORT_LEVELS } from '@/services/cortexBrain';
+import { EFFORT_LEVELS, GPT_BRAINS, GPT_EFFORT_LEVELS, getBrainLimits, isGptModel } from '@/services/cortexBrain';
+import { hasLimits } from '@/components/cortex/PlanLimits';
+import { useAccess } from '@/hooks/useRole';
 import { PRIORITIES, brIso, brParts, nextSlot, formatStart, formatUntil } from './demandUtils';
 
 const BUKOWISKI_ID = 'bukowiski-thribus';
@@ -17,6 +19,7 @@ const MODELS: { value: string; label: string }[] = [
   { value: 'haiku', label: 'Haiku — rápido e barato' },
   { value: 'fable', label: 'Fable — máximo' },
 ];
+const GPT_HINT: Record<string, string> = { 'gpt-6.3-astra': 'mais forte', 'gpt-6.1-terra': 'equilíbrio', 'gpt-6-luna': 'rápido' };
 const MAX_TIMES: { value: number | ''; label: string }[] = [
   { value: '', label: 'Padrão (2h)' },
   { value: 15, label: '15 min' },
@@ -68,6 +71,9 @@ export function AddDemandModal({
   const [deps, setDeps] = useState<string[]>([]);
   const [folders, setFolders] = useState<WorkFolder[]>([]);
   const [sessions, setSessions] = useState<ChatSession[]>([]);
+  const [gptOn, setGptOn] = useState(false);
+  const { isAdmin, loading: accessLoading } = useAccess();
+  const showGpt = gptOn && isAdmin && !accessLoading; // conta ChatGPT é pessoal: mesma regra do badge no chat
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -77,6 +83,7 @@ export function AddDemandModal({
     if (!advanced) return;
     listWorkFolders().then(setFolders).catch(() => {});
     listRecentSessions(userId).then(setSessions).catch(() => {});
+    getBrainLimits().then((l) => setGptOn(hasLimits(l.gpt))).catch(() => {});
   }, [advanced, userId]);
 
   const collaborators = useMemo(
@@ -265,14 +272,15 @@ export function AddDemandModal({
 
               <div className="grid grid-cols-3 gap-3">
                 <Field label="Modelo">
-                  <select className="input" value={model} onChange={(e) => setModel(e.target.value)}>
+                  <select className="input" value={model} onChange={(e) => { setModel(e.target.value); if (isGptModel(e.target.value) && effort === 'ultra') setEffort('max'); }}>
                     {MODELS.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+                    {showGpt && GPT_BRAINS.map((b) => <option key={b.model} value={b.model}>{b.name} — {GPT_HINT[b.model]}</option>)}
                   </select>
                 </Field>
                 <Field label="Esforço">
                   <select className="input" value={effort} onChange={(e) => setEffort(e.target.value)}>
                     <option value="">Padrão</option>
-                    {EFFORT_LEVELS.map((l) => <option key={l.value} value={l.value}>{l.label}</option>)}
+                    {(isGptModel(model) ? GPT_EFFORT_LEVELS : EFFORT_LEVELS).map((l) => <option key={l.value} value={l.value}>{l.label}</option>)}
                   </select>
                 </Field>
                 <Field label="Tempo máximo">
@@ -281,6 +289,11 @@ export function AddDemandModal({
                   </select>
                 </Field>
               </div>
+              {isGptModel(model) && (
+                <p className="text-[11.5px] leading-snug text-creme-mute">
+                  O GPT trabalha só na pasta escolhida: sem banco, VPS ou skills. Uma tarefa por vez, contando o chat.
+                </p>
+              )}
 
               <div className="grid grid-cols-2 gap-3">
                 <Field label="Pasta de trabalho">

@@ -6,6 +6,7 @@
  */
 
 import { supabase } from '@/lib/supabase';
+import { plainImages } from '@/lib/generatedImage';
 
 export type ChatRole = 'user' | 'assistant' | 'system'; // 'system' = marcador de compactação (divisor + TL;DR)
 export type ChatStatus = 'pending' | 'processing' | 'done' | 'error' | 'cancelled';
@@ -84,7 +85,7 @@ const REPLY_MARKER_RE = /^<!--reply ([\s\S]*?)-->\n?/;
 
 /** Resume um trecho pra usar como citação (tira markdown/código, colapsa espaço). */
 export function summarizeForQuote(text: string): string {
-  return parseReply(text).body
+  return plainImages(parseReply(text).body)
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/[#>*`_|]/g, '')
     .replace(/\s+/g, ' ')
