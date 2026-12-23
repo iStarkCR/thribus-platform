@@ -158,14 +158,14 @@ export interface DemandMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
-  status: 'pending' | 'done' | 'error';
+  status: 'pending' | 'processing' | 'done' | 'error';
   error: string | null;
   createdAt: string;
 }
 
 interface MsgRow {
   id: string; role: 'user' | 'assistant'; content: string;
-  status: 'pending' | 'done' | 'error'; error: string | null; created_at: string;
+  status: 'pending' | 'processing' | 'done' | 'error'; error: string | null; created_at: string;
 }
 
 export async function listDemandMessages(demandId: string): Promise<DemandMessage[]> {

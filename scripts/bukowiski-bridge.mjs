@@ -272,8 +272,9 @@ function runOnLane(laneKey, fn, pool = laneKey.startsWith('demand:') ? DEMAND_PO
 // Claim atômico: marca o item como em-processamento; só 1 poll ganha a corrida
 // (evita processar a mesma msg/demanda 2x agora que os ticks não são mais serial).
 async function claimRow(table, id, fromStatus, toStatus, extra = {}) {
-  const { data } = await sb.from(table).update({ status: toStatus, ...extra })
+  const { data, error } = await sb.from(table).update({ status: toStatus, ...extra })
     .eq('id', id).eq('status', fromStatus).select('id');
+  if (error) console.error(`[claim erro] ${table} ${id}:`, error.message); // calado, o item fica pendente pra sempre
   return !!(data && data.length);
 }
 // Mensagens/demandas em execução AGORA (pro shutdown limpo re-enfileirar).
