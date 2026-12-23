@@ -305,7 +305,7 @@ export async function runCodex(prompt, opts = {}) {
       turn.handle(method, p);
       if (method === 'turn/completed') {
         if (p.turn.status === 'completed') settle.resolve();
-        else settle.reject(p.turn.error ? turnError(p.turn.error) : fail('ECODEX', 'GPT: turno interrompido'));
+        else settle.reject(Object.assign(p.turn.error ? turnError(p.turn.error) : fail('ECODEX', 'GPT: turno interrompido'), { partial: turn.partial }));
       }
     },
   });
