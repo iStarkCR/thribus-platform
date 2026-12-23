@@ -31,6 +31,8 @@
  *     export MEMORY_PG_PASSWORD="..."        # senha do postgres-thribus (printenv POSTGRES_PASSWORD no container)
  *     #   defaults já corretos: MEMORY_SSH_HOST/USER/KEY, MEMORY_PG_CONTAINER=postgres-thribus,
  *     #   MEMORY_PG_DB=bukowiski_memory, MEMORY_PG_USER=postgres, MEMORY_LOCAL_PORT=6543.
+ *     # GPT no chat (codex-engine.mjs, plano ChatGPT): donos liberados; vazio = os do Freefall.
+ *     #   export BRIDGE_GPT_OWNER_IDS="<user_id>"
  *     #   Recall: MEMORY_RECALL_LIMIT=40, MEMORY_RECALL_MAXCHARS=2000 (teto cacheável no seed).
  *
  * Uso:
@@ -43,7 +45,10 @@ import {
   configureMemory, refreshIndex, flushQueue, memoryStats, seedBlock, relevantBlock, saveFacts, deactivateFact,
   extractRememberBlocks,
 } from './cortex-memory.mjs';
+import { runCodex, readCodexLimits, codexUnavailable, isGptModel } from './codex-engine.mjs';
+import { makeKeyLock } from './key-lock.mjs';
 import { spawn, execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { readFileSync, mkdirSync, writeFileSync, readdirSync, existsSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -66,9 +71,9 @@ const voiceSessions = new Map(); // chat_session_id → { claudeId, ctx }
 const voiceBacklog = new Map(); // chat_session_id → [{ q, a }] que a sessão principal ainda não viu
 let brainLoadedAt = 0;
 let lastTeamIds = new Set(); // último time interno carregado (pra despacho de demandas no chat)
-// --effort só vale pra opus/fable (o CLI ignora em sonnet/haiku). Cobre tanto o
-// alias ('opus') quanto IDs fixos ('claude-opus-4-7').
-const effortApplies = (m) => /opus|fable/.test(m);
+// --effort só vale pra opus/fable (o CLI ignora em sonnet/haiku) e pros GPT. Cobre
+// tanto o alias ('opus') quanto IDs fixos ('claude-opus-4-7').
+const effortApplies = (m) => /opus|fable|^gpt-/.test(m);
 // O CLI só conhece 5 níveis; o painel tem 6 (o topo "ultra"/Ultracode) → vira max.
 const cliEffort = (e) => (e === 'ultra' ? 'max' : e);
 // A ponte atende SÓ o time interno da Thribus (esses rodam pelo CLI do Mac, com
@@ -109,6 +114,14 @@ function freefallMcpConfig(agentId, userId) {
   if (agentId !== BUKOWISKI_AGENT || !userId || !FREEFALL_OWNER_IDS.has(userId)) return undefined;
   return existsSync(FREEFALL_MCP_CONFIG) ? FREEFALL_MCP_CONFIG : undefined;
 }
+// GPT (plano ChatGPT do Charles): os termos do plano não permitem dar a conta a outra
+// pessoa, então só os donos. Sem lista → desligado.
+const GPT_OWNER_IDS = new Set(
+  (process.env.BRIDGE_GPT_OWNER_IDS || process.env.BRIDGE_FREEFALL_OWNER_IDS || '').split(',').map((s) => s.trim()).filter(Boolean),
+);
+// Colaborador sem pasta escolhida: o Claude usa o cwd da ponte; o GPT edita a pasta em
+// que roda, então ganha uma neutra (nunca o código da própria ponte).
+const GPT_DEFAULT_CWD = join(homedir(), '.thribus/gpt-workspace');
 const HISTORY = 20; // últimas N msgs do thread como contexto
 // Anti-bloat de contexto: a sessão do claude é resumida a cada turno e ACUMULA
 // (dumps de tool, etc.). Quando passa de ~70% da janela (1M no Max), reiniciamos
@@ -223,6 +236,9 @@ function makePool(size) {
 }
 const CHAT_POOL = makePool(Number(process.env.BRIDGE_CHAT_CONCURRENCY || process.env.BRIDGE_MAX_CONCURRENCY || 4));
 const DEMAND_POOL = makePool(Number(process.env.BRIDGE_DEMAND_CONCURRENCY || 2));
+// Pasta de trabalho (Claude × GPT) e vez do GPT (o login não pode ser usado em paralelo).
+const locks = makeKeyLock();
+const GPT_KEY = 'gpt';
 const _laneTails = new Map();
 function runOnLane(laneKey, fn, pool = laneKey.startsWith('demand:') ? DEMAND_POOL : CHAT_POOL) {
   const prev = _laneTails.get(laneKey) || Promise.resolve();
@@ -315,6 +331,21 @@ async function fetchUsageLimits() {
     });
   } catch (e) {
     console.error('[limits]', e.message);
+  }
+}
+
+// Limites do plano ChatGPT (linha 'openai'). Lê pelo app-server, sem gastar cota; não
+// roda junto de um turno (login não pode ser usado em paralelo) e não segura o loop.
+const GPT_LIMITS_EVERY_MS = 300_000;
+let gptLimitsAt = 0; // zerado ao fim de cada turno GPT → relê no próximo ciclo
+async function fetchGptLimits() {
+  if (locks.busy(GPT_KEY) || Date.now() - gptLimitsAt < GPT_LIMITS_EVERY_MS || codexUnavailable()) return;
+  gptLimitsAt = Date.now();
+  try {
+    const row = await locks.withKey(GPT_KEY, 'exclusive', () => readCodexLimits({ kill: killTree }));
+    if (row) await sb.from('cortex_brain_limits').upsert(row);
+  } catch (e) {
+    console.error('[limits gpt]', e.message);
   }
 }
 
@@ -478,7 +509,7 @@ async function downloadAttachments(attachments) {
   }
   return out;
 }
-function attachNote(files) {
+function attachNote(files, gpt = false) {
   if (!files.length) return '';
   const lines = files.map((f) => {
     const kind = /^image\//.test(f.mime) ? 'imagem'
@@ -487,8 +518,11 @@ function attachNote(files) {
     return `- ${f.local}  (${kind}: ${f.name})`;
   }).join('\n');
   return `\n\n[O Charles ANEXOU ${files.length} arquivo(s) nesta mensagem (caminhos locais no Mac). ` +
-    `LEIA-OS pra responder — não chute: use a tool Read pra imagens, PDFs e textos; pra vídeo, use a skill ` +
-    `de análise de vídeo (ou Higgsfield). Arquivos:\n${lines}\n]`;
+    `LEIA-OS pra responder — não chute: ` +
+    (gpt
+      ? `as imagens já estão nesta mensagem; PDFs e textos, abra pelo caminho. `
+      : `use a tool Read pra imagens, PDFs e textos; pra vídeo, use a skill de análise de vídeo (ou Higgsfield). `) +
+    `Arquivos:\n${lines}\n]`;
 }
 
 // ─── Anti-promessa ───────────────────────────────────────────────────────────
@@ -630,6 +664,15 @@ const GUARD =
   'contexto. Use queries com LIMIT e filtros, SELECT só das colunas necessárias, e prefira AGREGAR/CONTAR a ' +
   'listar tudo (ex: "SELECT count(*)" em vez de listar 500 linhas). Se um resultado for grande, leia o ' +
   'suficiente pra responder e RESUMA — não cole o bruto completo. Isso mantém a sessão leve e rápida.';
+
+// Complemento do GUARD quando quem responde é o GPT (acesso menor que o do Claude).
+const GPT_NOTE =
+  '\n\nAMBIENTE (GPT) — vale acima do que foi dito antes sobre acesso e skills: nesta conversa você roda no ' +
+  'GPT e alcança só a pasta de trabalho (ler e editar) e as ferramentas locais. Sem rede no shell, skills, ' +
+  'banco, VPS ou outros projetos. O Claude trabalha na mesma pasta: não desfaça mudanças que você não fez. ' +
+  'Se o pedido depender do que você não alcança, faça a parte possível e diga em 1 frase o que falta e que ' +
+  'dá pra continuar no Claude, trocando o modelo no rodapé do chat. NUNCA invente resultado de sistema que ' +
+  'você não consultou. Imagem: gere com a sua ferramenta de imagem, salve na pasta de trabalho e informe o caminho.';
 
 let bukowiskiCmd = null;
 function bukowiskiPersona() {
@@ -996,6 +1039,80 @@ function runClaude(prompt, opts = {}) {
   });
 }
 
+// Espera a chave liberar mostrando isso como passo no painel; Parar desiste da fila.
+function whenFree(key, mode, waiting, opts, fn) {
+  let stepId = null;
+  return locks.withKey(key, mode, () => {
+    opts.onWaiting?.(null);
+    if (stepId) opts.onEvent?.({ kind: 'tool_result', toolUseId: stepId, result: 'liberado' });
+    if (opts.isCancelled?.()) throw new Error('cancelado');
+    return fn();
+  }, (giveUp) => {
+    opts.onWaiting?.(giveUp);
+    stepId = `wait-${randomUUID()}`;
+    opts.onEvent?.({ kind: 'tool', toolUseId: stepId, label: 'Na fila', detail: waiting, input: waiting });
+  });
+}
+
+// Mesmo contrato nos dois motores. Pasta escolhida na conversa/demanda: Claude divide
+// com Claude; GPT entra sozinho, pra um não sobrescrever o que o outro está editando.
+function runEngine(engine, prompt, opts) {
+  if (engine !== 'gpt') {
+    return whenFree(opts.lockDir, 'shared', `o GPT está usando ${opts.lockDir}`, opts, () => runClaude(prompt, opts));
+  }
+  return whenFree(opts.lockDir, 'exclusive', `o Claude está usando ${opts.lockDir}`, opts, () =>
+    whenFree(GPT_KEY, 'exclusive', 'o GPT está respondendo outra conversa', opts, () =>
+      runCodex(prompt, {
+        ...opts,
+        timeoutMs: opts.timeoutMs || TIMEOUT_MS,
+        idleMs: opts.idleMs || IDLE_TIMEOUT_MS,
+        instructions: GUARD + GPT_NOTE,
+        readPaths: [ATTACH_DIR],
+        kill: killTree,
+        onSpawn: (child) => {
+          activeChildren.add(child);
+          child.on('exit', () => activeChildren.delete(child));
+          opts.onSpawn?.(child);
+        },
+      }).finally(() => { gptLimitsAt = 0; })));
+}
+
+// GPT só no chat digitado no painel e só pra quem é dono da conta. Conversa espelhada
+// (WhatsApp/Telegram/Claude Code) divide a sessão do Claude com outro processo, que não
+// veria os turnos do GPT.
+async function gptBlocked(msg, sess) {
+  if (!GPT_OWNER_IDS.has(msg.user_id)) return 'O GPT está liberado só pro dono da conta ChatGPT. Escolha um modelo Claude e reenvie.';
+  if (sess.source && sess.source !== 'panel') return 'O GPT não atende conversa espelhada do Claude Code. Abra uma conversa nova no painel.';
+  const { data } = await sb.from('collaborator_messages').select('id')
+    .eq('session_id', msg.session_id).neq('channel', 'thribus').limit(1);
+  return data?.length ? 'O GPT ainda não atende conversa de WhatsApp/Telegram. Abra uma conversa nova no painel.' : null;
+}
+
+// Conversa com os dois motores: cada um tem a própria sessão e só viu os próprios
+// turnos. Ao retomar, recebe o que o outro respondeu desde a última vez que falou aqui.
+const HANDOFF_MSG_CHARS = 4000;
+const engineOf = (meta) => (meta?.engine === 'gpt' ? 'gpt' : 'claude');
+async function otherEngineTurns(msg, engine, agent) {
+  const { data } = await sb.from('collaborator_messages')
+    .select('role,content,meta')
+    .eq('session_id', msg.session_id).neq('id', msg.id).neq('role', 'system')
+    .or('role.eq.user,status.eq.done')
+    .order('created_at', { ascending: false })
+    .limit(HISTORY);
+  const gap = [];
+  for (const m of data ?? []) {
+    if (m.meta?.type) continue; // retorno de demanda: não é turno de nenhum dos dois
+    if (m.role === 'assistant' && engineOf(m.meta) === engine) break;
+    gap.push(m);
+  }
+  if (!gap.some((m) => m.role === 'assistant')) return '';
+  const lines = gap.reverse().map((m) => {
+    const body = parseReplyContent(m.content).body.replace(/<!--[\s\S]*?-->/g, '').trim();
+    return `${m.role === 'user' ? 'Charles' : agent.name}: ${body.length > HANDOFF_MSG_CHARS ? `${body.slice(0, HANDOFF_MSG_CHARS)}…` : body}`;
+  });
+  return `[Enquanto isso, nesta conversa, com o ${engine === 'gpt' ? 'Claude' : 'GPT'} no seu lugar (siga daqui, sem refazer):\n${lines.join('\n')}]\n\n`;
+}
+
 async function processMessage(msg) {
   const startedAt = Date.now();
   inflight.claimed.delete(msg.id);
@@ -1083,10 +1200,17 @@ async function processMessageInner(msg, startedAt) {
   // Sessão do claude desta conversa (memória otimizada via --resume).
   const { data: sess } = await sb
     .from('chat_sessions')
-    .select('claude_session_id,context_tokens,working_dir,context_seed,compacted_at,model_override,effort_override,context_limit_override')
+    .select('claude_session_id,codex_thread_id,source,context_tokens,working_dir,context_seed,compacted_at,model_override,effort_override,context_limit_override')
     .eq('id', msg.session_id)
     .maybeSingle();
-  let resumeId = sess?.claude_session_id || null;
+  // Motor: o modelo escolhido na conversa decide (gpt-* → Codex). Voz é sempre Claude.
+  const engine = !msg.is_voice && isGptModel(sess?.model_override) ? 'gpt' : 'claude';
+  const gpt = engine === 'gpt';
+  if (gpt) {
+    const blocked = await gptBlocked(msg, sess);
+    if (blocked) throw new Error(blocked);
+  }
+  let resumeId = (gpt ? sess.codex_thread_id : sess?.claude_session_id) || null;
   // Anti-bloat: se o contexto acumulado passou do teto, NÃO resume — reinicia a sessão
   // limpa (re-seed persona + histórico recente) e zera o acúmulo. Teto = o desta
   // conversa (slider do chat, processo longo) ou o padrão do time (/cortex-brain).
@@ -1094,7 +1218,7 @@ async function processMessageInner(msg, startedAt) {
   if (msg.is_voice) {
     const vs = voiceSessions.get(msg.session_id);
     resumeId = vs && vs.ctx < VOICE_CONTEXT_RESET ? vs.claudeId : null;
-  } else if (resumeId && (sess?.context_tokens || 0) > ctxLimit) {
+  } else if (!gpt && resumeId && (sess?.context_tokens || 0) > ctxLimit) { // o Codex compacta sozinho
     console.log(`[contexto ${sess.context_tokens} > teto ${ctxLimit} → reinicia sessão limpa]`);
     resumeId = null;
   }
@@ -1121,7 +1245,9 @@ async function processMessageInner(msg, startedAt) {
       'confira o que já foi feito antes de refazer (não repita ação com efeito externo) e conclua.]\n\n'
     : '';
   const callbacks = msg.is_voice ? { ctx: '', rows: [] } : await takeDemandCallbacks(msg.session_id);
-  const content = recoveredNote + callbacks.ctx + voiceContext + applyReplyContext(msg.content) + attachNote(files) + voiceNote;
+  const content = recoveredNote + callbacks.ctx + voiceContext + applyReplyContext(msg.content) + attachNote(files, gpt) + voiceNote;
+  // Só na retomada: sessão nova já nasce com o histórico recente dos dois.
+  const handoff = resumeId && !msg.is_voice && sess?.codex_thread_id ? await otherEngineTurns(msg, engine, agent) : '';
   // Memória por mensagem: fatos ligados AO QUE FOI PERGUNTADO, fora os que esta sessão
   // do claude já recebeu. Voz pula (latência); a sessão de voz nasce com o bloco fixo.
   const memQuery = memoryQuery(msg.content);
@@ -1130,7 +1256,7 @@ async function processMessageInner(msg, startedAt) {
   const withMem = (m, c) => (m.text ? `${m.text}\n\n${c}` : c);
   let memIds = turnMem.ids;
   let freshSession = false;
-  const delegate = msg.is_voice ? { text: '', band: 0 } : delegateNote(agent, msg.session_id, resumeId, sess?.context_tokens, ctxLimit);
+  const delegate = msg.is_voice || gpt ? { text: '', band: 0 } : delegateNote(agent, msg.session_id, resumeId, sess?.context_tokens, ctxLimit);
 
   let evSeq = msg.meta?.recovered ? await nextStepSeq(msg.id) : 0;
   const onEvent = (e) => {
@@ -1142,7 +1268,12 @@ async function processMessageInner(msg, startedAt) {
   // override, o roteador automático (route()) escolhe por mensagem. O
   // cortex_brain_config global só entra como fallback (budget/teto de contexto).
   const voice = msg.is_voice ? { model: VOICE_MODEL, effort: VOICE_EFFORT } : {};
-  const cwd = await cwdForSession(msg.agent_id, sess?.working_dir);
+  let cwd = await cwdForSession(msg.agent_id, sess?.working_dir);
+  const lockDir = cwd && cwd === sess?.working_dir ? cwd : undefined;
+  if (gpt && !cwd) {
+    mkdirSync(GPT_DEFAULT_CWD, { recursive: true });
+    cwd = GPT_DEFAULT_CWD;
+  }
 
   // ─── Roteamento (por sessão) ───────────────────────────────────────────────
   // Prioridade: override da sessão (pin manual em chat_sessions) > roteador
@@ -1169,8 +1300,9 @@ async function processMessageInner(msg, startedAt) {
     console.log(`[router] ${runModel}${routing.effort ? ' · ' + routing.effort : ''} (${rt.tier} — ${rt.reason})${sticky ? ` · sticky=${sticky}` : ''}`);
   }
   const opts = {
-    model: runModel, effort: runEffort, ...voice, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent, cwd,
+    model: runModel, effort: runEffort, ...voice, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent, cwd, lockDir,
     mcpConfig: freefallMcpConfig(msg.agent_id, msg.user_id),
+    images: gpt ? files.filter((f) => /^image\//.test(f.mime)).map((f) => f.local) : undefined,
   };
   // Grava o id da sessão do claude ASSIM QUE ela nasce (não só no fim): se a ponte
   // cair no meio, a mensagem re-enfileirada retoma esta sessão com o trabalho feito.
@@ -1180,7 +1312,7 @@ async function processMessageInner(msg, startedAt) {
         // sessão NOVA: zera também o contador de contexto — senão o valor antigo
         // (acima do teto) faria a retomada reiniciar a sessão de novo e perder o
         // trabalho parcial que acabou de ser feito.
-        sb.from('chat_sessions').update({ claude_session_id: sid, context_tokens: 0 }).eq('id', msg.session_id).then(() => {}, () => {});
+        sb.from('chat_sessions').update(gpt ? { codex_thread_id: sid } : { claude_session_id: sid, context_tokens: 0 }).eq('id', msg.session_id).then(() => {}, () => {});
       }
     };
   }
@@ -1198,7 +1330,7 @@ async function processMessageInner(msg, startedAt) {
     if (done) finalized = true;
     if (!asstId) {
       const { data } = await sb.from('collaborator_messages')
-        .insert({ session_id: msg.session_id, agent_id: msg.agent_id, user_id: msg.user_id, role: 'assistant', content: text, status: done ? 'done' : 'processing', channel: msg.channel, meta: { reply_to: msg.id } })
+        .insert({ session_id: msg.session_id, agent_id: msg.agent_id, user_id: msg.user_id, role: 'assistant', content: text, status: done ? 'done' : 'processing', channel: msg.channel, meta: { reply_to: msg.id, ...(gpt ? { engine, model: runModel } : {}) } })
         .select('id').single();
       asstId = data?.id ?? null;
     } else {
@@ -1216,12 +1348,14 @@ async function processMessageInner(msg, startedAt) {
 
   // Botão "Parar" do chat: o front marca a msg como 'cancelled'. Um poller detecta
   // e MATA o claude; aí não escrevemos resposta e a msg fica como 'cancelled'.
-  const ctl = { child: null, cancelled: false };
+  const ctl = { child: null, cancelled: false, giveUp: null };
   opts.onSpawn = (c) => { ctl.child = c; };
+  opts.isCancelled = () => ctl.cancelled;
+  opts.onWaiting = (giveUp) => { ctl.giveUp = giveUp; };
   const pollCancel = setInterval(async () => {
     try {
       const { data } = await sb.from('collaborator_messages').select('status').eq('id', msg.id).maybeSingle();
-      if (data?.status === 'cancelled') { ctl.cancelled = true; killTree(ctl.child); }
+      if (data?.status === 'cancelled') { ctl.cancelled = true; killTree(ctl.child); ctl.giveUp?.(); }
     } catch { /* noop */ }
   }, 1500);
 
@@ -1230,7 +1364,7 @@ async function processMessageInner(msg, startedAt) {
     if (resumeId) {
       // retoma a sessão: manda SÓ a mensagem nova (persona/histórico já estão lá)
       try {
-        r = await runClaude(withMem(turnMem, delegate.text + content), { ...opts, resumeSessionId: resumeId });
+        r = await runEngine(engine, withMem(turnMem, delegate.text + handoff + content), { ...opts, resumeSessionId: resumeId });
         if (delegate.band) {
           delegateBand.set(msg.session_id, { claudeId: r.sessionId || resumeId, band: delegate.band });
           console.log(`[orquestração] conversa ${msg.session_id} em ${Math.round(delegate.band * 100)}%+ do teto → aviso de delegação`);
@@ -1241,6 +1375,7 @@ async function processMessageInner(msg, startedAt) {
         // (15min + 15min) e quase sempre estourava de novo. Só recomeça sessão
         // quando o --resume falhou de fato (sessão expirada/corrompida).
         if (e.code === 'ETIMEOUT') throw e;
+        if (gpt && e.code !== 'ERPC') throw e; // limite/login/queda: sessão nova não resolve
         console.error(`[resume falhou, recomeçando sessão] ${e.message}`);
         r = null;
       }
@@ -1271,7 +1406,7 @@ async function processMessageInner(msg, startedAt) {
       const seed = await seedBlock(agent.id, new Set(seedMem.ids));
       memIds = [...seed.ids, ...seedMem.ids];
       freshSession = true;
-      r = await runClaude(buildPrompt(agent, recent, withMem(seedMem, content), sess?.context_seed || null, seed.text), opts);
+      r = await runEngine(engine, buildPrompt(agent, recent, withMem(seedMem, content), sess?.context_seed || null, seed.text), opts);
     }
     if (ctl.cancelled) throw new Error('cancelado');
     if (!msg.is_voice) rememberInjected(msg.session_id, r.sessionId, memIds, freshSession);
@@ -1312,7 +1447,7 @@ async function processMessageInner(msg, startedAt) {
         `(array JSON de sub-tarefas, cada uma com o colaborador certo) pra fila do time executar. ` +
         `NUNCA diga "já te retorno", "vou verificar", "deixa comigo" ou similar.`;
       try {
-        const r2 = await runClaude(forceInstr, { ...opts, resumeSessionId: r.sessionId || resumeId });
+        const r2 = await runEngine(engine, forceInstr, { ...opts, resumeSessionId: r.sessionId || resumeId });
         if (!ctl.cancelled && r2?.text) {
           r = r2; // adota custo/sessão/usedTools da 2ª volta (recordUsage usa r.usage no fim)
           reply = r2.text;
@@ -1358,7 +1493,7 @@ async function processMessageInner(msg, startedAt) {
       reply = clean || 'Guardado na memória.';
     }
 
-    if (!reply && !asstId) throw new Error('resposta vazia do claude');
+    if (!reply && !asstId) throw new Error(`resposta vazia do ${gpt ? 'GPT' : 'claude'}`);
 
     // Finaliza: insere (se nunca streamou) ou consolida o conteúdo com o texto
     // autoritativo do 'result' + status done (aí o painel mostra as ações).
@@ -1375,8 +1510,9 @@ async function processMessageInner(msg, startedAt) {
       const list = [...(voiceBacklog.get(msg.session_id) ?? []), { q: msg.content.slice(0, 400), a: (reply || '').slice(0, 600) }];
       voiceBacklog.set(msg.session_id, list.slice(-6));
     } else if (msg.session_id && r.sessionId) {
-      const patch = { claude_session_id: r.sessionId };
-      if (ctx != null) patch.context_tokens = ctx;
+      // context_tokens é a janela do CLAUDE (medidor e compactação); o Codex cuida da dele.
+      const patch = gpt ? { codex_thread_id: r.sessionId } : { claude_session_id: r.sessionId };
+      if (ctx != null && !gpt) patch.context_tokens = ctx;
       await sb.from('chat_sessions').update(patch).eq('id', msg.session_id);
       voiceBacklog.delete(msg.session_id);
     }
@@ -1483,7 +1619,8 @@ async function compactSession(sess, agent) {
   let summary = '';
   let usage = null;
   // 1ª tentativa: --resume (barato — o modelo já tem o contexto na sessão).
-  if (sess.claude_session_id) {
+  // Conversa que passou pelo GPT: a sessão do claude não viu tudo → resume pelo histórico.
+  if (sess.claude_session_id && !sess.codex_thread_id) {
     try {
       const r = await runClaude(COMPACT_PROMPT, {
         resumeSessionId: sess.claude_session_id,
@@ -1535,6 +1672,7 @@ async function compactSession(sess, agent) {
     context_tokens: 0,
     compacted_at: new Date().toISOString(),
     compact_requested: false,
+    codex_thread_id: null,
   };
   // Conversa digitada: zera o ponteiro → próxima msg reinicia a sessão semeada com o
   // resumo. Espelho: NÃO mexe no claude_session_id — senão o cc-mirror perde o vínculo
@@ -1596,7 +1734,7 @@ async function tickCompaction(teamIds) {
   const activeSince = new Date(Date.now() - 2 * 3600_000).toISOString();
   const { data: rows, error } = await sb
     .from('chat_sessions')
-    .select('id,agent_id,user_id,claude_session_id,working_dir,context_tokens,compact_requested,source,context_limit_override')
+    .select('id,agent_id,user_id,claude_session_id,codex_thread_id,working_dir,context_tokens,compact_requested,source,context_limit_override')
     .or(`compact_requested.eq.true,and(context_tokens.gt.${MIN_CONTEXT_LIMIT},source.eq.panel,updated_at.gt.${activeSince})`)
     .order('context_tokens', { ascending: false })
     .limit(20);
@@ -1759,7 +1897,7 @@ async function processDemandInner(d, teamIds) {
   };
   const runOpts = demandRunOpts(d, onEvent, await demandCwd(d));
   const mem = await demandMemory(agent.id, `${d.title}\n${d.description || ''}`);
-  const r = await runClaude(buildPrompt(agent, [], task, null, mem), runOpts);
+  const r = await runEngine('claude', buildPrompt(agent, [], task, null, mem), runOpts);
   // Persiste o custo no ledger ASSIM QUE o run volta — antes de qualquer throw/
   // decomposição. Se algo abaixo falhar e a demanda cair no auto-retry, o gasto já
   // está em cortex_usage (recordUsage tem try/catch interno, não muda o fluxo).
@@ -1814,7 +1952,7 @@ function demandRunOpts(d, onEvent, cwd) {
   const effort = d.effort && DEMAND_EFFORTS.has(d.effort) ? d.effort : BRAIN.effort;
   const timeoutMs = Number(d.max_minutes) > 0 ? Number(d.max_minutes) * 60_000 : DEMAND_TIMEOUT_MS;
   return {
-    timeoutMs, model, effort, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent, cwd,
+    timeoutMs, model, effort, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent, cwd, lockDir: cwd,
     mcpConfig: freefallMcpConfig(d.agent_id, d.user_id),
   };
 }
@@ -2109,7 +2247,7 @@ async function processDemandReply(m) {
   };
   const runOpts = demandRunOpts(d, onEvent, await demandCwd(d));
   const mem = await demandMemory(agent.id, `${d.title}\n${m.content}`);
-  const r = await runClaude(buildPrompt(agent, [], thread, null, mem), runOpts);
+  const r = await runEngine('claude', buildPrompt(agent, [], thread, null, mem), runOpts);
   let result = r.text;
   if (!result) throw new Error('resposta vazia do claude');
   if (/```remember/i.test(result)) {
@@ -2391,6 +2529,7 @@ async function loop() {
       lastTeamIds = teamIds;
       await loadBrainConfig();        // modelo/esforço/teto vindos do painel (cache 15s)
       await fetchUsageLimits();       // limites do plano (5h + semana) → painel (cache 2min)
+      fetchGptLimits();               // idem do plano ChatGPT (em segundo plano, 5min)
       await importSkills();           // espelha as skills reais no painel (1x)
       await materializeSkills();      // skills do painel → ~/.claude/skills (cache 15s)
       // chat: poller próprio e rápido (startChatPoller) — não espera este ciclo.

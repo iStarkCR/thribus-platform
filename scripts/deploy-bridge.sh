@@ -20,7 +20,8 @@ PROD_DIR="$HOME/.thribus/bridge"
 LABEL="com.thribus.bukowiski-bridge"
 # A ponte importa os módulos de memória por caminho relativo — os três sobem juntos
 # (antes só a ponte era copiada e o memory.mjs de produção divergia do repo).
-FILES=(bukowiski-bridge.mjs memory.mjs cortex-memory.mjs)
+# Idem o motor GPT (codex-engine) e a trava por pasta (key-lock).
+FILES=(bukowiski-bridge.mjs memory.mjs cortex-memory.mjs codex-engine.mjs key-lock.mjs)
 
 echo "🔎 Validando sintaxe do repo…"
 for f in "${FILES[@]}"; do
@@ -44,7 +45,11 @@ done
 # Teto de contexto por conversa: a ponte lê chat_sessions.context_limit_override.
 code=$(curl -s -o /dev/null -w '%{http_code}' "$SUPA_URL/rest/v1/chat_sessions?select=context_limit_override&limit=1" -H "apikey: $SUPA_KEY" -H "Authorization: Bearer $SUPA_KEY")
 [ "$code" = "200" ] || { echo "❌ chat_sessions sem context_limit_override (HTTP $code). Aplique supabase/migrations/20261220_chat_session_context_limit.sql antes. Produção intacta."; exit 1; }
+# Motor GPT: a ponte lê chat_sessions.codex_thread_id em toda mensagem.
+code=$(curl -s -o /dev/null -w '%{http_code}' "$SUPA_URL/rest/v1/chat_sessions?select=codex_thread_id&limit=1" -H "apikey: $SUPA_KEY" -H "Authorization: Bearer $SUPA_KEY")
+[ "$code" = "200" ] || { echo "❌ chat_sessions sem codex_thread_id (HTTP $code). Aplique supabase/migrations/20261222_gpt_engine.sql antes. Produção intacta."; exit 1; }
 echo "✅ schema ok"
+[ -f "${BRIDGE_CODEX_HOME:-$HOME/.thribus/codex}/auth.json" ] || echo "⚠️  GPT sem login na ponte — o chat do Claude segue normal; o GPT avisa até o login ser feito."
 
 # Reiniciar com execução em voo interrompe o trabalho (e a ponte antiga não grava
 # started_at, então a nova não sabe se a msg chegou a começar). Espera a fila
