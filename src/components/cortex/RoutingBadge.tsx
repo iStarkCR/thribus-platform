@@ -4,13 +4,22 @@
  * isso embaixo da resposta: "roteado: opus · high — sinal pesado".
  *
  * Em modo manual (modelo fixo) não há roteamento → tier vem nulo → não renderiza.
+ * Exceção: resposta do GPT mostra quem respondeu.
  */
 import { Route } from 'lucide-react';
-import type { RoutingInfo } from '@/services/cortexBrain';
+import { brainOf, effortIndex, isGptModel, GPT_EFFORT_LEVELS, type CortexEffort, type RoutingInfo } from '@/services/cortexBrain';
 
 const effortApplies = (m: string) => /opus|fable/.test(m);
 
 export function RoutingBadge({ info }: { info?: RoutingInfo }) {
+  if (info && isGptModel(info.model)) {
+    const effort = info.effort ? ` · ${GPT_EFFORT_LEVELS[effortIndex(info.effort as CortexEffort, GPT_EFFORT_LEVELS)].label.toLowerCase()}` : '';
+    return (
+      <div className="mt-1 text-[10.5px] text-creme-faint">
+        respondido por <span className="font-semibold text-creme-mute">{brainOf(info.model).name}{effort}</span>
+      </div>
+    );
+  }
   if (!info || !info.tier) return null;
   const effort = info.effort && effortApplies(info.model) ? ` · ${info.effort}` : '';
   return (

@@ -18,13 +18,19 @@ export const cortexBrainConfigured = Boolean(supabase);
 
 // 'opus'/'sonnet'/'haiku'/'fable' são ALIASES do CLI (resolvem pro modelo atual).
 // 'claude-opus-5' é um ID fixo (geração anterior do Opus) — seleção manual só.
-export type CortexModel = 'opus' | 'sonnet' | 'haiku' | 'fable' | 'claude-opus-5';
+export type ClaudeModel = 'opus' | 'sonnet' | 'haiku' | 'fable' | 'claude-opus-5';
+/** Modelos do plano ChatGPT (IDs do Codex). A ponte roda gpt-* no codex-engine. */
+export type GptModel = 'gpt-6.3-astra' | 'gpt-6.1-terra' | 'gpt-6-luna';
+export type CortexModel = ClaudeModel | GptModel;
+export type BrainEngine = 'claude' | 'gpt';
 export type CortexEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
 
 export interface CortexBrain {
   model: CortexModel;
   /** Nome de marca exibido no painel. */
   name: string;
+  /** Nome curto pro badge do chat. */
+  short: string;
   /** Modelo real por trás (pra você saber qual é qual). */
   real: string;
   tagline: string;
@@ -42,6 +48,7 @@ export const CORTEX_BRAINS: CortexBrain[] = [
   {
     model: 'opus',
     name: 'Cortex Brain Max',
+    short: 'Max',
     real: 'Claude Opus 5.5 · 1M',
     tagline: 'Mais inteligente. Raciocínio profundo: relatórios, decisões, código difícil.',
     effortable: true,
@@ -52,6 +59,7 @@ export const CORTEX_BRAINS: CortexBrain[] = [
   {
     model: 'claude-opus-5',
     name: 'Cortex Brain Opus 5',
+    short: 'Opus 5',
     real: 'Claude Opus 5 · 1M',
     tagline: 'Opus geração anterior. Premium, raciocínio forte — anterior ao 5.5.',
     effortable: true,
@@ -62,6 +70,7 @@ export const CORTEX_BRAINS: CortexBrain[] = [
   {
     model: 'sonnet',
     name: 'Cortex Brain Core',
+    short: 'Core',
     real: 'Claude Sonnet 5.5',
     tagline: 'Equilíbrio velocidade/qualidade. Padrão para a maioria das demandas.',
     effortable: false,
@@ -72,6 +81,7 @@ export const CORTEX_BRAINS: CortexBrain[] = [
   {
     model: 'haiku',
     name: 'Cortex Brain Fast',
+    short: 'Fast',
     real: 'Claude Haiku 5.5',
     tagline: 'Mais rápido e barato. Volume, triagem e respostas curtas.',
     effortable: false,
@@ -82,6 +92,7 @@ export const CORTEX_BRAINS: CortexBrain[] = [
   {
     model: 'fable',
     name: 'Cortex Brain Fable',
+    short: 'Fable',
     real: 'Fable 5.1',
     tagline: 'Criativo. Conteúdo, copy e brainstorming com mais imaginação.',
     effortable: true,
@@ -91,8 +102,48 @@ export const CORTEX_BRAINS: CortexBrain[] = [
   },
 ];
 
+/** Lado GPT do seletor. Fora de CORTEX_BRAINS de propósito: o padrão do time
+ *  (cortex_brain_config) e o roteador Auto só trabalham com os Claude. */
+export const GPT_BRAINS: CortexBrain[] = [
+  {
+    model: 'gpt-6.3-astra',
+    name: 'GPT Astra',
+    short: 'Astra',
+    real: 'GPT-6.3',
+    tagline: 'O mais forte. Problema difícil e código; gasta mais cota.',
+    effortable: true,
+    speed: 2,
+    intel: 5,
+    cost: 5,
+  },
+  {
+    model: 'gpt-6.1-terra',
+    name: 'GPT Terra',
+    short: 'Terra',
+    real: 'GPT-6.1',
+    tagline: 'Dia a dia. Bom equilíbrio entre qualidade e cota.',
+    effortable: true,
+    speed: 4,
+    intel: 4,
+    cost: 3,
+  },
+  {
+    model: 'gpt-6-luna',
+    name: 'GPT Luna',
+    short: 'Luna',
+    real: 'GPT-6',
+    tagline: 'Rápido. Respostas curtas e volume; quase não gasta cota.',
+    effortable: true,
+    speed: 5,
+    intel: 3,
+    cost: 1,
+  },
+];
+
+export const isGptModel = (model: string | null | undefined): model is GptModel => /^gpt-/.test(model ?? '');
+
 export function brainOf(model: CortexModel): CortexBrain {
-  return CORTEX_BRAINS.find((b) => b.model === model) ?? CORTEX_BRAINS[0];
+  return [...CORTEX_BRAINS, ...GPT_BRAINS].find((b) => b.model === model) ?? CORTEX_BRAINS[0];
 }
 
 /** Níveis de capacidade (esforço), do mais rápido ao mais inteligente. 6 divisões:
@@ -106,8 +157,11 @@ export const EFFORT_LEVELS: Array<{ value: CortexEffort; label: string; hint: st
   { value: 'ultra', label: 'Ultracode', hint: 'Esforço total — mais lento e caro, pro mais difícil.' },
 ];
 
-export function effortIndex(e: CortexEffort): number {
-  return Math.max(0, EFFORT_LEVELS.findIndex((l) => l.value === e));
+/** Ultracode é do Claude; no GPT o teto é Máximo. */
+export const GPT_EFFORT_LEVELS = EFFORT_LEVELS.filter((l) => l.value !== 'ultra');
+
+export function effortIndex(e: CortexEffort, levels = EFFORT_LEVELS): number {
+  return Math.max(0, levels.findIndex((l) => l.value === e));
 }
 
 // ─── Config ─────────────────────────────────────────────────────────────────
@@ -196,6 +250,7 @@ export async function saveCortexConfig(cfg: CortexBrainConfig): Promise<void> {
 // ─── Roteamento (badge por resposta) ────────────────────────────────────────
 // Em modo auto a ponte grava tier/reason em cortex_usage (ref_id = id da msg do
 // usuário). O chat lê isso pra mostrar "roteado: opus · high — sinal pesado".
+// Resposta do GPT nunca é roteada (tier nulo), mas entra pra mostrar quem respondeu.
 
 export interface RoutingInfo {
   model: string;
@@ -220,7 +275,7 @@ export async function getRoutingForRefs(refIds: string[]): Promise<Record<string
     .select('ref_id,model,effort,tier,reason')
     .eq('kind', 'chat')
     .in('ref_id', refIds)
-    .not('tier', 'is', null);
+    .or('tier.not.is.null,model.like.gpt-*');
   if (error || !data) return {};
   const out: Record<string, RoutingInfo> = {};
   for (const r of data as RoutingRow[]) {
@@ -396,9 +451,9 @@ export function subscribeUsage(onChange: () => void): () => void {
   return () => { sb.removeChannel(ch); };
 }
 
-// ─── Limites do plano (5h + semana) — espelho do /usage do Claude ───────────
-// A ponte sonda os headers anthropic-ratelimit-unified-* e grava em
-// cortex_brain_limits. Aqui o painel lê pra mostrar quanto resta de cada janela.
+// ─── Limites dos planos (5h + semana) ───────────────────────────────────────
+// A ponte grava em cortex_brain_limits: linha 'global' = Claude (headers
+// anthropic-ratelimit-unified-*), linha 'openai' = ChatGPT (app-server do Codex).
 export interface BrainLimits {
   fiveHUtil: number | null;   // 0..1
   fiveHReset: string | null;  // ISO
@@ -409,24 +464,28 @@ export interface BrainLimits {
   updatedAt: string | null;
 }
 
-export async function getBrainLimits(): Promise<BrainLimits | null> {
+export type BrainLimitsByEngine = Record<BrainEngine, BrainLimits | null>;
+
+export async function getBrainLimits(): Promise<BrainLimitsByEngine> {
+  const out: BrainLimitsByEngine = { claude: null, gpt: null };
   const sb = supabase;
-  if (!sb) return null;
+  if (!sb) return out;
   const { data } = await sb
     .from('cortex_brain_limits')
-    .select('five_h_utilization,five_h_reset,five_h_status,seven_d_utilization,seven_d_reset,seven_d_status,updated_at')
-    .eq('id', 'global')
-    .maybeSingle();
-  if (!data) return null;
-  return {
-    fiveHUtil: data.five_h_utilization == null ? null : Number(data.five_h_utilization),
-    fiveHReset: data.five_h_reset,
-    fiveHStatus: data.five_h_status,
-    sevenDUtil: data.seven_d_utilization == null ? null : Number(data.seven_d_utilization),
-    sevenDReset: data.seven_d_reset,
-    sevenDStatus: data.seven_d_status,
-    updatedAt: data.updated_at,
-  };
+    .select('id,five_h_utilization,five_h_reset,five_h_status,seven_d_utilization,seven_d_reset,seven_d_status,updated_at')
+    .in('id', ['global', 'openai']);
+  for (const r of data ?? []) {
+    out[r.id === 'openai' ? 'gpt' : 'claude'] = {
+      fiveHUtil: r.five_h_utilization == null ? null : Number(r.five_h_utilization),
+      fiveHReset: r.five_h_reset,
+      fiveHStatus: r.five_h_status,
+      sevenDUtil: r.seven_d_utilization == null ? null : Number(r.seven_d_utilization),
+      sevenDReset: r.seven_d_reset,
+      sevenDStatus: r.seven_d_status,
+      updatedAt: r.updated_at,
+    };
+  }
+  return out;
 }
 
 let limitsSeq = 0;

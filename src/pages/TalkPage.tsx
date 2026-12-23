@@ -19,7 +19,6 @@ import { AudioRecorderBar } from '@/components/voice/AudioRecorderBar';
 import { NeuralSphere } from '@/components/visual/NeuralSphere';
 import { CortexBrainBar, type BrainDraft } from '@/components/cortex/CortexBrainBar';
 import { CortexUsageBadge } from '@/components/cortex/CortexUsageBadge';
-import { UsageLimitsBadge } from '@/components/cortex/UsageLimitsBadge';
 import { ReasoningViewBadge } from '@/components/cortex/ReasoningViewBadge';
 import { RoutingBadge } from '@/components/cortex/RoutingBadge';
 import { WorkFolderBar } from '@/components/cortex/WorkFolderBar';
@@ -2306,7 +2305,6 @@ export function TalkPage() {
             <div className="flex flex-wrap md:flex-nowrap items-center gap-2 gap-y-1.5 min-w-0 w-full md:w-auto [&>*]:shrink-0 md:[&>*]:shrink">
               <CortexBrainBar sessionId={activeId} />
               <CortexUsageBadge />
-              <UsageLimitsBadge />
               <ReasoningViewBadge />
               {active && (
                 <WorkFolderBar

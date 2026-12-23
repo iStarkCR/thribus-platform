@@ -19,7 +19,7 @@ import {
 import { clsx } from 'clsx';
 import { useAppStore } from '@/hooks/useAppStore';
 import {
-  CORTEX_BRAINS, EFFORT_LEVELS, DEFAULT_CORTEX_CONFIG, brainOf, effortIndex,
+  CORTEX_BRAINS, GPT_BRAINS, EFFORT_LEVELS, DEFAULT_CORTEX_CONFIG, brainOf, effortIndex,
   getCortexConfig, saveCortexConfig, getUsageSummary, subscribeUsage,
   cortexBrainConfigured,
   CONTEXT_LIMIT_MIN, CONTEXT_LIMIT_MAX, CONTEXT_LIMIT_STEP,
@@ -332,7 +332,7 @@ export function CortexBrainPage() {
 }
 
 function brainName(model: string): string {
-  return CORTEX_BRAINS.find((b) => b.model === model)?.name ?? 'Cortex Brain';
+  return [...CORTEX_BRAINS, ...GPT_BRAINS].find((b) => b.model === model)?.name ?? 'Cortex Brain';
 }
 
 function Stat({ icon: Icon, label, value, sub }: { icon: typeof Activity; label: string; value: string; sub?: string }) {

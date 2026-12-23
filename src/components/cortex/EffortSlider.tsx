@@ -17,14 +17,15 @@ const MESH =
   'linear-gradient(90deg, rgb(var(--brand)), rgb(var(--brand-bright)), rgb(var(--brand-glow)), rgb(var(--brand-bright)), rgb(var(--brand)))';
 
 export function EffortSlider({
-  value, onChange, className,
+  value, onChange, className, levels = EFFORT_LEVELS,
 }: {
   value: CortexEffort;
+  levels?: typeof EFFORT_LEVELS;
   onChange: (e: CortexEffort) => void;
   className?: string;
 }) {
-  const idx = effortIndex(value);
-  const n = EFFORT_LEVELS.length;
+  const idx = effortIndex(value, levels);
+  const n = levels.length;
   const maxed = idx === n - 1;
   const pct = (idx / (n - 1)) * 100;
   const trackRef = useRef<HTMLDivElement>(null);
@@ -36,7 +37,7 @@ export function EffortSlider({
     const r = el.getBoundingClientRect();
     const ratio = Math.min(1, Math.max(0, (clientX - r.left) / r.width));
     const i = Math.round(ratio * (n - 1));
-    if (i !== idx) onChange(EFFORT_LEVELS[i].value);
+    if (i !== idx) onChange(levels[i].value);
   };
 
   return (
@@ -53,7 +54,7 @@ export function EffortSlider({
         aria-valuemin={0}
         aria-valuemax={n - 1}
         aria-valuenow={idx}
-        aria-valuetext={EFFORT_LEVELS[idx].label}
+        aria-valuetext={levels[idx].label}
         className="relative h-5 mx-2 cursor-pointer select-none outline-none touch-none"
         onPointerDown={(e) => { dragging.current = true; (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); setFromX(e.clientX); }}
         onPointerMove={(e) => {
@@ -64,10 +65,10 @@ export function EffortSlider({
         onPointerUp={(e) => { dragging.current = false; try { (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId); } catch { /* */ } }}
         onPointerCancel={(e) => { dragging.current = false; try { (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId); } catch { /* */ } }}
         onKeyDown={(e) => {
-          if (e.key === 'ArrowLeft' && idx > 0) { e.preventDefault(); onChange(EFFORT_LEVELS[idx - 1].value); }
-          if (e.key === 'ArrowRight' && idx < n - 1) { e.preventDefault(); onChange(EFFORT_LEVELS[idx + 1].value); }
-          if (e.key === 'Home') { e.preventDefault(); onChange(EFFORT_LEVELS[0].value); }
-          if (e.key === 'End') { e.preventDefault(); onChange(EFFORT_LEVELS[n - 1].value); }
+          if (e.key === 'ArrowLeft' && idx > 0) { e.preventDefault(); onChange(levels[idx - 1].value); }
+          if (e.key === 'ArrowRight' && idx < n - 1) { e.preventDefault(); onChange(levels[idx + 1].value); }
+          if (e.key === 'Home') { e.preventDefault(); onChange(levels[0].value); }
+          if (e.key === 'End') { e.preventDefault(); onChange(levels[n - 1].value); }
         }}
       >
         {/* trilha base */}
@@ -84,7 +85,7 @@ export function EffortSlider({
           />
         </div>
         {/* ticks */}
-        {EFFORT_LEVELS.map((l, i) => (
+        {levels.map((l, i) => (
           <span
             key={l.value}
             className={clsx(
