@@ -78,6 +78,24 @@ describe('createTurn', () => {
   });
 });
 
+describe('imagem', () => {
+  it('avisa o arquivo pronto; falha não conta como imagem', () => {
+    const images = [];
+    const steps = [];
+    const t = createTurn({ onImage: (p) => images.push(p), onEvent: (e) => steps.push(e) });
+    t.handle('item/started', { item: { id: 'i1', type: 'imageGeneration', status: 'in_progress', result: '' } });
+    t.handle('item/completed', { item: { id: 'i1', type: 'imageGeneration', status: 'completed', revisedPrompt: 'a leaf', savedPath: '/g/a.png' } });
+    t.handle('item/completed', { item: { id: 'i2', type: 'imageGeneration', status: 'failed', failure: { message: 'recusada' } } });
+    expect(images).toEqual(['/g/a.png']);
+    expect(steps.filter((s) => s.kind === 'tool_result').map((s) => s.result)).toEqual(['a leaf', 'recusada']);
+  });
+  it('só leitura tira a escrita da pasta e mantém os segredos barrados', () => {
+    const roots = (ro) => permissionConfig([], ro).permissions.thribus.filesystem[':workspace_roots'];
+    expect(roots(false)['.']).toBe('write');
+    expect(roots(true)).toMatchObject({ '.': 'read', '**/.env': 'deny' });
+  });
+});
+
 // app-server de mentira: fala o mesmo JSON-RPC, sem rede nem cota.
 function fakeCodex(behavior) {
   const dir = mkdtempSync(join(tmpdir(), 'codex-fake-'));

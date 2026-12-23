@@ -10,6 +10,26 @@ const TO_GPT = { opus: 'gpt-6.3-astra', fable: 'gpt-6.3-astra', sonnet: 'gpt-6.1
 const TO_CLAUDE = { 'gpt-6.3-astra': 'opus', 'gpt-6.1-terra': 'sonnet', 'gpt-6-luna': 'haiku' };
 const family = (model) => /opus|fable|sonnet|haiku/.exec(String(model || ''))?.[0] ?? null;
 
+// `@gpt …` / `@claude …` no começo da mensagem: só ela vai pro outro motor, a escolha da
+// conversa não muda.
+const MENTION = /^\s*@(gpt|claude)\b[\s,:]*/i;
+export const engineMention = (body) => MENTION.exec(String(body ?? ''))?.[1].toLowerCase() ?? null;
+export const stripMention = (body) => String(body ?? '').replace(MENTION, '');
+
+/**
+ * O GPT não alcança tudo; o que falta ele escreve num bloco ```claude. Vira um cartão de
+ * confirmação do painel: o Claude tem acesso total, então nada passa sem o clique e sem o
+ * pedido inteiro à vista.
+ */
+export function offerClaude(text, { claudeOut = false } = {}) {
+  return String(text ?? '').replace(/```claude[ \t]*\n([\s\S]*?)```/g, (_, raw) => {
+    const task = raw.trim().slice(0, 4000);
+    if (!task) return '';
+    if (claudeOut) return `**Fica pro Claude, quando o limite renovar:** ${task}`;
+    return `\`\`\`confirm\n${JSON.stringify({ action: 'Passar pro Claude', detail: task, confirm: `@claude ${task}`, cancel: 'Não precisa passar pro Claude.' })}\n\`\`\``;
+  }).trim();
+}
+
 export const engineOfModel = (model) => (isGptModel(model) ? 'gpt' : 'claude');
 export const swapModel = (model) => (isGptModel(model) ? TO_CLAUDE[model] : TO_GPT[family(model)]) ?? null;
 
@@ -101,12 +121,32 @@ export function swapNote({ from, resetsAt = null, steps = [], partial = '', now 
   const name = NAMES[from];
   const head = `[SISTEMA — o plano do ${name} está sem limite${resetsAt ? ` até ${whenLabel(resetsAt, now).replace(/^às /, '')}` : ''}, então você responde esta mensagem no lugar dele.` +
     (from === 'claude' ? ' O que você não alcança fica pra quando o Claude renovar: diga isso em vez de sugerir trocar o modelo.' : '');
+  const done = soFar(steps, partial);
+  if (!done) return `${head}]\n\n`;
+  return `${head}\nEle parou NO MEIO desta mensagem. ${CARE}${done}]\n\n`;
+}
+const CARE = 'Continue de onde parou: confira o estado antes de refazer e não repita ação com efeito externo.';
+function soFar(steps, partial) {
   const text = redact(partial).trim();
-  if (!steps.length && !text) return `${head}]\n\n`;
   const kept = steps.slice(-MAX_STEPS);
   const done = kept.map((s) => `- ${s.label}${s.detail ? `: ${redact(s.detail)}` : ''}`).join('\n');
-  return `${head}\nEle parou NO MEIO desta mensagem. Continue de onde parou: confira o estado antes de refazer e não repita ação com efeito externo.` +
-    (done ? `\nO que ele já executou${steps.length > kept.length ? ` (últimos ${kept.length} de ${steps.length} passos)` : ''}:\n${done}` : '') +
-    (text ? `\nO que ele já tinha escrito (a sua resposta SUBSTITUI este texto, então precisa valer sozinha):\n${text.slice(-MAX_PARTIAL)}` : '') +
-    ']\n\n';
+  return (done ? `\nO que já foi executado${steps.length > kept.length ? ` (últimos ${kept.length} de ${steps.length} passos)` : ''}:\n${done}` : '') +
+    (text ? `\nO que já tinha sido escrito (a sua resposta SUBSTITUI este texto, então precisa valer sozinha):\n${text.slice(-MAX_PARTIAL)}` : '');
+}
+
+// Demanda não tem ninguém esperando na tela: sem limite, ela volta pra fila com este motivo
+// no campo de erro do card. O prefixo é o que diz, ao retomar, que ela parou no meio.
+const PAUSED = 'Limite do plano';
+export const wasPaused = (error) => String(error ?? '').startsWith(PAUSED);
+export function pauseLabel({ engine, takeover = false, resetsAt = null, now = Date.now() }) {
+  const other = engine === 'gpt' ? 'claude' : 'gpt';
+  return `${PAUSED} ${NAMES[engine]}: ${takeover ? `o ${NAMES[other]} assume` : `continua ${resetsAt ? whenLabel(resetsAt, now) : 'quando renovar'}`}`;
+}
+
+/** Aviso pra quem retoma a demanda. `from` = motor que esgotou, se quem retoma é o outro. */
+export function pauseNote({ from = null, steps = [], partial = '' }) {
+  const done = soFar(steps, partial);
+  const head = `[SISTEMA — ${from ? `o plano do ${NAMES[from]} está sem limite, então você faz esta demanda no lugar dele.` : 'esta demanda tinha parado no limite do plano e agora continua com você.'}` +
+    (from === 'claude' ? ' O que você não alcança, deixe escrito como pendência.' : '');
+  return `${head}${done ? ` ${CARE}${done}` : ''}]\n\n`;
 }

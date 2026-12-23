@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { claudeLimit, engineOfModel, limitMessage, makeLimitBook, redact, swapModel, swapNote, whenLabel } from './engine-swap.mjs';
+import {
+  claudeLimit, engineMention, engineOfModel, limitMessage, makeLimitBook, offerClaude, pauseLabel, pauseNote, redact, stripMention, swapModel, swapNote,
+  wasPaused, whenLabel,
+} from './engine-swap.mjs';
 
 const T0 = Date.parse('2026-12-22T15:00:00-03:00');
 const HOUR = 3600_000;
@@ -128,5 +131,45 @@ describe('redact', () => {
     expect(redact(`psql postgres://user:${fake}@host/db`)).toBe('psql postgres://user:***@host/db');
     expect(redact(`echo sk-${fake}`)).toBe('echo ***');
     expect(redact('git commit -m "ajusta token do layout"')).toBe('git commit -m "ajusta token do layout"');
+  });
+});
+
+describe('passar pro outro motor', () => {
+  it('@ só vale no começo da mensagem', () => {
+    expect(['@gpt faz um banner', '  @Claude: roda', '@gpt, oi', 'fala com o @gpt', '@gpteiro oi', 'oi', null].map(engineMention))
+      .toEqual(['gpt', 'claude', 'gpt', null, null, null, null]);
+    expect(stripMention('@gpt, faz um banner')).toBe('faz um banner');
+    expect(stripMention('manda pro @gpt')).toBe('manda pro @gpt');
+  });
+  it('o que falta vira cartão com o pedido inteiro à vista', () => {
+    const out = offerClaude('Fiz a parte 1.\n\n```claude\nRode "x" no banco\ne confira\n```');
+    const card = JSON.parse(/```confirm\n(.*)\n```/.exec(out)[1]);
+    expect(out).toMatch(/^Fiz a parte 1\./);
+    expect(card).toMatchObject({ action: 'Passar pro Claude', detail: 'Rode "x" no banco\ne confira', confirm: '@claude Rode "x" no banco\ne confira' });
+  });
+  it('Claude sem limite: não oferece o botão; sem bloco, não mexe', () => {
+    expect(offerClaude('```claude\nrode x\n```', { claudeOut: true })).toBe('**Fica pro Claude, quando o limite renovar:** rode x');
+    expect(offerClaude('resposta normal')).toBe('resposta normal');
+    expect(offerClaude('```claude\n\n```')).toBe('');
+  });
+});
+
+describe('demanda no limite do plano', () => {
+  const now = new Date('2026-12-23T10:00:00').getTime();
+  it('o motivo no card diz quem assume ou quando continua, e é reconhecido ao retomar', () => {
+    const wait = pauseLabel({ engine: 'claude', resetsAt: now + 3600_000, now });
+    expect(wait).toMatch(/^Limite do plano Claude: continua .*11/);
+    expect(pauseLabel({ engine: 'claude', takeover: true })).toBe('Limite do plano Claude: o GPT assume');
+    expect(pauseLabel({ engine: 'gpt' })).toBe('Limite do plano GPT: continua quando renovar');
+    expect([wait, null, 'Parada por você.', 'erro'].map(wasPaused)).toEqual([true, false, false, false]);
+  });
+  it('quem retoma recebe o que já foi feito, sem segredo, e o cuidado de não repetir', () => {
+    const note = pauseNote({ from: 'claude', steps: [{ label: 'Bash', detail: 'deploy --token=abcdef1234567890abcdef' }], partial: 'Parte 1 feita.' });
+    expect(note).toMatch(/no lugar dele/);
+    expect(note).toMatch(/não repita ação com efeito externo/);
+    expect(note).toMatch(/- Bash: deploy/);
+    expect(note).toMatch(/Parte 1 feita\./);
+    expect(note).not.toMatch(/abcdef1234567890/);
+    expect(pauseNote({})).not.toMatch(/não repita/);
   });
 });

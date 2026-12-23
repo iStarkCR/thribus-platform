@@ -51,7 +51,12 @@ import { runCodex, readCodexLimits, codexUnavailable, isGptModel } from './codex
 import { makeKeyLock } from './key-lock.mjs';
 import { makeSteering, userLine } from './steering.mjs';
 import { canMove, demandText, resumeNote, runningNote } from './to-team.mjs';
-import { claudeLimit, engineOfModel, limitMessage, makeLimitBook, swapModel, swapNote, whenLabel } from './engine-swap.mjs';
+import {
+  claudeLimit, engineMention, engineOfModel, limitMessage, makeLimitBook, offerClaude, pauseLabel, pauseNote, stripMention,
+  swapModel, swapNote, wasPaused, whenLabel,
+} from './engine-swap.mjs';
+import { imageLines, localizeImages, makeImageStore, withImages } from './chat-images.mjs';
+import { GPT_TOOL, makeGptRelay } from './gpt-relay.mjs';
 import { spawn, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, mkdirSync, writeFileSync, readdirSync, existsSync, rmSync } from 'node:fs';
@@ -528,6 +533,10 @@ async function downloadAttachments(attachments) {
   }
   return out;
 }
+const imageStore = makeImageStore({
+  dir: ATTACH_DIR,
+  upload: (path, bytes, contentType) => sb.storage.from('chat-attachments').upload(path, bytes, { contentType }),
+});
 function attachNote(files, gpt = false) {
   if (!files.length) return '';
   const lines = files.map((f) => {
@@ -689,9 +698,24 @@ const GPT_NOTE =
   '\n\nAMBIENTE (GPT) — vale acima do que foi dito antes sobre acesso e skills: nesta conversa você roda no ' +
   'GPT e alcança só a pasta de trabalho (ler e editar) e as ferramentas locais. Sem rede no shell, skills, ' +
   'banco, VPS ou outros projetos. O Claude trabalha na mesma pasta: não desfaça mudanças que você não fez. ' +
-  'Se o pedido depender do que você não alcança, faça a parte possível e diga em 1 frase o que falta e que ' +
-  'dá pra continuar no Claude, trocando o modelo no rodapé do chat. NUNCA invente resultado de sistema que ' +
-  'você não consultou. Imagem: gere com a sua ferramenta de imagem, salve na pasta de trabalho e informe o caminho.';
+  'Se o pedido depender do que você não alcança, faça a parte possível e escreva o que falta num bloco ```claude ' +
+  '(cerca numa linha sozinha, um pedido completo dentro): vira um botão que passa pro Claude, e só roda se o ' +
+  'Charles clicar. O que vai nesse bloco não leva ```confirm: seu ```confirm só serve pro que VOCÊ consegue executar. NUNCA invente resultado de sistema que você não consultou. Imagem: gere com a sua ferramenta ' +
+  'de imagem; ela aparece sozinha no fim da resposta. Não copie nem informe caminho, a não ser que ele peça o ' +
+  'arquivo na pasta.';
+
+// Complemento do GUARD quando o Claude pode chamar o GPT (gpt-relay.mjs).
+const GPT_HELP_NOTE =
+  '\n\nGPT À MÃO: a ferramenta mcp__gpt__pedir passa uma tarefa pro GPT, no plano ChatGPT do Charles, sem custo por ' +
+  'uso. Pra criar ou editar IMAGEM (post, banner, criativo, ilustração), use ela por padrão; Higgsfield só pra vídeo ' +
+  'ou se o Charles pedir. A imagem aparece sozinha no fim da sua resposta: não descreva nem cole o caminho. ' +
+  'Confira a imagem antes de entregar, se houver texto ou marca nela.';
+// Instruções do GPT quando quem pede é o Claude.
+const GPT_HELPER =
+  'Outro agente da Thribus Tech te passou uma tarefa e vai usar a sua resposta no trabalho dele. Entregue só o ' +
+  'resultado, direto, em PT-BR. Você só lê a pasta de trabalho; sem rede. O que não der pra fazer ou conferir, ' +
+  'diga em 1 frase, sem inventar. Imagem: gere com a sua ferramenta de imagem e encerre; ela é entregue sozinha, ' +
+  'então não copie, não descreva nem informe caminho.';
 
 let bukowiskiCmd = null;
 function bukowiskiPersona() {
@@ -722,7 +746,8 @@ function parseReplyContent(content) {
 }
 // Monta o corpo da mensagem já com o contexto da citação (se houver).
 function applyReplyContext(content) {
-  const { reply, body } = parseReplyContent(content);
+  const { reply, body: raw } = parseReplyContent(content);
+  const body = stripMention(raw) || raw;
   if (!reply) return body;
   const origem = reply.role === 'assistant' ? 'uma resposta SUA anterior' : 'uma mensagem anterior do Charles';
   return `[O Charles está respondendo a ${origem}: "${reply.text}"]\n\n${body}`;
@@ -801,7 +826,7 @@ function buildPrompt(agent, history, content, seed = null, memoryBlock = '') {
       // Mensagens do histórico podem carregar o marcador de reply — expande em
       // texto legível ("[respondendo a: …] corpo") em vez de vazar o marcador cru.
       const { reply, body } = parseReplyContent(m.content);
-      const c = reply ? `[resp. a: "${reply.text}"] ${body}` : body;
+      const c = localizeImages(reply ? `[resp. a: "${reply.text}"] ${body}` : body, ATTACH_DIR);
       return `${m.role === 'user' ? 'Charles' : agent.name}: ${c}`;
     })
     .join('\n');
@@ -813,7 +838,7 @@ function buildPrompt(agent, history, content, seed = null, memoryBlock = '') {
       : `Histórico recente da conversa:\n${transcript}\n\n`;
   }
   const mem = memoryBlock ? `${memoryBlock}\n\n` : '';
-  const task = `${mem}${ctx}Nova mensagem do Charles:\n${content}`;
+  const task = `${mem}${ctx}Nova mensagem do Charles:\n${localizeImages(content, ATTACH_DIR)}`;
 
   if (agent.id === BUKOWISKI_ID) {
     return bukowiskiPersona().replace('$ARGUMENTS', task);
@@ -830,7 +855,7 @@ function summarizeToolInput(input) {
   const f =
     input.command || input.file_path || input.path || input.pattern ||
     input.url || input.query || input.description || input.prompt ||
-    input.skill || input.title || '';
+    input.skill || input.title || input.tarefa || '';
   return String(f).replace(/\s+/g, ' ').slice(0, 160);
 }
 
@@ -908,10 +933,10 @@ function runClaude(prompt, opts = {}) {
     const steer = STEERING && opts.steer ? opts.steer : null; // stdin aberto pra mensagem no meio
     const args = [
       ...(steer ? ['-p', '--input-format', 'stream-json', '--replay-user-messages'] : ['-p', prompt]),
-      ...(opts.noGuard ? [] : ['--append-system-prompt', GUARD]),
+      ...(opts.noGuard ? [] : ['--append-system-prompt', opts.gptHelp ? GUARD + GPT_HELP_NOTE : GUARD]),
       ...(EXCLUDE_DYNAMIC ? ['--exclude-dynamic-system-prompt-sections'] : []),
       // soma aos MCPs do ~/.claude.json (sem --strict-mcp-config)
-      ...(opts.mcpConfig ? ['--mcp-config', opts.mcpConfig] : []),
+      ...(opts.mcpConfig?.length ? ['--mcp-config', ...[].concat(opts.mcpConfig)] : []),
       '--output-format', 'stream-json',
       '--verbose',
       '--include-partial-messages', // deltas de texto → streaming ao vivo no painel
@@ -1020,7 +1045,7 @@ function runClaude(prompt, opts = {}) {
             usedTools = true;
             if (!evt.parent_tool_use_id) run?.toolStart(b.id); // passo de subagente não abre brecha
             if (opts.onEvent) {
-              try { opts.onEvent({ kind: 'tool', toolUseId: b.id, label: b.name || 'tool', detail: summarizeToolInput(b.input), input: fullInput(b.input) }); }
+              try { opts.onEvent({ kind: 'tool', toolUseId: b.id, label: b.name === GPT_TOOL ? 'GPT' : b.name || 'tool', detail: summarizeToolInput(b.input), input: fullInput(b.input) }); }
               catch { /* nunca derruba o parse */ }
             }
           }
@@ -1105,27 +1130,81 @@ function runEngine(engine, prompt, opts) {
     return whenFree(opts.lockDir, 'shared', `o GPT está usando ${opts.lockDir}`, opts, () => runClaude(prompt, opts));
   }
   return whenFree(opts.lockDir, 'exclusive', `o Claude está usando ${opts.lockDir}`, opts, () =>
-    whenFree(GPT_KEY, 'exclusive', 'o GPT está respondendo outra conversa', opts, () =>
-      runCodex(prompt, {
-        ...opts,
-        timeoutMs: opts.timeoutMs || TIMEOUT_MS,
-        idleMs: opts.idleMs || IDLE_TIMEOUT_MS,
-        instructions: GUARD + GPT_NOTE,
-        readPaths: [ATTACH_DIR],
-        kill: killTree,
-        onSpawn: (child) => {
-          activeChildren.add(child);
-          child.on('exit', () => activeChildren.delete(child));
-          opts.onSpawn?.(child);
-        },
-      }).catch(async (e) => {
-        if (e.code === 'ELIMIT') {
-          planLimits.hit('gpt');
-          await saveGptLimits().catch(() => {}); // o erro não traz o horário de renovação; a leitura traz
-        }
-        throw e;
-      }).finally(() => { gptLimitsAt = 0; })));
+    runGpt(prompt, { ...opts, instructions: GUARD + GPT_NOTE }));
 }
+function runGpt(prompt, opts) {
+  return whenFree(GPT_KEY, 'exclusive', 'o GPT está ocupado', opts, () =>
+    runCodex(prompt, {
+      ...opts,
+      timeoutMs: opts.timeoutMs || TIMEOUT_MS,
+      idleMs: opts.idleMs || IDLE_TIMEOUT_MS,
+      readPaths: [ATTACH_DIR],
+      kill: killTree,
+      onSpawn: (child) => {
+        activeChildren.add(child);
+        child.on('exit', () => activeChildren.delete(child));
+        opts.onSpawn?.(child);
+      },
+    }).catch(async (e) => {
+      if (e.code === 'ELIMIT') {
+        planLimits.hit('gpt');
+        await saveGptLimits().catch(() => {}); // o erro não traz o horário de renovação; a leitura traz
+      }
+      throw e;
+    }).finally(() => { gptLimitsAt = 0; }));
+}
+
+// Claude pedindo ajuda ao GPT no meio do turno. Não pega o lock da pasta: quem pede já o tem
+// e o GPT aqui só lê.
+const GPT_HELP_MODEL = swapModel('sonnet');
+const GPT_HELP_MAX_MS = Math.round(IDLE_TIMEOUT_MS * 2 / 3); // o claude fica mudo esperando: acabar antes do teto dele
+const openRelay = (ctx) => gptRelay.open(ctx).catch((e) => { console.error('[gpt] ajuda ao Claude fora do ar:', e.message); return null; });
+const gptRelay = makeGptRelay({
+  async ask(ctx, { task, images }, signal) {
+    const out = planLimits.out(GPT_HELP_MODEL);
+    if (out) throw new Error(`O GPT está sem limite${out.resetsAt ? ` (volta ${whenLabel(out.resetsAt)})` : ''}. Siga sem ele e diga isso ao Charles.`);
+    let child = null;
+    let giveUp = null;
+    let stopped = false;
+    const stop = () => { stopped = true; giveUp?.(); if (child) killTree(child); };
+    signal.addEventListener('abort', stop);
+    const timer = setTimeout(stop, GPT_HELP_MAX_MS);
+    const call = randomUUID();
+    const saving = [];
+    let text = '';
+    let failure = null;
+    mkdirSync(GPT_DEFAULT_CWD, { recursive: true });
+    try {
+      const r = await runGpt(task, {
+        model: GPT_HELP_MODEL, effort: 'medium', instructions: GPT_HELPER, readOnly: true, cwd: ctx.dir || GPT_DEFAULT_CWD,
+        images: images.filter((f) => /\.(png|jpe?g|webp|gif)$/i.test(f) && existsSync(f)),
+        onEvent: (e) => ctx.onEvent({ ...e, toolUseId: `${call}:${e.toolUseId}`, fromBridge: true }),
+        onImage: (src) => saving.push(imageStore.save(src, ctx)),
+        onSpawn: (c) => { child = c; },
+        onWaiting: (g) => { giveUp = g; },
+        isCancelled: () => stopped,
+      });
+      text = r.text;
+      await recordUsage({
+        userId: ctx.userId, agentId: ctx.agentId, kind: ctx.kind, usage: r.usage,
+        routing: { model: GPT_HELP_MODEL, effort: 'medium', tier: null, reason: 'ajuda ao Claude' },
+      });
+    } catch (e) {
+      failure = stopped && !signal.aborted ? `não terminou em ${Math.round(GPT_HELP_MAX_MS / 60000)}min` : e.message;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', stop);
+    }
+    const ready = await Promise.all(saving);
+    ready.forEach((i) => ctx.onImage(i));
+    console.log(`[gpt] ajuda ao Claude: ${ready.length} imagem(ns)${failure ? ` · ${failure}` : ''}`);
+    if (failure && !ready.length) throw new Error(`O GPT não entregou: ${failure}`);
+    return [
+      text || (failure ? `O GPT parou antes do fim (${failure}), mas a imagem ficou pronta.` : ''),
+      ...ready.map((i) => `Imagem pronta em ${i.local}\nVai sozinha no fim da sua resposta. Pra escolher o lugar, ou só uma entre várias, escreva esta linha sozinha:\n${i.line}`),
+    ].filter(Boolean).join('\n\n');
+  },
+});
 
 // GPT só no chat digitado no painel e só pra quem é dono da conta. Conversa espelhada
 // (WhatsApp/Telegram/Claude Code) divide a sessão do Claude com outro processo, que não
@@ -1140,14 +1219,23 @@ async function gptBlocked(msg, sess) {
 
 // Modelo sem limite e o outro motor pode atender? → quem assume. `tried` = motores que já
 // falharam por limite nesta mensagem.
-async function swapFor(msg, sess, model, effort, tried = []) {
+async function pickSwap(model, effort, tried, gptOk) {
   const from = engineOfModel(model);
   const out = planLimits.out(model);
-  if (!ENGINE_SWAP || !sess || (!out && !tried.includes(from))) return null;
+  if (!ENGINE_SWAP || (!out && !tried.includes(from))) return null;
   const to = swapModel(model);
   if (!to || tried.includes(engineOfModel(to)) || planLimits.out(to)) return null;
-  if (isGptModel(to) && (codexUnavailable() || await gptBlocked(msg, sess))) return null;
+  if (isGptModel(to) && (codexUnavailable() || !(await gptOk()))) return null;
   return { from, model: to, effort: effortApplies(model) ? effort : 'medium', resetsAt: out?.resetsAt ?? null };
+}
+const swapFor = async (msg, sess, model, effort, tried = []) =>
+  (sess ? pickSwap(model, effort, tried, async () => !(await gptBlocked(msg, sess))) : null);
+
+function announceSwap(swap, onEvent) {
+  const id = `swap-${randomUUID()}`;
+  const why = `${swap.from === 'gpt' ? 'GPT' : 'Claude'} sem limite${swap.resetsAt ? `, volta ${whenLabel(swap.resetsAt)}` : ''} → ${swap.from === 'gpt' ? 'Claude' : 'GPT'} assume`;
+  onEvent({ kind: 'tool', toolUseId: id, label: 'Troca', detail: why, input: why, fromBridge: true });
+  onEvent({ kind: 'tool_result', toolUseId: id, result: swap.model });
 }
 
 // Conversa com os dois motores: cada um tem a própria sessão e só viu os próprios
@@ -1169,7 +1257,7 @@ async function otherEngineTurns(msg, engine, agent) {
   }
   if (!gap.some((m) => m.role === 'assistant')) return '';
   const lines = gap.reverse().map((m) => {
-    const body = parseReplyContent(m.content).body.replace(/<!--[\s\S]*?-->/g, '').trim();
+    const body = localizeImages(parseReplyContent(m.content).body.replace(/<!--[\s\S]*?-->/g, '').trim(), ATTACH_DIR);
     return `${m.role === 'user' ? 'Charles' : agent.name}: ${body.length > HANDOFF_MSG_CHARS ? `${body.slice(0, HANDOFF_MSG_CHARS)}…` : body}`;
   });
   return `[Enquanto isso, nesta conversa, com o ${engine === 'gpt' ? 'Claude' : 'GPT'} no seu lugar (siga daqui, sem refazer):\n${lines.join('\n')}]\n\n`;
@@ -1183,6 +1271,7 @@ const steering = makeSteering({
     ]);
     // Trocou o modelo da conversa depois que a tarefa começou: quer a resposta no novo.
     if (cur?.status !== 'processing' || (sess?.model_override ?? null) !== model) return null;
+    if (engineMention(parseReplyContent(msg.content).body) === 'gpt') return null;
     const files = await downloadAttachments(msg.attachments);
     return (
       '[O Charles mandou isto ENQUANTO você trabalha. Se muda, corrige ou interrompe a tarefa, ajuste o rumo agora; ' +
@@ -1251,7 +1340,7 @@ async function takeDemandCallbacks(sessionId) {
       .limit(5);
     if (!data?.length) return none;
     const items = data.map((r) => {
-      const c = r.content.replace(/<!--[\s\S]*?-->/g, '');
+      const c = localizeImages(r.content.replace(/<!--[\s\S]*?-->/g, ''), ATTACH_DIR);
       return `- ${c.length > CALLBACK_CTX_CHARS ? `${c.slice(0, CALLBACK_CTX_CHARS)}… (completo no card da demanda)` : c}`;
     }).join('\n\n');
     return {
@@ -1329,6 +1418,14 @@ async function processMessageInner(msg, startedAt, carry = null) {
     routing = { model: runModel, effort: effortApplies(runModel) ? runEffort : null, tier: rt.tier, reason: rt.reason };
     console.log(`[router] ${runModel}${routing.effort ? ' · ' + routing.effort : ''} (${rt.tier} — ${rt.reason})${sticky ? ` · sticky=${sticky}` : ''}`);
   }
+  const mention = msg.is_voice ? null : engineMention(parseReplyContent(msg.content).body);
+  const viaMention = Boolean(mention) && mention !== engineOfModel(runModel) && Boolean(swapModel(runModel));
+  if (viaMention) {
+    if (!effortApplies(runModel)) runEffort = 'medium';
+    runModel = swapModel(runModel);
+    routing = { model: runModel, effort: effortApplies(runModel) ? runEffort : null, tier: null, reason: `pedido na mensagem (@${mention})` };
+    console.log(`[router] ${runModel} (@${mention} na mensagem)`);
+  }
   if (!msg.is_voice && isGptModel(runModel)) {
     const blocked = await gptBlocked(msg, sess);
     if (blocked) throw new Error(blocked);
@@ -1402,7 +1499,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
     files.push(...own);
     steeredCtx += `\n\n[O Charles mandou isto DURANTE a tarefa, atenda junto:]\n${applyReplyContext(m.content)}${attachNote(own, gpt)}`;
   }
-  const content = recoveredNote + swapped + callbacks.ctx + voiceContext + applyReplyContext(msg.content) + mainAttach + steeredCtx + voiceNote;
+  const content = localizeImages(recoveredNote + swapped + callbacks.ctx + voiceContext + applyReplyContext(msg.content) + mainAttach + steeredCtx + voiceNote, ATTACH_DIR);
   // Só na retomada: sessão nova já nasce com o histórico recente dos dois.
   const handoff = resumeId && !msg.is_voice && sess?.codex_thread_id ? await otherEngineTurns(msg, engine, agent) : '';
   // Memória por mensagem: fatos ligados AO QUE FOI PERGUNTADO, fora os que esta sessão
@@ -1423,12 +1520,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
     if (!e.fromBridge) steps.push({ label: e.label, detail: e.detail });
     recordRunEvent({ userId: msg.user_id, scope: owner.scope, refId: owner.refId, seq: evSeq++, label: e.label, detail: e.detail, input: e.input, toolUseId: e.toolUseId });
   };
-  if (swap) {
-    const id = `swap-${randomUUID()}`;
-    const why = `${swap.from === 'gpt' ? 'GPT' : 'Claude'} sem limite${swap.resetsAt ? `, volta ${whenLabel(swap.resetsAt)}` : ''} → ${gpt ? 'GPT' : 'Claude'} assume`;
-    onEvent({ kind: 'tool', toolUseId: id, label: 'Troca', detail: why, input: why, fromBridge: true });
-    onEvent({ kind: 'tool_result', toolUseId: id, result: runModel });
-  }
+  if (swap) announceSwap(swap, onEvent);
   // Modo voz → modelo leve/rápido (conversa falada). A execução normal (texto/
   // painel/demandas) é decidida POR sessão: override da sessão vence; sem
   // override, o roteador automático (route()) escolhe por mensagem. O
@@ -1441,12 +1533,20 @@ async function processMessageInner(msg, startedAt, carry = null) {
     cwd = GPT_DEFAULT_CWD;
   }
 
+  const images = carry?.images ?? []; // geradas nesta mensagem, por qualquer um dos dois
+  const saving = [];
+  const imageDest = { userId: msg.user_id, folder: msg.session_id };
+  let relay = !gpt && !msg.is_voice && sess && !codexUnavailable() && !(await gptBlocked(msg, sess))
+    ? await openRelay({ ...imageDest, agentId: msg.agent_id, kind: 'chat', dir: lockDir, onEvent, onImage: (i) => images.push(i) })
+    : null;
   const opts = {
     model: runModel, effort: runEffort, ...voice, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent, cwd, lockDir,
-    mcpConfig: freefallMcpConfig(msg.agent_id, msg.user_id),
+    mcpConfig: [freefallMcpConfig(msg.agent_id, msg.user_id), relay?.mcpConfig].filter(Boolean),
+    gptHelp: Boolean(relay),
+    onImage: (src) => saving.push(imageStore.save(src, imageDest).then((i) => images.push(i))),
     images: gpt ? files.filter((f) => /^image\//.test(f.mime)).map((f) => f.local) : undefined,
   };
-  if (!gpt && !msg.is_voice && msg.session_id) {
+  if (!gpt && !msg.is_voice && msg.session_id && !viaMention) {
     opts.steer = { sessionId: msg.session_id, msgId: msg.id, model: sess?.model_override ?? null, onRead: (m) => steered.push(m) };
   }
   // Grava o id da sessão do claude ASSIM QUE ela nasce (não só no fim): se a ponte
@@ -1479,7 +1579,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
   let writing = null; // uma gravação por vez: duas juntas no 1º trecho criavam a resposta em dobro
   const meta = {
     reply_to: msg.id,
-    ...(gpt || swap ? { engine, model: runModel } : {}),
+    ...(gpt || swap || viaMention ? { engine, model: runModel } : {}),
     ...(swap ? { swap: { from: swap.from, model: runModel, effort: routing.effort, until: swap.resetsAt ? new Date(swap.resetsAt).toISOString() : null } } : {}),
   };
   async function saveReply(text, done) {
@@ -1543,7 +1643,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
     if (resumeId) {
       // retoma a sessão: manda SÓ a mensagem nova (persona/histórico já estão lá)
       try {
-        const note = moved?.status === 'doing' ? runningNote(moved.title) : '';
+        const note = ['doing', 'todo'].includes(moved?.status) ? runningNote(moved.title) : '';
         r = await untilMoved(runEngine(engine, withMem(turnMem, note + delegate.text + handoff + content), { ...opts, resumeSessionId: resumeId }));
         if (delegate.band) {
           delegateBand.set(msg.session_id, { claudeId: r.sessionId || resumeId, band: delegate.band });
@@ -1673,6 +1773,10 @@ async function processMessageInner(msg, startedAt, carry = null) {
       reply = clean || 'Guardado na memória.';
     }
 
+    await Promise.all(saving);
+    if (gpt) reply = offerClaude(reply, { claudeOut: Boolean(planLimits.out(swapModel(runModel))) });
+    reply = withImages(reply || '', images);
+
     if (!reply && !asstId) throw new Error(`resposta vazia do ${gpt ? 'GPT' : 'claude'}`);
 
     // Finaliza: insere (se nunca streamou) ou consolida o conteúdo com o texto
@@ -1710,15 +1814,18 @@ async function processMessageInner(msg, startedAt, carry = null) {
       await finishMove({ msg, agent, startedAt, d: e.d, meta: { ...e.meta, moved_session: liveSession }, asstId, owner, cap: opts.cap });
       await markCallbacksConsumed(callbacks.rows);
       inflight.demand.add(e.d.id);
-      runMovedDemand(e.d, agent, e.running, { startedAt, ctl, routing }).finally(() => inflight.demand.delete(e.d.id));
+      const kept = relay;
+      relay = null; // o claude segue vivo e ainda pode chamar o GPT: quem fecha é a demanda
+      runMovedDemand(e.d, agent, e.running, { startedAt, ctl, routing, images }).finally(() => { kept?.close(); inflight.demand.delete(e.d.id); });
       return;
     }
+    await Promise.all(saving);
     if (e.code === 'ELIMIT' && !ctl.cancelled) {
       const tried = [...(carry?.tried ?? []), engine];
       if (await swapFor(msg, sess, wanted.model, wanted.effort, tried)) {
         clearInterval(pollCancel);
         try {
-          return await processMessageInner(msg, startedAt, { tried, steps, steered, partial: e.partial, asstId, evSeq });
+          return await processMessageInner(msg, startedAt, { tried, steps, steered, images, partial: localizeImages(withImages(e.partial || '', images), ATTACH_DIR), asstId, evSeq });
         } finally {
           // Parado ou caiu antes de retomar a escrita: não deixa o texto parcial preso.
           if (asstId) await sb.from('collaborator_messages').update({ status: 'done' }).eq('id', asstId).eq('status', 'processing');
@@ -1730,7 +1837,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
     // Timeout: não some em silêncio. Mantém o que já foi escrito e diz o que houve
     // + como seguir (reenviar ou mandar pro quadro, que roda sem teto de chat).
     if (e.code === 'ETIMEOUT' && !ctl.cancelled) {
-      const partial = (e.partial || '').trim();
+      const partial = withImages((e.partial || '').trim(), images);
       const note =
         `\n\n---\n⏱️ _Execução interrompida: ${e.message}. ` +
         (partial ? 'O que foi feito até aqui está acima. ' : '') +
@@ -1751,6 +1858,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
     throw e;
   } finally {
     clearInterval(pollCancel);
+    relay?.close();
   }
 }
 
@@ -2025,7 +2133,8 @@ async function notifyDemandCallback(d, status, text) {
   const icon = status === 'done' ? '✅' : '⚠️';
   const head = status === 'done' ? 'Demanda concluída' : 'Demanda falhou';
   const { text: shown, cut } = clampCallbackBody(String(text || '').trim(), CALLBACK_MAX_CHARS);
-  const content = `${icon} **${head}:** ${d.title}\n\n${shown}${cut ? '\n\n_(resposta completa no quadro de demandas)_' : ''}`;
+  const lost = cut ? imageLines(text).filter((l) => !shown.includes(l)) : [];
+  const content = `${icon} **${head}:** ${d.title}\n\n${shown}${cut ? '\n\n_(resposta completa no quadro de demandas)_' : ''}${lost.map((l) => `\n\n${l}`).join('')}`;
   return runOnLane(`chat:${sessionId}`, async () => {
     const { data: sess } = await sb.from('chat_sessions').select('agent_id').eq('id', sessionId).maybeSingle();
     if (!sess) { // conversa apagada — nada a entregar
@@ -2088,13 +2197,14 @@ async function finishMove({ msg, startedAt, d, meta, asstId, owner, cap }) {
   console.log(`[pro time] msg ${msg.id} segue como demanda ${d.id}, sem parar`);
 }
 
-async function runMovedDemand(d, agent, running, { startedAt, ctl, routing }) {
+async function runMovedDemand(d, agent, running, { startedAt, ctl, routing, images }) {
   const stop = watchDemandStop(d.id, ctl);
   try {
     const r = await running;
     await recordUsage({ userId: d.user_id, agentId: d.agent_id, kind: 'demand', refId: d.id, usage: r.usage, routing });
-    await finishDemand(d, agent, r, { startedAt, teamIds: lastTeamIds });
+    await finishDemand(d, agent, { ...r, text: withImages(r.text || '', images) }, { startedAt, teamIds: lastTeamIds });
   } catch (e) {
+    e.partial = withImages(e.partial || '', images);
     await failDemand(d, ctl.stopped ? Object.assign(e, { code: 'ESTOP' }) : e).catch((x) => console.error('[pro time]', x.message));
   } finally {
     clearInterval(stop);
@@ -2124,7 +2234,12 @@ async function processDemand(d, teamIds = new Set()) {
 
 async function processDemandInner(d, teamIds) {
   const startedAt = Date.now();
-  await sb.from('team_demands').update({ status: 'doing', started_at: new Date(startedAt).toISOString() }).eq('id', d.id);
+  const plan = demandPlan(d);
+  const swap = await demandSwap(d);
+  if (!swap && planLimits.out(plan.model)) { await pauseDemand(d); return; }
+  // Parou no limite e voltou: mantém o início, que delimita os passos já feitos.
+  const paused = wasPaused(d.error);
+  await sb.from('team_demands').update({ status: 'doing', started_at: (paused && d.started_at) || new Date(startedAt).toISOString() }).eq('id', d.id);
 
   const { data: agent } = await sb
     .from('agents')
@@ -2186,7 +2301,11 @@ async function processDemandInner(d, teamIds) {
     if (e.kind === 'tool_result') { recordRunEventResult(d.id, e.toolUseId, e.result); return; }
     recordRunEvent({ userId: d.user_id, scope: 'demand', refId: d.id, seq: evSeq++, label: e.label, detail: e.detail, input: e.input, toolUseId: e.toolUseId });
   };
-  const runOpts = demandRunOpts(d, onEvent, await demandCwd(d));
+  const limitNote = paused || swap
+    ? pauseNote({ from: swap?.from, steps: paused ? await demandSteps(d) : [], partial: paused ? localizeImages(d.result, ATTACH_DIR) : '' })
+    : '';
+  if (swap) announceSwap(swap, onEvent);
+  const runOpts = demandRunOpts(d, onEvent, await demandCwd(d), swap ?? plan);
   const ctl = { child: null, stopped: false };
   runOpts.onSpawn = (c) => { ctl.child = c; };
   runOpts.isCancelled = () => ctl.stopped;
@@ -2195,10 +2314,10 @@ async function processDemandInner(d, teamIds) {
   let r = null;
   try {
     // Veio do chat já rodando e foi interrompida: retoma a sessão dela em vez de recomeçar.
-    const resumeSessionId = await movedSessionOf(d);
+    const resumeSessionId = isGptModel(runOpts.model) ? null : await movedSessionOf(d);
     if (resumeSessionId) {
       try {
-        r = await runEngine('claude', `${resumeNote(d.title)}\n\nPedido original:\n${d.title}`, { ...runOpts, resumeSessionId, cwd: await cwdForSession(d.agent_id, d.working_dir) });
+        r = await runDemandEngine(d, `${resumeNote(d.title)}\n\n${limitNote}Pedido original:\n${d.title}`, { ...runOpts, resumeSessionId, cwd: await cwdForSession(d.agent_id, d.working_dir) });
       } catch (e) {
         if (ctl.stopped || e.code === 'ETIMEOUT' || e.code === 'ELIMIT') throw e;
         console.error(`[demanda] retomada falhou, recomeçando do zero: ${e.message}`);
@@ -2206,7 +2325,7 @@ async function processDemandInner(d, teamIds) {
     }
     if (!r) {
       const mem = await demandMemory(agent.id, `${d.title}\n${d.description || ''}`);
-      r = await runEngine('claude', buildPrompt(agent, [], task, null, mem), runOpts);
+      r = await runDemandEngine(d, buildPrompt(agent, [], limitNote + task, null, mem), runOpts);
     }
   } catch (e) {
     throw ctl.stopped ? Object.assign(e, { code: 'ESTOP' }) : e;
@@ -2216,7 +2335,7 @@ async function processDemandInner(d, teamIds) {
   // Persiste o custo no ledger ASSIM QUE o run volta — antes de qualquer throw/
   // decomposição. Se algo abaixo falhar e a demanda cair no auto-retry, o gasto já
   // está em cortex_usage (recordUsage tem try/catch interno, não muda o fluxo).
-  await recordUsage({ userId: d.user_id, agentId: d.agent_id, kind: 'demand', refId: d.id, usage: r.usage, routing: demandRouting(d, runOpts) });
+  await recordUsage({ userId: d.user_id, agentId: d.agent_id, kind: 'demand', refId: d.id, usage: r.usage, routing: demandRouting(d, runOpts, swap) });
   await finishDemand(d, agent, r, { startedAt, teamIds });
 }
 
@@ -2274,9 +2393,11 @@ async function finishDemand(d, agent, r, { startedAt, teamIds }) {
 // esforço e teto próprios; sem nada, segue o Cortex Brain global.
 const DEMAND_MODELS = new Set(['opus', 'sonnet', 'haiku', 'fable', 'claude-opus-5']);
 const DEMAND_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
-function demandRunOpts(d, onEvent, cwd) {
-  const model = d.model && DEMAND_MODELS.has(d.model) ? d.model : BRAIN.model;
-  const effort = d.effort && DEMAND_EFFORTS.has(d.effort) ? d.effort : BRAIN.effort;
+function demandPlan(d) {
+  const ok = DEMAND_MODELS.has(d.model) || (isGptModel(d.model) && GPT_OWNER_IDS.has(d.user_id));
+  return { model: d.model && ok ? d.model : BRAIN.model, effort: DEMAND_EFFORTS.has(d.effort) ? d.effort : BRAIN.effort };
+}
+function demandRunOpts(d, onEvent, cwd, { model, effort } = demandPlan(d)) {
   const timeoutMs = Number(d.max_minutes) > 0 ? Number(d.max_minutes) * 60_000 : DEMAND_TIMEOUT_MS;
   return {
     timeoutMs, model, effort, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent, cwd, lockDir: cwd,
@@ -2285,9 +2406,73 @@ function demandRunOpts(d, onEvent, cwd) {
 }
 // Demanda com modelo/esforço próprios grava o que REALMENTE rodou no cortex_usage
 // (sem isso aparecia o modelo global). Sem override → null (comportamento antigo).
-function demandRouting(d, runOpts) {
-  if (!d.model && !d.effort) return null;
-  return { model: runOpts.model, effort: effortApplies(runOpts.model) ? runOpts.effort : null, tier: null, reason: 'config da demanda' };
+function demandRouting(d, runOpts, swap = null) {
+  if (!d.model && !d.effort && !isGptModel(runOpts.model)) return null;
+  return {
+    model: runOpts.model, effort: effortApplies(runOpts.model) ? runOpts.effort : null, tier: null,
+    reason: swap ? `troca: limite do ${swap.from === 'gpt' ? 'GPT' : 'Claude'}` : 'config da demanda',
+  };
+}
+
+// ── Os dois motores na demanda ───────────────────────────────────────────────
+const ROUTINE_TAG = 'rotina'; // rotina fica no Claude: no limite, espera
+const demandGptOk = (d) => GPT_OWNER_IDS.has(d.user_id) && !d.tags?.includes(ROUTINE_TAG);
+const demandSwap = (d, { model, effort } = demandPlan(d)) => pickSwap(model, effort, [], async () => demandGptOk(d));
+
+/** Roda no motor do modelo escolhido e devolve o texto já com as imagens geradas. */
+async function runDemandEngine(d, prompt, opts) {
+  const gpt = isGptModel(opts.model);
+  const images = [];
+  const saving = [];
+  const dest = { userId: d.user_id, folder: `demanda-${d.id}` };
+  const relay = !gpt && demandGptOk(d) && !codexUnavailable()
+    ? await openRelay({ ...dest, agentId: d.agent_id, kind: 'demand', dir: opts.lockDir, onEvent: opts.onEvent, onImage: (i) => images.push(i) })
+    : null;
+  if (gpt) mkdirSync(GPT_DEFAULT_CWD, { recursive: true });
+  try {
+    const r = await runEngine(gpt ? 'gpt' : 'claude', prompt, {
+      ...opts,
+      cwd: opts.cwd || (gpt ? GPT_DEFAULT_CWD : undefined),
+      mcpConfig: [opts.mcpConfig, relay?.mcpConfig].filter(Boolean),
+      gptHelp: Boolean(relay),
+      onImage: (src) => saving.push(imageStore.save(src, dest).then((i) => images.push(i))),
+    });
+    await Promise.all(saving);
+    const text = gpt ? offerClaude(r.text, { claudeOut: Boolean(planLimits.out(swapModel(opts.model))) }) : r.text;
+    return { ...r, text: withImages(text || '', images) };
+  } catch (e) {
+    await Promise.all(saving);
+    e.partial = withImages(e.partial || '', images);
+    throw e;
+  } finally {
+    relay?.close();
+  }
+}
+
+/** O que esta demanda já executou desde que começou (os avisos da ponte não contam). */
+async function demandSteps(d) {
+  let q = sb.from('run_events').select('label,detail').eq('ref_id', d.id).not('label', 'in', '("Troca","Na fila")');
+  if (d.started_at) q = q.gte('created_at', d.started_at);
+  const { data } = await q.order('seq', { ascending: true });
+  return data ?? [];
+}
+
+// Plano sem limite: em vez de falhar, volta pra fila. Já, se o outro motor assume; senão no
+// horário em que o primeiro dos dois renova.
+const PAUSE_RETRY_MS = 600_000; // renovação sem horário conhecido
+async function pauseDemand(d, partial = '') {
+  const { model } = demandPlan(d);
+  const takeover = Boolean(await demandSwap(d));
+  const other = demandGptOk(d) || isGptModel(model) ? swapModel(model) : null;
+  const resets = [model, other].filter(Boolean).map((m) => planLimits.out(m)).filter(Boolean).map((o) => o.resetsAt);
+  const resetsAt = resets.length && resets.every(Boolean) ? Math.min(...resets) : null;
+  const error = pauseLabel({ engine: engineOfModel(model), takeover, resetsAt });
+  await sb.from('team_demands').update({
+    status: 'todo', error, ...(partial ? { result: partial } : {}),
+    ...(d.started_at ? { started_at: d.started_at } : {}), // a retomada zera; sem ele se perde de onde contar os passos
+    scheduled_at: new Date(takeover ? Date.now() : resetsAt ? resetsAt + 60_000 : Date.now() + PAUSE_RETRY_MS).toISOString(),
+  }).eq('id', d.id).eq('status', 'doing'); // parada pelo usuário nesse meio-tempo continua parada
+  console.log(`[limite] demanda ${d.id}: ${error}`);
 }
 // Pasta da demanda: só se foi escolhida e está na allowlist (senão cwd neutro, como antes).
 async function demandCwd(d) {
@@ -2464,6 +2649,7 @@ async function flagDependencyCycles(blocked) {
 async function failDemand(d, e) {
   if (shuttingDown) return; // o shutdown re-enfileira; não é falha da demanda
   if (e.code === 'ESTOP') { console.log(`[parada] demanda ${d.id} parada pelo usuário`); return; } // o painel já fechou o card
+  if (e.code === 'ELIMIT') { await pauseDemand(d, e.partial); return; }
   console.error(`[erro] demanda ${d.id}:`, e.message);
   // Timeout NÃO re-tenta: re-executar do zero dobrava o teto (tempo/custo) e
   // repetia ações externas. Guarda o que foi feito até ali e marca erro.
@@ -2536,7 +2722,7 @@ async function tickDemands(teamIds) {
 // ─── Respostas no thread da demanda (conversa dentro do MESMO card) ─────────
 // O Charles responde dentro da demanda (demand_messages 'pending'); aqui o
 // agente continua a tarefa com o fio inteiro de contexto, sem criar card novo.
-async function processDemandReply(m) {
+async function processDemandReply(m, carry = null) {
   const { data: d } = await sb.from('team_demands').select('*').eq('id', m.demand_id).single();
   if (!d) throw new Error(`demanda ${m.demand_id} não encontrada`);
 
@@ -2546,6 +2732,19 @@ async function processDemandReply(m) {
     .eq('id', d.agent_id)
     .single();
   if (!agent) throw new Error(`agente ${d.agent_id} não encontrado`);
+
+  const wanted = demandPlan(d);
+  const mention = engineMention(m.content);
+  if (mention && mention !== engineOfModel(wanted.model) && swapModel(wanted.model)) {
+    if (mention === 'gpt' && !demandGptOk(d)) throw new Error('O GPT está liberado só pro dono da conta ChatGPT.');
+    wanted.model = swapModel(wanted.model);
+  }
+  const swap = await demandSwap(d, wanted);
+  const out = planLimits.out(wanted.model);
+  if (out && !swap) {
+    const other = demandGptOk(d) && swapModel(wanted.model);
+    throw new Error(limitMessage(engineOfModel(wanted.model), out, other && planLimits.out(other)));
+  }
 
   const replyStartedAt = Date.now();
   await sb.from('demand_messages').update({ started_at: new Date(replyStartedAt).toISOString() }).eq('id', m.id);
@@ -2565,19 +2764,29 @@ async function processDemandReply(m) {
   for (const msg of prior ?? []) {
     thread += `\n\n${msg.role === 'user' ? 'Charles' : 'Você'}: ${msg.content}`;
   }
-  thread += `\n\nCharles agora responde:\n${m.content}`;
+  thread += `\n\nCharles agora responde:\n${stripMention(m.content) || m.content}`;
   thread +=
     `\n\nContinue a tarefa a partir dessa resposta. Execute de ponta a ponta e devolva um resumo ` +
     `curto do que foi feito; se precisar de mais alguma decisão do Charles, diga claramente o que falta.`;
+  if (swap) thread = swapNote({ ...swap, steps: carry?.steps, partial: carry?.partial }) + thread;
 
   let evSeq = await nextStepSeq(d.id);
+  const steps = carry?.steps ?? [];
   const onEvent = (e) => {
     if (e.kind === 'tool_result') { recordRunEventResult(d.id, e.toolUseId, e.result); return; }
+    if (!e.fromBridge) steps.push({ label: e.label, detail: e.detail });
     recordRunEvent({ userId: d.user_id, scope: 'demand', refId: d.id, seq: evSeq++, label: e.label, detail: e.detail, input: e.input, toolUseId: e.toolUseId });
   };
-  const runOpts = demandRunOpts(d, onEvent, await demandCwd(d));
+  if (swap) announceSwap(swap, onEvent);
+  const runOpts = demandRunOpts(d, onEvent, await demandCwd(d), swap ?? wanted);
   const mem = await demandMemory(agent.id, `${d.title}\n${m.content}`);
-  const r = await runEngine('claude', buildPrompt(agent, [], thread, null, mem), runOpts);
+  let r;
+  try {
+    r = await runDemandEngine(d, buildPrompt(agent, [], thread, null, mem), runOpts);
+  } catch (e) {
+    if (e.code === 'ELIMIT' && !carry) return processDemandReply(m, { steps, partial: localizeImages(e.partial, ATTACH_DIR) });
+    throw e;
+  }
   let result = r.text;
   if (!result) throw new Error('resposta vazia do claude');
   if (/```remember/i.test(result)) {
@@ -2600,7 +2809,7 @@ async function processDemandReply(m) {
     cost_usd: (Number(d.cost_usd) || 0) + (r.usage?.costUsd ?? 0),
     total_tokens: (Number(d.total_tokens) || 0) + (r.usage?.totalTokens ?? 0),
   }).eq('id', d.id);
-  await recordUsage({ userId: d.user_id, agentId: d.agent_id, kind: 'demand', refId: d.id, usage: r.usage, routing: demandRouting(d, runOpts) });
+  await recordUsage({ userId: d.user_id, agentId: d.agent_id, kind: 'demand', refId: d.id, usage: r.usage, routing: demandRouting(d, runOpts, swap) });
   notifyDemandCallback(d, 'done', result);
   console.log(
     `[ok] ${agent.name} respondeu no thread "${d.title.slice(0, 40)}" (${result.length} chars` +
@@ -2680,7 +2889,7 @@ async function tickRoutines(teamIds) {
       await sb.from('team_demands').insert({
         user_id: rt.user_id, agent_id: rt.agent_id,
         title: rt.title, description: rt.description, project: rt.project,
-        status: 'todo', priority: 3, scheduled_at: nowIso,
+        status: 'todo', priority: 3, scheduled_at: nowIso, tags: [ROUTINE_TAG],
       });
       const next = computeNextRun(rt.schedule_kind, rt.run_time, rt.weekday, rt.day_of_month);
       await sb.from('team_routines').update({ last_run_at: nowIso, next_run_at: next }).eq('id', rt.id);

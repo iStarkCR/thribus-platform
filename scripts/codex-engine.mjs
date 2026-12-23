@@ -51,7 +51,7 @@ export function codexEnv(base = process.env) {
   return env;
 }
 
-export function permissionConfig(readPaths = []) {
+export function permissionConfig(readPaths = [], readOnly = false) {
   const filesystem = {
     ':minimal': 'read',
     '/opt/homebrew': 'read',
@@ -60,7 +60,7 @@ export function permissionConfig(readPaths = []) {
     [TMP_DIR]: 'write',
     glob_scan_max_depth: 6,
     ':workspace_roots': {
-      '.': 'write',
+      '.': readOnly ? 'read' : 'write',
       '**/.env': 'deny',
       '**/.env.*': 'deny',
       '**/*.pem': 'deny',
@@ -103,7 +103,7 @@ export function toolStep(item) {
     case 'imageView':
       return { label: 'Read', detail: oneLine(item.path), input: clip(item.path, 4000) };
     case 'imageGeneration':
-      return { label: 'Imagem', detail: oneLine(item.revisedPrompt), input: clip(item.revisedPrompt, 4000) };
+      return { label: 'Imagem', detail: 'gerando com o GPT', input: clip(item.revisedPrompt, 4000) }; // o prompt só chega no fim
     case 'mcpToolCall':
       return { label: `mcp__${item.server}__${item.tool}`, detail: '', input: clip(JSON.stringify(item.arguments ?? {}, null, 2), 4000) };
     case 'collabAgentToolCall':
@@ -115,7 +115,7 @@ export function toolStep(item) {
 
 function toolResult(item) {
   if (item.type === 'commandExecution') return clip(item.aggregatedOutput || (item.exitCode ? `saiu com código ${item.exitCode}` : ''), 4000);
-  if (item.type === 'imageGeneration') return item.savedPath || item.failure?.message || '';
+  if (item.type === 'imageGeneration') return clip(item.failure?.message || item.revisedPrompt || item.savedPath, 4000);
   if (item.type === 'mcpToolCall') return clip(item.error?.message || JSON.stringify(item.result?.content ?? ''), 4000);
   return item.status ? String(item.status) : '';
 }
@@ -123,7 +123,7 @@ function toolResult(item) {
 const num = (v) => Number(v) || 0;
 
 /** Acumula os eventos de UM turno. Puro (sem processo) pra ser testável. */
-export function createTurn({ onText, onEvent } = {}) {
+export function createTurn({ onText, onEvent, onImage } = {}) {
   const safe = (fn, arg) => { try { fn?.(arg); } catch { /* callback nunca derruba o parse */ } };
   let started = false;
   let streamed = '';
@@ -168,6 +168,7 @@ export function createTurn({ onText, onEvent } = {}) {
           if (p.item.phase === 'final_answer') finalText = p.item.text || finalText;
         } else if (step(p.item)) {
           safe(onEvent, { kind: 'tool_result', toolUseId: p.item.id, result: toolResult(p.item) });
+          if (p.item.type === 'imageGeneration' && p.item.savedPath) safe(onImage, p.item.savedPath);
         }
       }
     },
@@ -282,7 +283,7 @@ function openServer({ cwd, onNotify, onActivity }) {
 
 /**
  * Roda um turno. opts: { model, effort, cwd, resumeSessionId, instructions, images,
- * readPaths, timeoutMs, idleMs, onText, onEvent, onSession, onSpawn, kill }.
+ * readPaths, readOnly, timeoutMs, idleMs, onText, onEvent, onImage, onSession, onSpawn, kill }.
  */
 export async function runCodex(prompt, opts = {}) {
   const why = codexUnavailable();
@@ -332,7 +333,7 @@ export async function runCodex(prompt, opts = {}) {
       approvalPolicy: 'never',
       developerInstructions: opts.instructions,
       // A imagem gerada nasce no CODEX_HOME; sem leitura ali o GPT não a copia pra pasta.
-      config: permissionConfig([join(codexHome(), 'generated_images'), ...(opts.readPaths || [])]),
+      config: permissionConfig([join(codexHome(), 'generated_images'), ...(opts.readPaths || [])], opts.readOnly),
     };
     // Na retomada o uso acumulado da thread chega ANTES da resposta do resume.
     if (opts.resumeSessionId) threadId = opts.resumeSessionId;
