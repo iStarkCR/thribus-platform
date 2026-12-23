@@ -1712,6 +1712,9 @@ const COMPACT_PROMPT =
   'no topo (o painel já rotula), sem saudação, sem "neste resumo", sem repetir. Direto.';
 
 const COMPACT_COLS = 'id,agent_id,user_id,claude_session_id,codex_thread_id,working_dir,context_tokens,compact_requested,source,context_limit_override';
+const COMPACT_RETRY_MS = 600_000;
+const compactRetryAt = new Map(); // sessão → quando a compactação automática pode tentar de novo
+const compactPaused = (id) => Boolean(planLimits.out(BRAIN.model)) || compactRetryAt.get(id) > Date.now();
 const clearCompactFlag = (id) => sb.from('chat_sessions').update({ compact_requested: false }).eq('id', id);
 
 async function compactSession(sessionId, agent) {
@@ -1729,7 +1732,7 @@ async function compactSession(sessionId, agent) {
   let usage = null;
   // 1ª tentativa: --resume (barato — o modelo já tem o contexto na sessão).
   // Conversa que passou pelo GPT: a sessão do claude não viu tudo → resume pelo histórico.
-  if (sess.claude_session_id && !sess.codex_thread_id) {
+  if (sess.claude_session_id && !sess.codex_thread_id && !planLimits.out(BRAIN.model)) {
     try {
       const r = await runClaude(COMPACT_PROMPT, {
         resumeSessionId: sess.claude_session_id,
@@ -1758,9 +1761,14 @@ async function compactSession(sessionId, agent) {
       .join('\n');
     if (transcript.trim()) {
       try {
-        const r = await runClaude(`${COMPACT_PROMPT}\n\nConversa a resumir:\n${transcript}`, {
-          model: BRAIN.model, effort: BRAIN.effort, maxBudgetUsd: BRAIN.maxBudgetUsd, cwd,
-        });
+        const prompt = `${COMPACT_PROMPT}\n\nConversa a resumir:\n${transcript}`;
+        const out = planLimits.out(BRAIN.model);
+        const swap = await swapFor({ session_id: sess.id, user_id: sess.user_id }, sess, BRAIN.model, BRAIN.effort);
+        if (out && !swap) throw new Error(limitMessage('claude', out, null));
+        if (swap) mkdirSync(GPT_DEFAULT_CWD, { recursive: true });
+        const r = swap
+          ? await runEngine('gpt', prompt, { model: swap.model, effort: swap.effort, cwd: GPT_DEFAULT_CWD })
+          : await runClaude(prompt, { model: BRAIN.model, effort: BRAIN.effort, maxBudgetUsd: BRAIN.maxBudgetUsd, cwd });
         summary = (r.text || '').trim();
         usage = r.usage;
       } catch (e) {
@@ -1769,7 +1777,9 @@ async function compactSession(sessionId, agent) {
     }
   }
   if (!summary) {
-    // Nada deu certo: baixa a flag (não fica em loop) e deixa o reset cego agir no teto.
+    // Nada deu certo: baixa a flag e espera pra tentar de novo — o contexto segue acima do
+    // teto, então sem a espera o poll repetia a cada 3s (906 falhas no log até 22/12).
+    compactRetryAt.set(sess.id, Date.now() + COMPACT_RETRY_MS);
     await clearCompactFlag(sess.id);
     return;
   }
@@ -1853,7 +1863,7 @@ async function tickCompaction(teamIds) {
     .limit(20);
   if (error) { console.error('[compact poll erro]', error.message); return; }
   const due = (rows ?? [])
-    .filter((r) => shouldCompact(r, teamLimit))
+    .filter((r) => shouldCompact(r, teamLimit) && (r.compact_requested || !compactPaused(r.id)))
     .slice(0, 3);
   for (const sess of due) {
     if (!teamIds.has(sess.agent_id)) continue;
