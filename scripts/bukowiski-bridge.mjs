@@ -57,6 +57,7 @@ import {
 } from './engine-swap.mjs';
 import { imageLines, localizeImages, makeImageStore, withImages } from './chat-images.mjs';
 import { GPT_TOOL, makeGptRelay } from './gpt-relay.mjs';
+import { runQueuedSearch } from './prospect-search.mjs';
 import { spawn, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, mkdirSync, writeFileSync, readdirSync, existsSync, rmSync } from 'node:fs';
@@ -3118,6 +3119,19 @@ function startMemorySync() {
   }, 10_000);
 }
 
+// Captação: pesquisa no Google Maps pedida no painel. Uma por vez (o motor usa um
+// Chrome só) e fora do loop pesado, que não pode esperar minutos por ela.
+let _prospectBusy = false;
+function startProspectSearches() {
+  setInterval(async () => {
+    if (_prospectBusy || shuttingDown) return;
+    _prospectBusy = true;
+    try { await runQueuedSearch(sb, claimRow); }
+    catch (e) { console.error('[captação]', e?.message || e); }
+    finally { _prospectBusy = false; }
+  }, 3000);
+}
+
 // Raio-x da fila a cada 5min (no log): quantos rodando/esperando em cada pool.
 setInterval(() => {
   if (CHAT_POOL.busy || CHAT_POOL.queued || DEMAND_POOL.busy || DEMAND_POOL.queued) {
@@ -3303,6 +3317,9 @@ try {
   }
 } catch (e) { console.error('[boot] reclaim de demandas órfãs falhou:', e.message); }
 
+// Pesquisa da Captação interrompida recomeça: gravar a mesma empresa de novo só completa dados.
+await sb.from('prospect_searches').update({ status: 'pending' }).eq('status', 'running');
+
 await initMemory(); // banco da VPS (best-effort; ensureMemory reabre se cair)
 await refreshIndex();
 {
@@ -3315,6 +3332,7 @@ await refreshIndex();
 try { lastTeamIds = await loadTeamIds(); } catch { /* o loop tenta de novo */ }
 startChatPoller();
 startMemorySync();
+startProspectSearches();
 loop().catch((e) => {
   console.error('fatal:', e);
   process.exit(1);

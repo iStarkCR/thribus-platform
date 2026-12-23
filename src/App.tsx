@@ -54,6 +54,7 @@ import { AccessPage } from '@/pages/AccessPage';
 import { TalkPage } from '@/pages/TalkPage';
 import { DemandsPage } from '@/pages/DemandsPage';
 import { RoutinesPage } from '@/pages/RoutinesPage';
+import { CaptacaoPage } from '@/pages/CaptacaoPage';
 import { FloatingOrb } from '@/components/voice/FloatingOrb';
 import { CommandPalette } from '@/components/shared/CommandPalette';
 import { ToastContainer } from '@/components/shared/ToastContainer';
@@ -241,6 +242,7 @@ function InnerRoutes() {
           <Route path="/orchestration" element={<OrchestrationPage />} />
           <Route path="/governance" element={<GovernancePage />} />
           <Route path="/lab" element={<LabPage />} />
+          <Route path="/captacao" element={<CaptacaoPage />} />
           <Route path="/simulator" element={<SimulatorPage />} />
           <Route path="/customers" element={<Customer360Page />} />
           <Route path="/inbox" element={<InboxPage />} />

@@ -21,7 +21,7 @@ LABEL="com.thribus.bukowiski-bridge"
 # A ponte importa os módulos de memória por caminho relativo — os três sobem juntos
 # (antes só a ponte era copiada e o memory.mjs de produção divergia do repo).
 # Idem o motor GPT (codex-engine) e a trava por pasta (key-lock).
-FILES=(bukowiski-bridge.mjs memory.mjs cortex-memory.mjs compaction.mjs codex-engine.mjs key-lock.mjs engine-swap.mjs steering.mjs to-team.mjs chat-images.mjs gpt-relay.mjs)
+FILES=(bukowiski-bridge.mjs memory.mjs cortex-memory.mjs compaction.mjs codex-engine.mjs key-lock.mjs engine-swap.mjs steering.mjs to-team.mjs chat-images.mjs gpt-relay.mjs prospect-search.mjs)
 
 echo "🔎 Validando sintaxe do repo…"
 for f in "${FILES[@]}"; do
@@ -48,6 +48,9 @@ code=$(curl -s -o /dev/null -w '%{http_code}' "$SUPA_URL/rest/v1/chat_sessions?s
 # Motor GPT: a ponte lê chat_sessions.codex_thread_id em toda mensagem.
 code=$(curl -s -o /dev/null -w '%{http_code}' "$SUPA_URL/rest/v1/chat_sessions?select=codex_thread_id&limit=1" -H "apikey: $SUPA_KEY" -H "Authorization: Bearer $SUPA_KEY")
 [ "$code" = "200" ] || { echo "❌ chat_sessions sem codex_thread_id (HTTP $code). Aplique supabase/migrations/20261222_gpt_engine.sql antes. Produção intacta."; exit 1; }
+# Captação: a ponte consulta prospect_searches a cada 3s.
+code=$(curl -s -o /dev/null -w '%{http_code}' "$SUPA_URL/rest/v1/prospect_searches?select=id&limit=1" -H "apikey: $SUPA_KEY" -H "Authorization: Bearer $SUPA_KEY")
+[ "$code" = "200" ] || { echo "❌ sem a tabela prospect_searches (HTTP $code). Aplique supabase/migrations/20261223_prospects.sql antes. Produção intacta."; exit 1; }
 echo "✅ schema ok"
 [ -f "${BRIDGE_CODEX_HOME:-$HOME/.thribus/codex}/auth.json" ] || echo "⚠️  GPT sem login na ponte — o chat do Claude segue normal; o GPT avisa até o login ser feito."
 

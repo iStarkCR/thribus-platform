@@ -86,6 +86,7 @@ export default {
         'pulse-dot': 'pulse-dot 2s infinite',
         'modal-in': 'modal-in 0.28s cubic-bezier(0.22, 1, 0.36, 1)',
         'toast-in': 'toast-in 0.25s ease',
+        'row-in': 'row-in 1.6s cubic-bezier(0.22, 1, 0.36, 1)',
         'effort-flow': 'effort-flow 2.4s linear infinite',
       },
       keyframes: {
@@ -101,6 +102,10 @@ export default {
         'modal-in': {
           from: { opacity: '0', transform: 'translateY(14px) scale(0.97)' },
           to: { opacity: '1', transform: 'none' },
+        },
+        'row-in': {
+          from: { opacity: '0', backgroundColor: 'rgb(var(--brand-bright) / 0.28)' },
+          '25%': { opacity: '1' },
         },
         'toast-in': {
           from: { opacity: '0', transform: 'translateX(16px)' },
