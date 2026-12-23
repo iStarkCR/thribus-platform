@@ -14,6 +14,7 @@ describe('gpt-relay', () => {
     const seen = [];
     const relay = makeGptRelay({ ask: async (ctx, req) => { seen.push([ctx.id, req]); return 'feito'; } });
     const run = await relay.open({ id: 'turno-1' });
+    expect(JSON.parse(run.mcpConfig).mcpServers.gpt.alwaysLoad).toBe(true);
     const rpc = client(run.mcpConfig);
     expect((await (await rpc('initialize', { protocolVersion: '2025-06-18' })).json()).result.capabilities).toEqual({ tools: {} });
     expect((await rpc('notifications/initialized', {}, { id: null })).status).toBe(202);

@@ -90,7 +90,8 @@ export function makeGptRelay({ ask }) {
       const token = randomUUID();
       open.set(token, ctx);
       return {
-        mcpConfig: JSON.stringify({ mcpServers: { gpt: { type: 'http', url: `http://127.0.0.1:${port}/mcp`, headers: { Authorization: `Bearer ${token}` } } } }),
+        // alwaysLoad: adiada atrás do ToolSearch, o Haiku achava a ferramenta e não conseguia chamar.
+        mcpConfig: JSON.stringify({ mcpServers: { gpt: { type: 'http', url: `http://127.0.0.1:${port}/mcp`, headers: { Authorization: `Bearer ${token}` }, alwaysLoad: true } } }),
         close: () => open.delete(token),
       };
     },

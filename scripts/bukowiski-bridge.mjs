@@ -707,7 +707,8 @@ const GPT_NOTE =
 // Complemento do GUARD quando o Claude pode chamar o GPT (gpt-relay.mjs).
 const GPT_HELP_NOTE =
   '\n\nGPT À MÃO: a ferramenta mcp__gpt__pedir passa uma tarefa pro GPT, no plano ChatGPT do Charles, sem custo por ' +
-  'uso. Pra criar ou editar IMAGEM (post, banner, criativo, ilustração), use ela por padrão; Higgsfield só pra vídeo ' +
+  'uso. Ela está ligada AGORA: chame direto, mesmo que antes nesta conversa tenha faltado ou falhado; só diga que ' +
+  'está fora do ar se a chamada desta vez der erro. Pra criar ou editar IMAGEM (post, banner, criativo, ilustração), use ela por padrão; Higgsfield só pra vídeo ' +
   'ou se o Charles pedir. A imagem aparece sozinha no fim da sua resposta: não descreva nem cole o caminho. ' +
   'Confira a imagem antes de entregar, se houver texto ou marca nela.';
 // Instruções do GPT quando quem pede é o Claude.
