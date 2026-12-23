@@ -1895,7 +1895,7 @@ export function TalkPage() {
 
               {/* Saudação "Bom dia, Charles" (pela hora) — FORA da esfera, no topo,
                   entra DIGITANDO + brilho, como se estivesse te cumprimentando. */}
-              <div className="absolute top-[6vh] inset-x-0 z-20 text-center px-6 pointer-events-none">
+              <div className="absolute top-[6vh] inset-x-0 z-0 text-center px-6 pointer-events-none">
                 <div>
                   {/* short: só entra em tela baixa (notebook Windows) — Mac normal fica com o vw original */}
                   <div className="greet-anim inline-block text-[clamp(30px,4.8vw,52px)] short:text-[clamp(26px,5.2vmin,38px)] font-extrabold tracking-tight leading-none">

@@ -28,6 +28,8 @@ interface BarState {
   effort: CortexEffort;
 }
 
+const HEADER_PX = 72;
+
 const DEFAULT_BAR: BarState = { mode: 'auto', model: 'opus', effort: 'high' };
 
 const ENGINES: Record<BrainEngine, { label: string; dot: string; defaultEffort: CortexEffort; note: string }> = {
@@ -55,6 +57,7 @@ export function CortexBrainBar({ className, sessionId, compact = false, draft, o
 }) {
   const [state, setState] = useState<BarState>(DEFAULT_BAR);
   const [open, setOpen] = useState<BrainEngine | null>(null);
+  const [room, setRoom] = useState(0); // espaço livre acima do badge: o menu abre pra cima e a tela inicial corta o excesso
   const [limits, setLimits] = useState<BrainLimitsByEngine>({ claude: null, gpt: null });
   const { isAdmin, loading: accessLoading } = useAccess();
   const isAuto = state.mode === 'auto';
@@ -112,7 +115,11 @@ export function CortexBrainBar({ className, sessionId, compact = false, draft, o
     return (
       <button
         key={id}
-        onClick={() => { if (open !== id) load(); setOpen((o) => (o === id ? null : id)); }}
+        onClick={(e) => {
+          if (open !== id) load();
+          setRoom(e.currentTarget.getBoundingClientRect().top - HEADER_PX);
+          setOpen((o) => (o === id ? null : id));
+        }}
         aria-expanded={open === id}
         className={clsx(
           'flex items-center gap-1.5 whitespace-nowrap transition-colors hover:bg-surface-hover',
@@ -144,7 +151,10 @@ export function CortexBrainBar({ className, sessionId, compact = false, draft, o
       {open && (
         <>
           <div className="fixed inset-0 z-[60]" onClick={() => setOpen(null)} />
-          <div className="absolute bottom-full mb-2 left-0 z-[61] w-72 max-h-[70vh] overflow-y-auto rounded-xl border border-default bg-surface-1 shadow-2xl p-2">
+          <div
+            className="absolute bottom-full mb-2 left-0 z-[61] w-72 overflow-y-auto rounded-xl border border-default bg-surface-1 shadow-2xl p-2"
+            style={{ maxHeight: `min(70vh, ${room}px)` }}
+          >
             <div className="px-1.5 py-1 text-[10px] font-bold uppercase tracking-wider text-creme-faint">{ENGINES[open].label}</div>
             {hasLimits(openLimits || null) && (
               <div className="px-1.5 pt-1 pb-2.5 mb-1.5 border-b border-default">
