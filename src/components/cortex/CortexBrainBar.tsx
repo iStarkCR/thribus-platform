@@ -1,19 +1,26 @@
 /**
- * Controle compacto do Cortex Brain pra usar DENTRO da conversa (igual o seletor
- * de modelo/esforço do Claude). A escolha é POR conversa: lê/grava o override da
- * sessão (chat_sessions.model_override/effort_override). Sem override → AUTO
- * (roteador decide por mensagem). Trocar aqui só afeta ESTA conversa.
+ * Seletor de modelo DENTRO da conversa: um badge por motor (Claude e GPT), cada um com
+ * os limites do próprio plano e os próprios modelos. A escolha é POR conversa: lê/grava
+ * o override da sessão (chat_sessions.model_override/effort_override). Sem override →
+ * AUTO (roteador decide por mensagem, só entre os Claude). Trocar aqui só afeta ESTA
+ * conversa.
+ *
+ * O badge GPT só existe pro super-admin (a conta ChatGPT é pessoal) e depois que a ponte
+ * gravou os limites do plano: antes disso ela não tem como atender um modelo gpt-*.
  */
 
 import { useEffect, useState } from 'react';
-import { Brain, ChevronDown, Check, Zap, Sparkles } from 'lucide-react';
+import { ChevronDown, Check, Zap, Sparkles } from 'lucide-react';
 import { clsx } from 'clsx';
 import {
-  CORTEX_BRAINS, EFFORT_LEVELS, brainOf, effortIndex,
+  CORTEX_BRAINS, GPT_BRAINS, GPT_EFFORT_LEVELS, EFFORT_LEVELS, brainOf, effortIndex, isGptModel,
   getSessionOverride, saveSessionOverride, cortexBrainConfigured,
-  type CortexModel, type CortexEffort,
+  getBrainLimits, subscribeBrainLimits,
+  type CortexModel, type CortexEffort, type BrainEngine, type BrainLimitsByEngine,
 } from '@/services/cortexBrain';
 import { EffortSlider } from '@/components/cortex/EffortSlider';
+import { LimitsInline, PlanLimits, hasLimits } from '@/components/cortex/PlanLimits';
+import { useAccess } from '@/hooks/useRole';
 
 interface BarState {
   mode: 'auto' | 'manual';
@@ -22,6 +29,21 @@ interface BarState {
 }
 
 const DEFAULT_BAR: BarState = { mode: 'auto', model: 'opus', effort: 'high' };
+
+const ENGINES: Record<BrainEngine, { label: string; dot: string; defaultEffort: CortexEffort; note: string }> = {
+  claude: {
+    label: 'Claude',
+    dot: 'bg-brand-bright',
+    defaultEffort: 'high',
+    note: 'Plano Claude do time (Max), compartilhado por todos os colaboradores. Atualiza a cada ~2min.',
+  },
+  gpt: {
+    label: 'GPT',
+    dot: 'bg-creme',
+    defaultEffort: 'medium', // esforço alto consome a cota do Plus bem mais rápido
+    note: 'Plano ChatGPT Plus. Atualiza a cada ~5min e ao fim de cada resposta do GPT.',
+  },
+};
 
 export interface BrainDraft { model: CortexModel; effort: CortexEffort }
 
@@ -32,12 +54,15 @@ export function CortexBrainBar({ className, sessionId, compact = false, draft, o
   draft?: BrainDraft | null; onDraftChange?: (d: BrainDraft | null) => void;
 }) {
   const [state, setState] = useState<BarState>(DEFAULT_BAR);
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState<BrainEngine | null>(null);
+  const [limits, setLimits] = useState<BrainLimitsByEngine>({ claude: null, gpt: null });
+  const { isAdmin, loading: accessLoading } = useAccess();
   const isAuto = state.mode === 'auto';
   const brain = brainOf(state.model);
-  const effortLabel = EFFORT_LEVELS[effortIndex(state.effort)].label;
+  const engine: BrainEngine = !isAuto && isGptModel(state.model) ? 'gpt' : 'claude';
   const drafting = !sessionId && !!onDraftChange;
   const locked = !sessionId && !drafting; // chat novo sem rascunho → só AUTO
+  const showGpt = !locked && !accessLoading && isAdmin && (hasLimits(limits.gpt) || engine === 'gpt');
 
   const load = () => {
     if (!sessionId) {
@@ -49,6 +74,14 @@ export function CortexBrainBar({ className, sessionId, compact = false, draft, o
       .catch(() => {});
   };
   useEffect(() => { if (cortexBrainConfigured) load(); }, [sessionId, draft?.model, draft?.effort]);
+
+  useEffect(() => {
+    let on = true;
+    const refresh = () => { getBrainLimits().then((l) => { if (on) setLimits(l); }).catch(() => {}); };
+    refresh();
+    const unsub = subscribeBrainLimits(refresh);
+    return () => { on = false; unsub(); };
+  }, []);
 
   if (!cortexBrainConfigured) return null;
 
@@ -68,54 +101,86 @@ export function CortexBrainBar({ className, sessionId, compact = false, draft, o
     } catch { /* silencioso — é só um controle rápido */ }
   }
 
-  return (
-    <div className={clsx('relative', className)}>
+  // Trocar de motor volta o esforço pro padrão dele; dentro do mesmo motor, mantém.
+  const pick = (model: CortexModel, target: BrainEngine) =>
+    update({ mode: 'manual', model, ...(target === engine ? {} : { effort: ENGINES[target].defaultEffort }) });
+
+  const badge = (id: BrainEngine) => {
+    const active = engine === id;
+    const lim = limits[id];
+    const choice = !active ? null : isAuto ? 'Auto' : brain.short;
+    return (
       <button
-        onClick={() => { if (!open) load(); setOpen((o) => !o); }}
-        className={compact
-          ? 'h-[30px] flex items-center gap-1.5 px-2.5 rounded-full border border-default text-[12px] whitespace-nowrap hover:bg-surface-hover transition-colors'
-          : 'flex items-center gap-1.5 px-2 py-1 rounded-lg text-[13px] hover:bg-surface-hover transition-colors'}
-        title={locked ? 'Cortex Brain — envie a primeira mensagem pra escolher o modelo desta conversa' : 'Cortex Brain — modelo e capacidade desta conversa'}
+        key={id}
+        onClick={() => { if (open !== id) load(); setOpen((o) => (o === id ? null : id)); }}
+        aria-expanded={open === id}
+        className={clsx(
+          'flex items-center gap-1.5 whitespace-nowrap transition-colors hover:bg-surface-hover',
+          compact ? 'h-[30px] px-2.5 rounded-full border text-[12px]' : 'px-2 py-1 rounded-lg border text-[13px]',
+          active ? 'border-default' : compact ? 'border-default opacity-60 hover:opacity-100' : 'border-transparent opacity-70 hover:opacity-100',
+        )}
+        title={locked
+          ? 'Envie a primeira mensagem pra escolher o modelo desta conversa'
+          : `${ENGINES[id].label}: modelos e limites do plano${active ? ' (respondendo esta conversa)' : ''}`}
       >
-        {isAuto ? <Sparkles size={13} className="text-brand-bright" /> : <Brain size={13} className="text-brand-bright" />}
-        <span className="font-semibold text-creme-dim">{isAuto ? (compact ? 'Auto' : 'Cortex Brain Auto') : brain.name}</span>
-        {!compact && !isAuto && brain.effortable && <span className="text-creme-faint">· {effortLabel}</span>}
+        <span className={clsx('w-1.5 h-1.5 rounded-full shrink-0', active ? ENGINES[id].dot : 'bg-creme-faint/50')} />
+        <span className="font-semibold text-creme-dim">{ENGINES[id].label}</span>
+        {choice && <span className="text-creme-mute">{choice}</span>}
+        {!compact && hasLimits(lim) && <LimitsInline limits={lim} />}
         <ChevronDown size={12} className="text-creme-faint" />
       </button>
+    );
+  };
+
+  const openLimits = open && limits[open];
+  const levels = open === 'gpt' ? GPT_EFFORT_LEVELS : EFFORT_LEVELS;
+  const effortHere = open === engine && !isAuto && brain.effortable;
+
+  return (
+    <div className={clsx('relative flex items-center gap-1', className)}>
+      {badge('claude')}
+      {showGpt && badge('gpt')}
 
       {open && (
         <>
-          <div className="fixed inset-0 z-[60]" onClick={() => setOpen(false)} />
-          <div className="absolute bottom-full mb-2 left-0 z-[61] w-72 rounded-xl border border-default bg-surface-1 shadow-2xl p-2">
-            <div className="px-1.5 py-1 text-[10px] font-bold uppercase tracking-wider text-creme-faint">Cortex Brain</div>
+          <div className="fixed inset-0 z-[60]" onClick={() => setOpen(null)} />
+          <div className="absolute bottom-full mb-2 left-0 z-[61] w-72 max-h-[70vh] overflow-y-auto rounded-xl border border-default bg-surface-1 shadow-2xl p-2">
+            <div className="px-1.5 py-1 text-[10px] font-bold uppercase tracking-wider text-creme-faint">{ENGINES[open].label}</div>
+            {hasLimits(openLimits || null) && (
+              <div className="px-1.5 pt-1 pb-2.5 mb-1.5 border-b border-default">
+                <PlanLimits limits={openLimits as NonNullable<typeof openLimits>} note={ENGINES[open].note} />
+              </div>
+            )}
             {locked && (
               <div className="px-1.5 pb-1.5 text-[10.5px] text-creme-faint">
                 Envie a primeira mensagem pra escolher o modelo desta conversa.
               </div>
             )}
             <div className={clsx('space-y-0.5', locked && 'opacity-50 pointer-events-none')}>
-              <button
-                onClick={() => update({ mode: 'auto' })}
-                className={clsx(
-                  'w-full text-left px-2 py-1.5 rounded-lg flex items-center gap-2 transition-colors',
-                  isAuto ? 'bg-brand/10' : 'hover:bg-surface-hover',
-                )}
-              >
-                <Sparkles size={13} className={isAuto ? 'text-brand-bright shrink-0' : 'text-creme-faint shrink-0'} />
-                <div className="flex-1 min-w-0">
-                  <div className="text-[12.5px] font-semibold text-creme flex items-center gap-1.5">
-                    Cortex Brain Auto
-                    <span className="font-mono text-[10px] text-creme-faint">roteia por mensagem</span>
+              {open === 'claude' && (
+                <button
+                  onClick={() => update({ mode: 'auto' })}
+                  className={clsx(
+                    'w-full text-left px-2 py-1.5 rounded-lg flex items-center gap-2 transition-colors',
+                    isAuto ? 'bg-brand/10' : 'hover:bg-surface-hover',
+                  )}
+                >
+                  <Sparkles size={13} className={isAuto ? 'text-brand-bright shrink-0' : 'text-creme-faint shrink-0'} />
+                  <div className="flex-1 min-w-0">
+                    <div className="text-[12.5px] font-semibold text-creme flex items-center gap-1.5">
+                      Cortex Brain Auto
+                      <span className="font-mono text-[10px] text-creme-faint">roteia por mensagem</span>
+                    </div>
                   </div>
-                </div>
-                {isAuto && <Check size={14} className="text-brand-bright shrink-0" />}
-              </button>
-              {CORTEX_BRAINS.map((b) => {
+                  {isAuto && <Check size={14} className="text-brand-bright shrink-0" />}
+                </button>
+              )}
+              {(open === 'gpt' ? GPT_BRAINS : CORTEX_BRAINS).map((b) => {
                 const active = !isAuto && state.model === b.model;
                 return (
                   <button
                     key={b.model}
-                    onClick={() => update({ mode: 'manual', model: b.model as CortexModel })}
+                    onClick={() => pick(b.model, open)}
                     className={clsx(
                       'w-full text-left px-2 py-1.5 rounded-lg flex items-center gap-2 transition-colors',
                       active ? 'bg-brand/10' : 'hover:bg-surface-hover',
@@ -126,6 +191,7 @@ export function CortexBrainBar({ className, sessionId, compact = false, draft, o
                         {b.name}
                         <span className="font-mono text-[10px] text-creme-faint">{b.real}</span>
                       </div>
+                      {open === 'gpt' && <div className="text-[10.5px] text-creme-faint leading-snug">{b.tagline}</div>}
                     </div>
                     {active && <Check size={14} className="text-brand-bright shrink-0" />}
                   </button>
@@ -133,21 +199,26 @@ export function CortexBrainBar({ className, sessionId, compact = false, draft, o
               })}
             </div>
 
-            {!isAuto && brain.effortable ? (
-              <div className={clsx('mt-2 pt-2.5 border-t border-default px-2 pb-1', locked && 'opacity-50 pointer-events-none')}>
+            {effortHere ? (
+              <div className="mt-2 pt-2.5 border-t border-default px-2 pb-1">
                 <div className="flex items-center gap-1.5 mb-2.5">
                   <Zap size={12} className="text-brand-bright" />
                   <span className="text-[12px] text-creme-mute">Esforço</span>
-                  <span className="text-[12px] font-bold text-creme">{effortLabel}</span>
+                  <span className="text-[12px] font-bold text-creme">{levels[effortIndex(state.effort, levels)].label}</span>
                 </div>
-                <EffortSlider value={state.effort} onChange={(e) => update({ effort: e })} />
+                <EffortSlider value={state.effort} levels={levels} onChange={(e) => update({ effort: e })} />
               </div>
-            ) : (
+            ) : open === 'claude' && (
               <div className="mt-2 pt-2 border-t border-default px-2 text-[10.5px] text-creme-faint">
                 {isAuto
                   ? 'Auto: o roteador escolhe o modelo por mensagem.'
                   : <>Capacidade ajusta só o <strong className="text-creme-mute font-semibold">Max</strong> e o{' '}<strong className="text-creme-mute font-semibold">Fable</strong>.</>}
               </div>
+            )}
+            {open === 'gpt' && (
+              <p className="mt-2 pt-2 border-t border-default px-2 text-[10.5px] text-creme-faint leading-snug">
+                O GPT lê e edita só a pasta da conversa, sem banco, VPS ou skills. Escolha uma pasta de trabalho pra Claude e GPT verem os mesmos arquivos.
+              </p>
             )}
           </div>
         </>
