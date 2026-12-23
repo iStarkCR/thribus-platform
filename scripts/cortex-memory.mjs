@@ -410,7 +410,8 @@ export async function relevantBlock(agentId, query, exclude = new Set()) {
   const q = String(query || '').replace(/\s+/g, ' ').trim().slice(0, 2000);
   if (q.length < 4 || !facts.size) return { text: '', ids: [] };
   try {
-    const qVec = (await embed([q], 3000))?.[0] ?? null;
+    // 2 tentativas curtas: uma só de 3s estourou em ~5% das mensagens (20–22/12).
+    const qVec = ((await embed([q], 2500)) ?? (await embed([q], 3000)))?.[0] ?? null;
     const picked = pickRelevant(rank(agentId, q, qVec), {
       k: MEMORY_CFG.turnK,
       minScore: MEMORY_CFG.minScore,

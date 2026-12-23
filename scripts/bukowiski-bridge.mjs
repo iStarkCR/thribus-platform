@@ -45,6 +45,7 @@ import {
   configureMemory, refreshIndex, flushQueue, memoryStats, seedBlock, relevantBlock, saveFacts, deactivateFact,
   extractRememberBlocks,
 } from './cortex-memory.mjs';
+import { overLimit, sessionLimit, shouldCompact, summaryCutoff } from './compaction.mjs';
 import { runCodex, readCodexLimits, codexUnavailable, isGptModel } from './codex-engine.mjs';
 import { makeKeyLock } from './key-lock.mjs';
 import { spawn, execFileSync } from 'node:child_process';
@@ -1198,11 +1199,12 @@ async function processMessageInner(msg, startedAt) {
   if (!agent) throw new Error(`agente ${msg.agent_id} não encontrado`);
 
   // Sessão do claude desta conversa (memória otimizada via --resume).
-  const { data: sess } = await sb
+  const loadSess = async () => (await sb
     .from('chat_sessions')
     .select('claude_session_id,codex_thread_id,source,context_tokens,working_dir,context_seed,compacted_at,model_override,effort_override,context_limit_override')
     .eq('id', msg.session_id)
-    .maybeSingle();
+    .maybeSingle()).data;
+  let sess = await loadSess();
   // Motor: o modelo escolhido na conversa decide (gpt-* → Codex). Voz é sempre Claude.
   const engine = !msg.is_voice && isGptModel(sess?.model_override) ? 'gpt' : 'claude';
   const gpt = engine === 'gpt';
@@ -1210,11 +1212,25 @@ async function processMessageInner(msg, startedAt) {
     const blocked = await gptBlocked(msg, sess);
     if (blocked) throw new Error(blocked);
   }
+  // Passou do teto: compacta ANTES de responder (já estamos na raia da conversa). Sem isto,
+  // a mensagem que estava na fila respondia numa sessão nova só com as últimas mensagens e
+  // o resumo, feito depois, não via essa resposta. O Codex compacta sozinho.
+  const teamLimit = BRAIN.contextLimitTokens || CONTEXT_RESET_TOKENS;
+  if (!gpt && !msg.is_voice && sess?.source === 'panel' && sess.claude_session_id && overLimit(sess, teamLimit)) {
+    console.log(`[contexto ${sess.context_tokens} > teto ${sessionLimit(sess, teamLimit)} → compacta antes de responder]`);
+    await compactSession(msg.session_id, agent).catch((e) => console.error(`[compact erro] sessão ${msg.session_id}:`, e.message));
+    const { data: still } = await sb.from('collaborator_messages').select('status').eq('id', msg.id).maybeSingle();
+    if (still?.status === 'cancelled') { // Charles clicou Parar durante o resumo
+      await stampFinished(msg.id, startedAt);
+      console.log(`[parado] msg ${msg.id} cancelada durante a compactação`);
+      return;
+    }
+    sess = await loadSess();
+  }
   let resumeId = (gpt ? sess.codex_thread_id : sess?.claude_session_id) || null;
-  // Anti-bloat: se o contexto acumulado passou do teto, NÃO resume — reinicia a sessão
-  // limpa (re-seed persona + histórico recente) e zera o acúmulo. Teto = o desta
-  // conversa (slider do chat, processo longo) ou o padrão do time (/cortex-brain).
-  const ctxLimit = sess?.context_limit_override || BRAIN.contextLimitTokens || CONTEXT_RESET_TOKENS;
+  // Rede de segurança: se a compactação falhou e o contexto segue acima do teto, NÃO
+  // resume — reinicia a sessão limpa (re-seed persona + histórico recente).
+  const ctxLimit = sessionLimit(sess, teamLimit);
   if (msg.is_voice) {
     const vs = voiceSessions.get(msg.session_id);
     resumeId = vs && vs.ctx < VOICE_CONTEXT_RESET ? vs.claudeId : null;
@@ -1608,9 +1624,15 @@ const COMPACT_PROMPT =
   'decisão ou bloqueio crítico — NÃO em tudo; `code` para paths/comandos/IDs. Sem título ' +
   'no topo (o painel já rotula), sem saudação, sem "neste resumo", sem repetir. Direto.';
 
+const COMPACT_COLS = 'id,agent_id,user_id,claude_session_id,codex_thread_id,working_dir,context_tokens,compact_requested,source,context_limit_override';
 const clearCompactFlag = (id) => sb.from('chat_sessions').update({ compact_requested: false }).eq('id', id);
 
-async function compactSession(sess, agent) {
+async function compactSession(sessionId, agent) {
+  const { data: sess } = await sb.from('chat_sessions').select(COMPACT_COLS).eq('id', sessionId).maybeSingle();
+  if (!shouldCompact(sess, BRAIN.contextLimitTokens || CONTEXT_RESET_TOKENS)) {
+    console.log(`[compactação dispensada] sessão ${sessionId} já não passa do teto`);
+    return;
+  }
   // Espelho do Claude Code (source='claude_code'): o --resume falha (sessão vive em
   // outro cwd), mas o FALLBACK por histórico resume mesmo assim. Por isso o MANUAL
   // funciona aqui também; só o AUTO (teto) é restrito a 'panel' (ver tickCompaction).
@@ -1640,9 +1662,10 @@ async function compactSession(sess, agent) {
       .select('role,content')
       .eq('session_id', sess.id)
       .in('status', ['done'])
-      .order('created_at', { ascending: true })
-      .limit(200);
+      .order('created_at', { ascending: false })
+      .limit(200); // as mais recentes (antes pegava as 200 primeiras e perdia o fim)
     const transcript = (hist ?? [])
+      .reverse()
       .filter((m) => m.role !== 'system')
       .map((m) => `${m.role === 'user' ? 'Charles' : agent.name}: ${m.content}`)
       .join('\n');
@@ -1667,10 +1690,13 @@ async function compactSession(sess, agent) {
   const { data: marker } = await sb.from('collaborator_messages')
     .insert({ session_id: sess.id, agent_id: sess.agent_id, user_id: sess.user_id, role: 'system', content: summary, status: 'done', channel: 'thribus' })
     .select('id').single();
+  const { data: open } = await sb.from('collaborator_messages')
+    .select('created_at').eq('session_id', sess.id).eq('role', 'user').in('status', ['pending', 'processing'])
+    .order('created_at', { ascending: true }).limit(1);
   const patch = {
     context_seed: summary,
     context_tokens: 0,
-    compacted_at: new Date().toISOString(),
+    compacted_at: summaryCutoff(open?.[0]?.created_at),
     compact_requested: false,
     codex_thread_id: null,
   };
@@ -1740,7 +1766,7 @@ async function tickCompaction(teamIds) {
     .limit(20);
   if (error) { console.error('[compact poll erro]', error.message); return; }
   const due = (rows ?? [])
-    .filter((r) => r.compact_requested || r.context_tokens > (r.context_limit_override || teamLimit))
+    .filter((r) => shouldCompact(r, teamLimit))
     .slice(0, 3);
   for (const sess of due) {
     if (!teamIds.has(sess.agent_id)) continue;
@@ -1749,7 +1775,7 @@ async function tickCompaction(teamIds) {
     const { data: agent } = await sb.from('agents').select('id,name,sector,system_prompt').eq('id', sess.agent_id).single();
     if (!agent) { _compacting.delete(sess.id); continue; }
     // Mesma raia das mensagens da conversa → serial (não corrompe a sessão).
-    runOnLane(`chat:${sess.id}`, () => compactSession(sess, agent))
+    runOnLane(`chat:${sess.id}`, () => compactSession(sess.id, agent))
       .catch((e) => console.error(`[compact erro] sessão ${sess.id}:`, e.message))
       .finally(() => _compacting.delete(sess.id));
   }
