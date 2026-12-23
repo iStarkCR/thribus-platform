@@ -49,6 +49,8 @@ export interface ChatMessageMeta {
   recovered?: boolean;
   /** Resposta do assistente → id da msg do usuário que ela responde. */
   reply_to?: string;
+  /** Msg do usuário lida no meio de uma tarefa → id do pedido que estava rodando (a resposta sai nele). */
+  steered_into?: string;
 }
 
 // ─── Reply / quote (estilo WhatsApp) ────────────────────────────────────────

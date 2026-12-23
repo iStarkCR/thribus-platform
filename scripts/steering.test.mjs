@@ -1,0 +1,70 @@
+import { describe, expect, it } from 'vitest';
+import { makeSteering } from './steering.mjs';
+
+const tick = () => new Promise((r) => setTimeout(r, 0));
+const msg = (id, extra = {}) => ({ id, session_id: 's', content: id, ...extra });
+
+function setup(prepare = async (m) => `texto ${m.id}`) {
+  const lines = [];
+  const reads = [];
+  const st = makeSteering({ prepare, onRead: (m, into) => reads.push([m.id, into]) });
+  const open = () => st.open({ sessionId: 's', msgId: 'M1', write: (l) => lines.push(JSON.parse(l)) });
+  return { st, lines, reads, open };
+}
+
+describe('mensagem no meio da tarefa', () => {
+  it('só entrega com passo em andamento, e conta como lida no eco', async () => {
+    const { st, lines, reads, open } = setup();
+    const run = open();
+    st.wait(msg('M2'));
+    await tick();
+    expect(lines).toHaveLength(0);
+    run.toolStart('t1');
+    await tick();
+    expect(lines[0].message.content).toBe('texto M2');
+    expect(reads).toEqual([]);
+    run.echo(lines[0].uuid);
+    expect(reads).toEqual([['M2', 'M1']]);
+    expect(run.close()).toBe(0);
+    expect(st.begin(msg('M2'))).toBe('M1');
+    expect(st.begin(msg('M2'))).toBeNull();
+  });
+
+  it('entregue e não lida volta a rodar pela raia', async () => {
+    const { st, open } = setup();
+    const run = open();
+    run.toolStart('t1');
+    st.wait(msg('M2'));
+    await tick();
+    expect(run.close()).toBe(1);
+    expect(st.begin(msg('M2'))).toBeNull();
+  });
+
+  it('passo acaba durante o preparo: segura pra próxima brecha', async () => {
+    let release;
+    const { st, lines, open } = setup(() => new Promise((r) => { release = r; }));
+    const run = open();
+    run.toolStart('t1');
+    st.wait(msg('M2'));
+    run.toolEnd('t1');
+    release('tarde');
+    await tick();
+    expect(lines).toHaveLength(0);
+    run.toolStart('t2');
+    release('agora');
+    await tick();
+    expect(lines).toHaveLength(1);
+  });
+
+  it('recusada não trava as de trás; voz e outra conversa ficam de fora', async () => {
+    const { st, lines, open } = setup(async (m) => (m.id === 'gpt' ? null : m.id));
+    const run = open();
+    st.wait(msg('gpt'));
+    st.wait(msg('voz', { is_voice: true }));
+    st.wait(msg('outra', { session_id: 'x' }));
+    st.wait(msg('M3'));
+    run.toolStart('t1');
+    await tick();
+    expect(lines.map((l) => l.message.content)).toEqual(['M3']);
+  });
+});

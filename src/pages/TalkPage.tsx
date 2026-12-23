@@ -45,6 +45,7 @@ const FOLDER_COLORS = ['#6B8F5E', '#3b82f6', '#8b5cf6', '#ef4444', '#f59e0b', '#
 import { AgentInfoModal } from '@/components/agents/AgentInfoModal';
 import { AgentDetailModal } from '@/components/agents/AgentDetailModal';
 import { getVoiceConfig, ttsBlob, transcribeBlob, quickAck, greetLine, type VoiceConfig } from '@/services/voiceSkill';
+import { isTurnMessage, runningRequest, waitingRequest } from '@/lib/chatTurn';
 import { getCortexConfig, getSessionContextLimit, saveSessionContextLimit, getRoutingForRefs, CONTEXT_LIMIT_MIN, CONTEXT_LIMIT_MAX, CONTEXT_LIMIT_STEP, type RoutingInfo } from '@/services/cortexBrain';
 
 const BUKOWISKI_ID = 'bukowiski-thribus';
@@ -684,19 +685,12 @@ export function TalkPage() {
   // Se ficar 'pending' por ~15s, provavelmente está fora do ar → avisa + reenviar.
   // Última mensagem "de turno" (ignora retornos de demanda que chegam no meio):
   // é ela que diz se há pedido esperando resposta.
-  const turnMsgs = messages.filter((m) => m.meta?.type !== 'demand_callback');
+  const turnMsgs = messages.filter(isTurnMessage);
   const lastTurn = turnMsgs[turnMsgs.length - 1];
   // Pedido aberto (pending/processing) ainda sem resposta streamando depois dele.
   // Não exige ser a ÚLTIMA msg: uma msg retomada após reinício da ponte fica ANTES
   // da resposta parcial que foi fechada — e segue rodando.
-  const waitingMsg = (() => {
-    for (let i = turnMsgs.length - 1; i >= 0; i--) {
-      const m = turnMsgs[i];
-      if (m.role === 'assistant' && m.status === 'processing') return null;
-      if (m.role === 'user') return ['pending', 'processing'].includes(m.status) ? m : null; // pedido fechado = turno acabou
-    }
-    return null;
-  })();
+  const waitingMsg = waitingRequest(messages);
   const lastPending = waitingMsg?.status === 'pending';
   useEffect(() => {
     if (!lastPending) { setBridgeStale(false); return; }
@@ -796,9 +790,7 @@ export function TalkPage() {
   // como cancelar. A ponte cancela pelo id da msg do USUÁRIO (pollCancel + kill),
   // que segue 'processing' até o fim — então é esse id que devolvemos.
   const running = waiting || (lastTurn?.role === 'assistant' && lastTurn.status === 'processing');
-  const runningUserMsgId = running
-    ? ([...messages].reverse().find((m) => m.role === 'user' && ['pending', 'processing'].includes(m.status))?.id ?? null)
-    : null;
+  const runningUserMsgId = running ? (runningRequest(messages)?.id ?? null) : null;
 
   // Aurora reativa — o fundo (tema glass) pulsa quando o Bukowiski pensa e ganha
   // vida quando ele FALA (TTS). Limpa as classes ao desmontar.
@@ -2167,6 +2159,11 @@ export function TalkPage() {
                       >
                         <ListChecks size={12} /> Enviado pro quadro de demandas · o resultado volta aqui
                       </button>
+                    )}
+                    {m.meta?.steered_into && (
+                      <span className="flex items-center gap-1.5 mr-0.5 text-[11px] font-semibold text-creme-faint" title="Ele leu enquanto trabalhava no pedido anterior; a resposta sai junto">
+                        <Check size={12} className="text-brand-bright" /> Lida durante a tarefa
+                      </span>
                     )}
                     {/* horário + ações: hover no desktop, toque na mensagem no celular */}
                     <div className={`items-center gap-1 mr-0.5 flex-wrap justify-end ${isMobile ? (actionsFor === m.id ? 'flex' : 'hidden') : 'flex opacity-0 group-hover:opacity-100 transition-opacity'}`}>

@@ -48,6 +48,7 @@ import {
 import { overLimit, sessionLimit, shouldCompact, summaryCutoff } from './compaction.mjs';
 import { runCodex, readCodexLimits, codexUnavailable, isGptModel } from './codex-engine.mjs';
 import { makeKeyLock } from './key-lock.mjs';
+import { makeSteering, userLine } from './steering.mjs';
 import { spawn, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, mkdirSync, writeFileSync, readdirSync, existsSync, rmSync } from 'node:fs';
@@ -144,6 +145,9 @@ const MIN_CONTEXT_LIMIT = 100_000;
 // subagentes demais (custo maior, estourou o teto de gasto). Desligar: BRIDGE_ORCHESTRATE=0.
 const ORCHESTRATE = process.env.BRIDGE_ORCHESTRATE !== '0';
 const DELEGATE_BANDS = [0.6, 0.8];
+// Mensagem no meio da tarefa: a nova é lida ao fim do passo atual, sem esperar a resposta
+// inteira (steering.mjs). Só no Claude e só no chat de texto. Desligar: BRIDGE_STEERING=0.
+const STEERING = process.env.BRIDGE_STEERING !== '0';
 
 // Log com data/hora (fuso Brasil). Sem isso o log não dizia QUANDO a ponte caiu
 // ou reiniciou — impossível correlacionar queda com reboot/deploy.
@@ -887,8 +891,9 @@ function runClaude(prompt, opts = {}) {
   const model = opts.model || BRAIN.model;
   return new Promise((resolve, reject) => {
     // time interno → acesso total; gates ficam por conta da persona do agente
+    const steer = STEERING && opts.steer ? opts.steer : null; // stdin aberto pra mensagem no meio
     const args = [
-      '-p', prompt,
+      ...(steer ? ['-p', '--input-format', 'stream-json', '--replay-user-messages'] : ['-p', prompt]),
       ...(opts.noGuard ? [] : ['--append-system-prompt', GUARD]),
       ...(EXCLUDE_DYNAMIC ? ['--exclude-dynamic-system-prompt-sections'] : []),
       // soma aos MCPs do ~/.claude.json (sem --strict-mcp-config)
@@ -925,7 +930,13 @@ function runClaude(prompt, opts = {}) {
     // "💻 <projeto>" gêmea da conversa do painel (mesmo claude_session_id). Ver
     // ~/.claude/hooks/lib/cc-mirror.mjs (guard CC_MIRROR_SKIP).
     env.CC_MIRROR_SKIP = '1';
-    const child = spawn('claude', args, { stdio: ['ignore', 'pipe', 'pipe'], env, cwd: opts.cwd || undefined });
+    const child = spawn('claude', args, { stdio: [steer ? 'pipe' : 'ignore', 'pipe', 'pipe'], env, cwd: opts.cwd || undefined });
+    let run = null;
+    if (steer) {
+      child.stdin.on('error', () => { /* claude já saiu */ });
+      child.stdin.write(userLine(prompt));
+      run = steering.open({ ...steer, write: (line) => child.stdin.write(line) });
+    }
     activeChildren.add(child);
     child.on('exit', () => activeChildren.delete(child));
     if (opts.onSpawn) { try { opts.onSpawn(child); } catch { /* noop */ } }
@@ -973,6 +984,7 @@ function runClaude(prompt, opts = {}) {
         sessionAnnounced = true;
         try { opts.onSession(evt.session_id); } catch { /* noop */ }
       }
+      if (evt.isReplay) { run?.echo(evt.uuid); return; } // o claude acabou de ler esta mensagem
       // Delta de texto (--include-partial-messages) → acumula e emite pro painel.
       if (evt.type === 'stream_event' && evt.event?.type === 'content_block_delta' && evt.event.delta?.type === 'text_delta') {
         // Nova rajada de texto após uma tool → começa em parágrafo novo. Sem isso a
@@ -991,6 +1003,7 @@ function runClaude(prompt, opts = {}) {
           if (b && b.type === 'tool_use') {
             pendingBreak = true; // próxima rajada de texto começa em parágrafo novo
             usedTools = true;
+            if (!evt.parent_tool_use_id) run?.toolStart(b.id); // passo de subagente não abre brecha
             if (opts.onEvent) {
               try { opts.onEvent({ kind: 'tool', toolUseId: b.id, label: b.name || 'tool', detail: summarizeToolInput(b.input), input: fullInput(b.input) }); }
               catch { /* nunca derruba o parse */ }
@@ -999,13 +1012,18 @@ function runClaude(prompt, opts = {}) {
         }
       } else if (evt.type === 'user' && evt.message && Array.isArray(evt.message.content)) {
         for (const b of evt.message.content) {
+          if (b?.type === 'tool_result' && !evt.parent_tool_use_id) run?.toolEnd(b.tool_use_id);
           if (b && b.type === 'tool_result' && opts.onEvent) {
             try { opts.onEvent({ kind: 'tool_result', toolUseId: b.tool_use_id, result: extractResult(b.content) }); }
             catch { /* nunca derruba o parse */ }
           }
         }
-      } else if (evt.type === 'result') {
+      } else if (evt.type === 'result' && !result) {
         result = parseResultEvent(evt);
+        // Entregue mas não lida (o último passo acabou no mesmo instante): encerra antes
+        // que vire outra rodada aqui dentro; ela roda normal pela raia.
+        if (run?.close()) killTree(child);
+        else if (steer) child.stdin.end();
       }
     };
 
@@ -1019,10 +1037,11 @@ function runClaude(prompt, opts = {}) {
       }
     });
     child.stderr.on('data', (d) => { lastActivity = Date.now(); err += d; });
-    child.on('error', (e) => { clearInterval(timer); reject(e); });
+    child.on('error', (e) => { clearInterval(timer); run?.close(); reject(e); });
     child.on('close', (code) => {
       clearInterval(timer);
       if (buf.trim()) handleLine(buf); // última linha sem \n final
+      run?.close();
       if (result) {
         if (result.isError) reject(new Error(result.text || 'claude retornou erro'));
         else {
@@ -1114,7 +1133,40 @@ async function otherEngineTurns(msg, engine, agent) {
   return `[Enquanto isso, nesta conversa, com o ${engine === 'gpt' ? 'Claude' : 'GPT'} no seu lugar (siga daqui, sem refazer):\n${lines.join('\n')}]\n\n`;
 }
 
+const steering = makeSteering({
+  async prepare(msg) {
+    const [{ data: cur }, { data: sess }] = await Promise.all([
+      sb.from('collaborator_messages').select('status').eq('id', msg.id).maybeSingle(),
+      sb.from('chat_sessions').select('model_override').eq('id', msg.session_id).maybeSingle(),
+    ]);
+    if (cur?.status !== 'processing' || isGptModel(sess?.model_override)) return null;
+    const files = await downloadAttachments(msg.attachments);
+    return (
+      '[O Charles mandou isto ENQUANTO você trabalha. Se muda, corrige ou interrompe a tarefa, ajuste o rumo agora; ' +
+      'se é outro assunto, atenda também sem abandonar a tarefa. A resposta final tem que cobrir os dois.]\n\n' +
+      applyReplyContext(msg.content) + attachNote(files)
+    );
+  },
+  onRead(msg, runMsgId) {
+    inflight.claimed.delete(msg.id); // já está na sessão: reinício da ponte não pode re-enfileirar
+    console.log(`[no meio] msg ${msg.id} lida durante ${runMsgId}`);
+    markSteered(msg, runMsgId);
+  },
+});
+async function markSteered(msg, runMsgId) {
+  const now = new Date().toISOString();
+  const { error } = await sb.from('collaborator_messages')
+    .update({ status: 'done', started_at: now, finished_at: now, meta: { ...(msg.meta || {}), steered_into: runMsgId } })
+    .eq('id', msg.id).eq('status', 'processing');
+  if (error) console.error(`[no meio] marcar ${msg.id}:`, error.message);
+}
+
 async function processMessage(msg) {
+  const steeredInto = steering.begin(msg);
+  if (steeredInto) { // lida no meio da tarefa anterior: a resposta de lá já cobre
+    await markSteered(msg, steeredInto); // de novo, caso a 1ª gravação tenha falhado
+    return;
+  }
   const startedAt = Date.now();
   inflight.claimed.delete(msg.id);
   inflight.chat.add(msg.id);
@@ -1320,6 +1372,7 @@ async function processMessageInner(msg, startedAt) {
     mcpConfig: freefallMcpConfig(msg.agent_id, msg.user_id),
     images: gpt ? files.filter((f) => /^image\//.test(f.mime)).map((f) => f.local) : undefined,
   };
+  if (!gpt && !msg.is_voice && msg.session_id) opts.steer = { sessionId: msg.session_id, msgId: msg.id };
   // Grava o id da sessão do claude ASSIM QUE ela nasce (não só no fim): se a ponte
   // cair no meio, a mensagem re-enfileirada retoma esta sessão com o trabalho feito.
   if (!msg.is_voice && msg.session_id) {
@@ -1594,6 +1647,7 @@ async function tick(teamIds) {
     if (!(await claimRow('collaborator_messages', msg.id, 'pending', 'processing', { started_at: null }))) continue;
     const queuedAt = Date.now();
     inflight.claimed.add(msg.id);
+    if (STEERING) steering.wait(msg);
     runOnLane(`chat:${msg.session_id || msg.id}`, () => processMessage(msg)).catch(async (e) => {
       inflight.claimed.delete(msg.id);
       // Saindo (SIGTERM/SIGINT): o claude morreu POR CAUSA do shutdown — o handler

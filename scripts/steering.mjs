@@ -1,0 +1,94 @@
+/**
+ * Mensagem no meio da tarefa.
+ *
+ * Mensagem nova da mesma conversa entra na raia como sempre, mas também fica "à espera"
+ * aqui. Se há um claude rodando com um passo (tool) em andamento, ela vai pro stdin dele
+ * e é lida quando o passo termina. O CLI ecoa a mensagem (--replay-user-messages) no
+ * momento em que lê: só aí ela conta como lida e sai da fila.
+ *
+ * Só entrega COM passo em andamento: escrevendo a resposta final não há mais onde ler, e a
+ * mensagem viraria outra rodada. Sem leitura, ela segue na raia e roda normal.
+ */
+import { randomUUID } from 'node:crypto';
+
+export const userLine = (text, uuid = randomUUID()) =>
+  `${JSON.stringify({ type: 'user', uuid, message: { role: 'user', content: text } })}\n`;
+
+/**
+ * prepare(msg) → texto pra entregar, ou null se não pode (cancelada, foi pro GPT…).
+ * onRead(msg, runMsgId) → chamado uma vez, quando o claude leu.
+ */
+export function makeSteering({ prepare, onRead }) {
+  const waiting = new Map(); // session_id → [msg]
+  const runs = new Map(); // session_id → run
+  const read = new Map(); // msg lida no meio → pedido em que foi lida, até a raia chegar nela
+
+  const queueOf = (sid) => waiting.get(sid) ?? [];
+  function drop(msg) {
+    const rest = queueOf(msg.session_id).filter((m) => m.id !== msg.id);
+    if (rest.length) waiting.set(msg.session_id, rest);
+    else waiting.delete(msg.session_id);
+  }
+
+  async function pump(run) {
+    if (run.pumping) return;
+    run.pumping = true;
+    try {
+      while (!run.closed && run.tools.size) {
+        const msg = queueOf(run.sessionId).find((m) => !run.refused.has(m.id));
+        if (!msg) break;
+        const text = await prepare(msg).catch(() => null);
+        if (!text) { run.refused.add(msg.id); continue; }
+        // o preparo é assíncrono: o passo pode ter acabado ou a raia já ter pego a mensagem
+        if (run.closed || !run.tools.size || !queueOf(run.sessionId).includes(msg)) break;
+        const uuid = randomUUID();
+        drop(msg);
+        run.sent.set(uuid, msg);
+        run.write(userLine(text, uuid));
+      }
+    } finally {
+      run.pumping = false;
+    }
+  }
+
+  return {
+    /** Mensagem reivindicada: fica à espera de uma brecha enquanto não chega a vez dela. */
+    wait(msg) {
+      if (!msg.session_id || msg.is_voice) return;
+      waiting.set(msg.session_id, [...queueOf(msg.session_id), msg]);
+      const run = runs.get(msg.session_id);
+      if (run) pump(run);
+    },
+    /** Chegou a vez dela na raia: id do pedido em que já foi lida, ou null se é pra rodar. */
+    begin(msg) {
+      if (msg.session_id) drop(msg);
+      const into = read.get(msg.id) ?? null;
+      read.delete(msg.id);
+      return into;
+    },
+    /** Abre a entrega pra um claude rodando nesta conversa. */
+    open({ sessionId, msgId, write }) {
+      const run = { sessionId, write, tools: new Set(), sent: new Map(), refused: new Set(), closed: false, pumping: false };
+      runs.set(sessionId, run);
+      return {
+        toolStart(id) { run.tools.add(id); pump(run); },
+        toolEnd(id) { run.tools.delete(id); },
+        echo(uuid) {
+          const msg = run.sent.get(uuid);
+          if (!msg) return;
+          run.sent.delete(uuid);
+          read.set(msg.id, msgId);
+          onRead(msg, msgId);
+        },
+        /** Fecha e devolve quantas foram entregues mas não lidas (vão rodar pela raia). */
+        close() {
+          run.closed = true;
+          if (runs.get(sessionId) === run) runs.delete(sessionId);
+          const unread = run.sent.size;
+          run.sent.clear();
+          return unread;
+        },
+      };
+    },
+  };
+}
