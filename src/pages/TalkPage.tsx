@@ -71,6 +71,7 @@ function loadVoiceEngine(): VoiceEngine {
  */
 export function TalkPage() {
   const agents = useAppStore((s) => s.agents);
+  const agentsLoading = useAppStore((s) => s.loading);
   const escalations = useAppStore((s) => s.escalations);
   const setVoiceModeActive = useAppStore((s) => s.setVoiceModeActive);
   const setSttBusy = useAppStore((s) => s.setSttBusy);
@@ -1445,6 +1446,13 @@ export function TalkPage() {
 
   if (!chatConfigured) {
     return <div className="p-6 text-creme-mute text-[13px]">Supabase não configurado — defina <code className="font-mono text-creme">.env.local</code>.</div>;
+  }
+  if (!agent && agentsLoading) {
+    return (
+      <div className="p-6 flex items-center gap-2 text-creme-faint text-[13px]">
+        <Loader2 size={14} className="animate-spin" /> Carregando colaboradores…
+      </div>
+    );
   }
   if (!agent) {
     return <div className="p-6 text-creme-faint text-[13px]">Colaborador não encontrado.</div>;

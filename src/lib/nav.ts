@@ -11,7 +11,7 @@ import {
   Brain, Briefcase, Boxes, BookOpen, Plug, Network, Shield, FlaskConical, UserCircle2,
   Inbox, Blocks, Phone, Store, FileBarChart, TestTube2, ShieldCheck, Lightbulb, Handshake, Users,
   Activity, Code2, BookMarked, Smartphone, CreditCard, Rocket, Bell, Webhook, Beaker,
-  Radio, Gauge, FileCheck, Lock, UserCog, MessagesSquare, ListChecks, Clock,
+  Radio, Gauge, FileCheck, Lock, UserCog, MessagesSquare, ListChecks, Clock, Globe,
   type LucideIcon,
 } from 'lucide-react';
 
@@ -116,6 +116,7 @@ export const NAV_ITEMS: NavGroup[] = [
     group: 'Analytics',
     items: [
       { path: '/analytics', label: 'Métricas', icon: BarChart3 },
+      { path: '/sites', label: 'Sites', icon: Globe },
       { path: '/logs', label: 'Logs', icon: Terminal },
     ],
   },
