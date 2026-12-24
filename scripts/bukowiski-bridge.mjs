@@ -49,7 +49,7 @@ import {
 import { overLimit, sessionLimit, shouldCompact, summaryCutoff } from './compaction.mjs';
 import { runCodex, readCodexLimits, codexUnavailable, isGptModel } from './codex-engine.mjs';
 import { makeKeyLock } from './key-lock.mjs';
-import { makeSteering, userLine } from './steering.mjs';
+import { endsAnswer, makeSteering, userLine } from './steering.mjs';
 import { canMove, demandText, resumeNote, runningNote } from './to-team.mjs';
 import {
   claudeLimit, engineMention, engineOfModel, limitMessage, makeLimitBook, offerClaude, pauseLabel, pauseNote, stripMention,
@@ -1063,7 +1063,7 @@ function runClaude(prompt, opts = {}) {
         }
       } else if (evt.type === 'rate_limit_event') {
         rateInfo = evt.rate_limit_info || rateInfo;
-      } else if (evt.type === 'result' && !result) {
+      } else if (endsAnswer(evt) && !result) {
         result = parseResultEvent(evt);
         // Entregue mas não lida (o último passo acabou no mesmo instante): encerra antes
         // que vire outra rodada aqui dentro; ela roda normal pela raia.

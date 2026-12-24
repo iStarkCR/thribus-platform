@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { makeSteering } from './steering.mjs';
+import { endsAnswer, makeSteering } from './steering.mjs';
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const msg = (id, extra = {}) => ({ id, session_id: 's', content: id, ...extra });
@@ -66,5 +66,15 @@ describe('mensagem no meio da tarefa', () => {
     run.toolStart('t1');
     await tick();
     expect(lines.map((l) => l.message.content)).toEqual(['M3']);
+  });
+});
+
+describe('fim da resposta', () => {
+  it('aviso de comando em segundo plano não encerra o pedido', () => {
+    const notice = { type: 'result', num_turns: 0, total_cost_usd: 0, result: '', origin: { kind: 'task-notification' } };
+    expect(endsAnswer(notice)).toBe(false);
+    expect(endsAnswer({ type: 'result', num_turns: 2, total_cost_usd: 0.04, result: 'ok' })).toBe(true);
+    expect(endsAnswer({ type: 'result', is_error: true, result: 'limite' })).toBe(true);
+    expect(endsAnswer({ type: 'assistant' })).toBe(false);
   });
 });

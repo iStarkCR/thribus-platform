@@ -15,6 +15,13 @@ export const userLine = (text, uuid = randomUUID()) =>
   `${JSON.stringify({ type: 'user', uuid, message: { role: 'user', content: text } })}\n`;
 
 /**
+ * Este 'result' encerra a resposta ao pedido? Retomar uma sessão que deixou comando em
+ * segundo plano faz o claude tratar o aviso dele antes, com um 'result' próprio e vazio:
+ * tomá-lo como fim zerava o custo e fechava a entrega de mensagens no meio.
+ */
+export const endsAnswer = (evt) => evt.type === 'result' && evt.origin?.kind !== 'task-notification';
+
+/**
  * prepare(msg, model) → texto pra entregar, ou null se não pode (cancelada, modelo trocado…).
  * onRead(msg, runMsgId) → chamado uma vez, quando o claude leu.
  */
