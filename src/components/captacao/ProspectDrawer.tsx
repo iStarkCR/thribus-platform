@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
+import { clsx } from 'clsx';
 import { Globe, Instagram, Mail, MapPin, MessageCircle, Phone, X, type LucideIcon } from 'lucide-react';
 import { StatusSelect } from '@/components/captacao/ProspectTable';
-import { COMPANY_SIZES, statusPatch, whatsappLink, type CompanySize, type Prospect } from '@/lib/prospects';
+import { COMPANY_SIZES, OFFERS, statusPatch, whatsappLink, type CompanySize, type Prospect } from '@/lib/prospects';
 import type { ProspectPatch } from '@/services/prospects';
 
 interface Props {
@@ -76,6 +77,24 @@ export function ProspectDrawer({ prospect: p, segments, onPatch, onClose }: Prop
             <input type="checkbox" checked={p.worked} onChange={(e) => onPatch({ worked: e.target.checked })} className="w-4 h-4 accent-[rgb(var(--brand))]" />
             Já trabalhado
           </label>
+        </div>
+
+        <div role="group" aria-label="Serviços a ofertar">
+          <span className="block mb-1.5 text-[12.5px] font-semibold text-creme-mute">Serviços a ofertar</span>
+          <div className="flex flex-wrap gap-1.5">
+            {OFFERS.map((o) => {
+              const on = p.offers.includes(o.key);
+              return (
+                <button
+                  key={o.key} type="button" aria-pressed={on}
+                  onClick={() => onPatch({ offers: on ? p.offers.filter((k) => k !== o.key) : [...p.offers, o.key] })}
+                  className={clsx('h-8 px-3 rounded-lg border text-[12.5px] transition-colors', on ? 'bg-brand/20 border-brand/60 text-creme font-semibold' : 'border-default text-creme-dim hover:border-hover')}
+                >
+                  {o.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         <label className="block">

@@ -1,6 +1,6 @@
 import { clsx } from 'clsx';
 import { MessageCircle, Star } from 'lucide-react';
-import { STATUSES, whatsappLink, type Prospect, type ProspectSearch, type ProspectStatus } from '@/lib/prospects';
+import { offerLabels, STATUSES, whatsappLink, type Prospect, type ProspectSearch, type ProspectStatus } from '@/lib/prospects';
 
 interface Props {
   rows: Prospect[];
@@ -44,6 +44,7 @@ export function ProspectTable({ rows, selected, live, onSelect, onOpen, onStatus
                 <td className={td}>
                   <button onClick={() => onOpen(p)} className="block w-full text-left">
                     <span className="block truncate text-[13.5px] font-semibold text-creme hover:underline">{p.name}</span>
+                    {p.offers.length > 0 && <span className="block truncate text-[12px] font-semibold text-brand-bright">{offerLabels(p.offers).join(' · ')}</span>}
                     <span className="block truncate text-[12px] text-creme-mute">{[p.companySize && p.companySize !== 'DEMAIS' && p.companySize, p.segment, p.district || p.city].filter(Boolean).join(' · ')}</span>
                   </button>
                 </td>

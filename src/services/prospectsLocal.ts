@@ -29,7 +29,9 @@ async function run<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRe
 }
 
 let loaded: Promise<Map<string, StoredBase>> | null = null;
-const bases = () => (loaded ??= run('readonly', (s) => s.getAll() as IDBRequest<StoredBase[]>).then((all) => new Map(all.map((b) => [b.id, b]))));
+const bases = () => (loaded ??= run('readonly', (s) => s.getAll() as IDBRequest<StoredBase[]>)
+  // Base guardada antes de um campo existir ganha o valor padrão dele.
+  .then((all) => new Map(all.map((b) => [b.id, { ...b, rows: b.rows.map((p) => ({ ...emptyProspect(), ...p })) }]))));
 const save = (b: StoredBase) => run('readwrite', (s) => s.put(b));
 
 async function base(id: string): Promise<StoredBase> {

@@ -1,5 +1,5 @@
 /**
- * Captação — service (tabelas prospect_*, migrations 20261223_prospects.sql e 20261224_prospects_worked.sql).
+ * Captação — service (tabelas prospect_*, migrations 20261223_prospects.sql, 20261224_prospects_worked.sql e 20261224_prospects_offers.sql).
  *
  * A pesquisa no Google é uma linha em `prospect_searches`: quem executa é a ponte,
  * no Mac (scripts/prospect-search.mjs). Sem Supabase, as bases ficam no navegador e
@@ -18,7 +18,7 @@ export const PAGE_SIZE = 50;
 
 /** O que uma ação em massa atinge: as linhas marcadas ou tudo que o filtro mostra. */
 export type ProspectTarget = { ids: string[] } | { filter: ProspectFilter };
-export type ProspectPatch = Partial<Pick<Prospect, 'segment' | 'status' | 'worked' | 'companySize' | 'notes'>>;
+export type ProspectPatch = Partial<Pick<Prospect, 'segment' | 'status' | 'worked' | 'companySize' | 'offers' | 'notes'>>;
 export interface SearchRequest { baseId: string; terms: SearchTerm[]; place: string; depth: number }
 
 export interface ProspectStore {
@@ -41,7 +41,7 @@ export interface ProspectStore {
 // ─── Supabase ──────────────────────────────────────────────────────────────
 
 const ROW_COLUMNS =
-  'id, base_id, name, segment, category, phone, whatsapp, email, instagram, website, maps_url, city, district, state, address, cnpj, rating, reviews, status, worked, company_size, notes, extra, created_at';
+  'id, base_id, name, segment, category, phone, whatsapp, email, instagram, website, maps_url, city, district, state, address, cnpj, rating, reviews, status, worked, company_size, offers, notes, extra, created_at';
 
 interface Row extends Omit<ProspectInput, 'mapsUrl' | 'rating' | 'companySize'> {
   id: string; base_id: string; maps_url: string; company_size: ProspectInput['companySize']; rating: number | string | null; created_at: string;
@@ -66,6 +66,7 @@ interface Filterable {
   neq(col: string, v: string): Filterable;
   in(col: string, v: string[]): Filterable;
   ilike(col: string, v: string): Filterable;
+  contains(col: string, v: string[]): Filterable;
 }
 
 /** Os mesmos filtros valem para select, update e delete; o tipo do builder volta intacto. */
@@ -78,6 +79,8 @@ function applyTarget<Q>(query: Q, target: ProspectTarget): Q {
   if (f.status) q = q.eq('status', f.status);
   if (f.worked !== null) q = q.eq('worked', f.worked);
   if (f.companySize) q = q.eq('company_size', f.companySize);
+  if (f.offer === 'none') q = q.eq('offers', '{}');
+  else if (f.offer) q = q.contains('offers', [f.offer]);
   if (f.city) q = q.eq('city', f.city);
   for (const c of f.has) q = q.neq(c, '');
   const text = fold(f.text);

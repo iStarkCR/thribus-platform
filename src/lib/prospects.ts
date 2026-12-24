@@ -3,7 +3,7 @@
  * filtros e a leitura das colunas de uma planilha.
  *
  * `prospectKey` e `mergeProspect` espelham `prospect_key` e `prospects_merge` da
- * migration 20261224_prospects_worked.sql: mudou aqui, muda lá.
+ * migration 20261224_prospects_offers.sql: mudou aqui, muda lá.
  */
 
 export const STATUSES = [
@@ -24,6 +24,20 @@ export const COMPANY_SIZES = [
   { key: 'DEMAIS', label: 'Média ou grande' },
 ] as const;
 export type CompanySize = (typeof COMPANY_SIZES)[number]['key'] | '';
+
+/** Serviços da Thribus que dá para ofertar. Serviço novo entra só aqui: o banco aceita qualquer chave. */
+export const OFFERS = [
+  { key: 'colaboradores', label: 'Colaboradores', match: /colaborador/ },
+  { key: 'platform', label: 'Platform', match: /platform|plataforma/ },
+  { key: 'bi', label: 'BI', match: /\bbi\b|business intelligence|dashboard/ },
+  { key: 'credito', label: 'Crédito', match: /credito|emprestimo/ },
+  { key: 'talki', label: 'Talki', match: /talki/ },
+  { key: 'barberai', label: 'BarberAI', match: /barber ?ai/ },
+  { key: 'automacao', label: 'Automação', match: /automac/ },
+  { key: 'site', label: 'Site', match: /\bsites?\b|landing/ },
+  { key: 'outros', label: 'Outros', match: /\boutros?\b/ },
+] as const;
+export type Offer = (typeof OFFERS)[number]['key'];
 
 export interface ProspectInput {
   name: string;
@@ -47,6 +61,8 @@ export interface ProspectInput {
   worked: boolean;
   /** Vazio quando a planilha não informa: CNPJ sozinho não diz o porte. */
   companySize: CompanySize;
+  /** Serviços da Thribus que fazem sentido para o lead; vazio = a definir. */
+  offers: Offer[];
   notes: string;
   /** Colunas da planilha que não têm campo próprio, com o nome original. */
   extra: Record<string, string>;
@@ -77,6 +93,8 @@ export interface ProspectFilter {
   status: ProspectStatus | null;
   worked: boolean | null;
   companySize: CompanySize | null;
+  /** 'none' = ainda sem serviço definido. */
+  offer: Offer | 'none' | null;
   city: string | null;
   has: Contact[];
 }
@@ -88,6 +106,9 @@ export interface ProspectFacets {
   instagram: number;
   worked: number;
   sizes: Record<string, number>;
+  offers: Record<string, number>;
+  /** Leads com pelo menos um serviço. */
+  offered: number;
   segments: Record<string, number>;
   statuses: Record<string, number>;
   cities: Record<string, number>;
@@ -230,6 +251,7 @@ export function mergeProspect<T extends ProspectInput>(old: T, next: ProspectInp
   if (out.segment === UNCLASSIFIED) out.segment = next.segment;
   out.worked = old.worked || next.worked;
   out.companySize ||= next.companySize;
+  if (!out.offers.length) out.offers = next.offers;
   out.rating = next.rating ?? old.rating;
   out.reviews = next.reviews ?? old.reviews;
   return out;
@@ -255,6 +277,7 @@ export function matches(p: Prospect, f: ProspectFilter): boolean {
   if (f.status && p.status !== f.status) return false;
   if (f.worked !== null && p.worked !== f.worked) return false;
   if (f.companySize && p.companySize !== f.companySize) return false;
+  if (f.offer === 'none' ? p.offers.length : f.offer && !p.offers.includes(f.offer)) return false;
   if (f.city && p.city !== f.city) return false;
   if (f.has.some((c) => !p[c])) return false;
   return !f.text || searchText(p).includes(fold(f.text));
@@ -267,12 +290,14 @@ export function sortProspects(rows: Prospect[], sort: ProspectSort): Prospect[] 
 }
 
 export function countFacets(rows: Prospect[]): ProspectFacets {
-  const out: ProspectFacets = { total: rows.length, phone: 0, email: 0, instagram: 0, worked: 0, sizes: {}, segments: {}, statuses: {}, cities: {} };
+  const out: ProspectFacets = { total: rows.length, phone: 0, email: 0, instagram: 0, worked: 0, sizes: {}, offers: {}, offered: 0, segments: {}, statuses: {}, cities: {} };
   const add = (into: Record<string, number>, k: string) => { if (k) into[k] = (into[k] ?? 0) + 1; };
   for (const p of rows) {
     for (const c of CONTACTS) if (p[c]) out[c]++;
     if (p.worked) out.worked++;
     add(out.sizes, p.companySize);
+    if (p.offers.length) out.offered++;
+    for (const o of p.offers) add(out.offers, o);
     add(out.segments, p.segment);
     add(out.statuses, p.status);
     add(out.cities, p.city);
@@ -304,6 +329,7 @@ export const COLUMN_FIELDS: { key: Exclude<ColumnTarget, 'extra' | 'skip'>; labe
   { key: 'status', label: 'Status', names: ['status do contato', 'status contato'] },
   { key: 'worked', label: 'Já trabalhado', names: ['ja trabalhado', 'trabalhado', 'lead trabalhado', 'ja contatado', 'ja abordado'] },
   { key: 'companySize', label: 'Porte', names: ['porte na receita', 'porte', 'porte da empresa'] },
+  { key: 'offers', label: 'Serviço', names: ['servico', 'servicos', 'servico a ofertar', 'produto de entrada', 'produto sugerido', 'uso sugerido', 'oferta'] },
   { key: 'notes', label: 'Observações', names: ['observacoes', 'observacao', 'notas', 'obs'] },
 ];
 
@@ -371,13 +397,20 @@ export function parseCompanySize(v: string): CompanySize {
   return '';
 }
 
+export function parseOffers(v: string): Offer[] {
+  const t = fold(v);
+  return OFFERS.filter((o) => o.match.test(t)).map((o) => o.key);
+}
+
+export const offerLabels = (offers: Offer[]): string[] => OFFERS.filter((o) => offers.includes(o.key)).map((o) => o.label);
+
 /** Mudar o status para qualquer coisa além de "Novo" já é ter trabalhado o lead. */
 export const statusPatch = (status: ProspectStatus): { status: ProspectStatus; worked?: true } =>
   (status === 'novo' ? { status } : { status, worked: true });
 
 export const emptyProspect = (): ProspectInput => ({
   name: '', segment: '', category: '', phone: '', whatsapp: '', email: '', instagram: '', website: '', mapsUrl: '',
-  city: '', district: '', state: '', address: '', cnpj: '', rating: null, reviews: null, status: 'novo', worked: false, companySize: '', notes: '', extra: {},
+  city: '', district: '', state: '', address: '', cnpj: '', rating: null, reviews: null, status: 'novo', worked: false, companySize: '', offers: [], notes: '', extra: {},
 });
 
 export function readProspects(table: SheetTable, columns: ColumnTarget[]): ProspectInput[] {
@@ -410,6 +443,10 @@ export function readProspects(table: SheetTable, columns: ColumnTarget[]): Prosp
         case 'reviews': p.reviews = parseNumber(text); break;
         case 'status': p.status = parseStatus(text); break;
         case 'worked': p.worked = parseWorked(text); break;
+        case 'offers':
+          p.offers = parseOffers(text);
+          if (!p.offers.length) p.extra[table.header[c]] = text;
+          break;
         case 'companySize':
           p.companySize = parseCompanySize(text);
           if (!p.companySize) p.extra[table.header[c]] = text;
@@ -449,7 +486,8 @@ export function toCsv(rows: Prospect[]): string {
         : f.key === 'status' ? STATUSES.find((s) => s.key === p.status)?.label ?? p.status
           : f.key === 'worked' ? (p.worked ? 'Sim' : 'Não')
             : f.key === 'companySize' ? COMPANY_SIZES.find((s) => s.key === p.companySize)?.label ?? ''
-              : p[f.key],
+              : f.key === 'offers' ? offerLabels(p.offers).join(', ')
+                : p[f.key],
     )),
     ...extras.map((k) => cell(p.extra[k] ?? '')),
   ].join(';'));

@@ -9,8 +9,8 @@ import { SearchCard, type NewSearch } from '@/components/captacao/SearchCard';
 import { useAppStore } from '@/hooks/useAppStore';
 import { downloadFile } from '@/lib/ideaSimExport';
 import {
-  COMPANY_SIZES, isActive, STATUSES, statusPatch, toCsv,
-  type CompanySize, type Contact, type Prospect, type ProspectBase, type ProspectFacets, type ProspectFilter,
+  COMPANY_SIZES, isActive, OFFERS, STATUSES, statusPatch, toCsv,
+  type CompanySize, type Contact, type Offer, type Prospect, type ProspectBase, type ProspectFacets, type ProspectFilter,
   type ProspectInput, type ProspectSearch, type ProspectSort, type ProspectStatus,
 } from '@/lib/prospects';
 import { listAll, PAGE_SIZE, prospectStore, type ProspectPatch, type ProspectTarget } from '@/services/prospects';
@@ -21,8 +21,8 @@ const byCount = (r: Record<string, number>) => Object.entries(r).sort((a, b) => 
 const toast = (msg: string, tone: 'green' | 'amber' | 'red' = 'green') => useAppStore.getState().addToast(msg, tone);
 const fail = (e: unknown) => toast((e as Error).message || 'Falha inesperada', 'red');
 
-const NO_FILTER: ProspectFilter = { baseId: null, text: '', segment: null, status: null, worked: null, companySize: null, city: null, has: [] };
-const NO_FACETS: ProspectFacets = { total: 0, phone: 0, email: 0, instagram: 0, worked: 0, sizes: {}, segments: {}, statuses: {}, cities: {} };
+const NO_FILTER: ProspectFilter = { baseId: null, text: '', segment: null, status: null, worked: null, companySize: null, offer: null, city: null, has: [] };
+const NO_FACETS: ProspectFacets = { total: 0, phone: 0, email: 0, instagram: 0, worked: 0, sizes: {}, offers: {}, offered: 0, segments: {}, statuses: {}, cities: {} };
 const KPIS: { key: Contact; label: string }[] = [
   { key: 'phone', label: 'Telefones' }, { key: 'instagram', label: 'Instagrams' }, { key: 'email', label: 'E-mails' },
 ];
@@ -97,7 +97,7 @@ export function CaptacaoPage() {
   const base = bases.find((b) => b.id === filter.baseId) ?? null;
   const total = data?.total ?? 0;
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  const filtered = !!(filter.text || filter.segment || filter.status || filter.worked !== null || filter.companySize || filter.city || filter.has.length);
+  const filtered = !!(filter.text || filter.segment || filter.status || filter.worked !== null || filter.companySize || filter.offer || filter.city || filter.has.length);
   const picked = wholeFilter ? total : selected.size;
   const target: ProspectTarget = wholeFilter ? { filter } : { ids: [...selected] };
 
@@ -242,6 +242,7 @@ export function CaptacaoPage() {
                 )}
                 <button onClick={bulkClass} className="btn btn-ghost">Mudar classe</button>
                 <Picker label="Mudar status" options={STATUSES.map((s) => [s.key, s.label])} onPick={(s) => bulk(prospectStore.update(target, statusPatch(s as ProspectStatus)), 'Status atualizado')} />
+                <Picker label="Definir serviço" options={[...OFFERS.map((o): [string, string] => [o.key, o.label]), ['none', 'A definir']]} onPick={(o) => bulk(prospectStore.update(target, { offers: o === 'none' ? [] : [o as Offer] }), 'Serviço definido')} />
                 <Picker label="Já trabalhado" options={[['sim', 'Marcar como trabalhado'], ['nao', 'Marcar como não trabalhado']]} onPick={(v) => bulk(prospectStore.update(target, { worked: v === 'sim' }), v === 'sim' ? 'Marcados como trabalhados' : 'Marcados como não trabalhados')} />
                 <Picker label="Mover para" options={[['nova', 'Nova base…'], ...bases.filter((b) => b.id !== filter.baseId).map((b): [string, string] => [b.id, b.name])]} onPick={bulkMove} />
                 <button onClick={exportCsv} className="btn btn-ghost"><Download size={13} /> Exportar</button>
@@ -262,6 +263,11 @@ export function CaptacaoPage() {
                   <option value="">Trabalhados ou não</option>
                   <option value="sim">Já trabalhados ({n(facets.worked)})</option>
                   <option value="nao">Não trabalhados ({n(facets.total - facets.worked)})</option>
+                </select>
+                <select value={filter.offer ?? ''} onChange={(e) => patchFilter({ offer: (e.target.value || null) as Offer | 'none' | null })} aria-label="Serviço" className="input !w-auto !py-2 !text-[13px]">
+                  <option value="">Todos os serviços</option>
+                  {OFFERS.map((o) => <option key={o.key} value={o.key}>{o.label} ({n(facets.offers[o.key] ?? 0)})</option>)}
+                  <option value="none">A definir ({n(facets.total - facets.offered)})</option>
                 </select>
                 {Object.keys(facets.sizes).length > 0 && (
                   <select value={filter.companySize ?? ''} onChange={(e) => patchFilter({ companySize: (e.target.value || null) as CompanySize | null })} aria-label="Porte" className="input !w-auto !py-2 !text-[13px]">

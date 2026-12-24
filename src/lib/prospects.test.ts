@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   classify, cleanEmail, countFacets, dedupe, emptyProspect, findHeaderRow, formatPhone, guessColumns, instagramHandle, mergeProspect, parseAddress,
-  matches, parseCompanySize, parseStatus, prospectKey, readProspects, statusPatch, toCsv, whatsappLink, type Prospect, type SheetTable,
+  matches, parseCompanySize, parseOffers, parseStatus, prospectKey, readProspects, statusPatch, toCsv, whatsappLink, type Prospect, type SheetTable,
 } from '@/lib/prospects';
 
 const make = (p: Partial<Prospect>): Prospect => ({ ...emptyProspect(), id: '1', baseId: 'b', createdAt: '', ...p });
@@ -110,9 +110,32 @@ describe('já trabalhado e porte', () => {
   });
   it('filtra e conta', () => {
     const rows = [make({ name: 'A', worked: true, companySize: 'MEI' }), make({ name: 'B' })];
-    const f = { baseId: null, text: '', segment: null, status: null, worked: null, companySize: null, city: null, has: [] };
+    const f = { baseId: null, text: '', segment: null, status: null, worked: null, companySize: null, offer: null, city: null, has: [] };
     expect(rows.filter((p) => matches(p, { ...f, worked: false })).map((p) => p.name)).toEqual(['B']);
     expect(rows.filter((p) => matches(p, { ...f, companySize: 'MEI' })).map((p) => p.name)).toEqual(['A']);
     expect(countFacets(rows)).toMatchObject({ worked: 1, sizes: { MEI: 1 } });
+  });
+});
+
+describe('serviço a ofertar', () => {
+  it('lê os nomes que as listas usam, inclusive mais de um', () => {
+    expect(['Thribus BI', 'Colaborador Digital', 'Thribus Platform', 'Crédito', 'BI, Colaboradores e Platform', 'Avaliar caso a caso'].map(parseOffers))
+      .toEqual([['bi'], ['colaboradores'], ['platform'], ['credito'], ['colaboradores', 'platform', 'bi'], []]);
+    expect(parseOffers('Mobília')).toEqual([]);
+  });
+  it('importa a coluna, exporta com nome e não troca o que já foi definido', () => {
+    const t = table(['Empresa', 'Produto de entrada'], [['A', 'Thribus BI']]);
+    const [p] = readProspects(t, guessColumns(t));
+    expect(p.offers).toEqual(['bi']);
+    expect(toCsv([make(p)])).toContain('BI');
+    expect(mergeProspect(make({ name: 'A', offers: ['credito'] }), p).offers).toEqual(['credito']);
+    expect(mergeProspect(make({ name: 'A' }), p).offers).toEqual(['bi']);
+  });
+  it('filtra por serviço e por quem está a definir', () => {
+    const rows = [make({ name: 'A', offers: ['bi', 'platform'] }), make({ name: 'B' })];
+    const f = { baseId: null, text: '', segment: null, status: null, worked: null, companySize: null, offer: null, city: null, has: [] };
+    const names = (offer: 'bi' | 'credito' | 'none') => rows.filter((p) => matches(p, { ...f, offer })).map((p) => p.name);
+    expect([names('bi'), names('credito'), names('none')]).toEqual([['A'], [], ['B']]);
+    expect(countFacets(rows)).toMatchObject({ offered: 1, offers: { bi: 1, platform: 1 } });
   });
 });
