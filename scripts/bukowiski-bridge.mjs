@@ -972,6 +972,12 @@ function runClaude(prompt, opts = {}) {
     // "💻 <projeto>" gêmea da conversa do painel (mesmo claude_session_id). Ver
     // ~/.claude/hooks/lib/cc-mirror.mjs (guard CC_MIRROR_SKIP).
     env.CC_MIRROR_SKIP = '1';
+    // Retomar a conversa tem que repetir o pedido anterior byte a byte, senão o cache dela
+    // é regravado inteiro (~20x o preço de reler). Duas coisas mudavam entre processos:
+    // ferramenta MCP já usada some do histórico enquanto o servidor conecta (espera até 5s),
+    // e o contador de tokens entra e sai das instruções por feature flag (fixo em off).
+    env.MCP_CONNECTION_NONBLOCKING ??= '0';
+    env.CLAUDE_CODE_TOTAL_TOKENS_REMINDER = 'off';
     const child = spawn('claude', args, { stdio: [steer ? 'pipe' : 'ignore', 'pipe', 'pipe'], env, cwd: opts.cwd || undefined });
     let run = null;
     if (steer) {
