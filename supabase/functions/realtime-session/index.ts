@@ -11,6 +11,7 @@
 // Deploy: supabase functions deploy realtime-session
 
 import { createClient } from 'jsr:@supabase/supabase-js@2';
+import { toOpenAIRealtimeTools } from '../_shared/voiceTools.ts';
 
 const cors = {
   'Access-Control-Allow-Origin': '*',
@@ -21,33 +22,7 @@ const json = (b: unknown, s = 200) => new Response(JSON.stringify(b), { status: 
 
 const VOICES = new Set(['ash', 'ballad', 'coral', 'echo', 'sage', 'shimmer', 'verse', 'marin', 'cedar', 'alloy']);
 
-const TOOLS = [
-  {
-    type: 'function',
-    name: 'perguntar_bukowiski',
-    description:
-      'Delega ao Bukowiski completo (Claude com acesso a sistemas, dados, memória, código, VPS, clientes, agenda, financeiro). ' +
-      'Use SÓ quando precisar de dado ao vivo dos sistemas, memória antiga fora do contexto ou executar uma ação. ' +
-      'NÃO use para conversa, opinião, estratégia, brainstorm, explicação ou o que já está no contexto — responda direto. ' +
-      'Pode levar de segundos a minutos.',
-    parameters: {
-      type: 'object',
-      properties: {
-        pedido: {
-          type: 'string',
-          description: 'O pedido completo e autocontido, em PT-BR, com todo o contexto necessário da conversa (nomes, números, o que o usuário quer).',
-        },
-      },
-      required: ['pedido'],
-    },
-  },
-  {
-    type: 'function',
-    name: 'encerrar_voz',
-    description: 'Encerra o modo voz quando o usuário pede para parar/sair/desligar a conversa por voz.',
-    parameters: { type: 'object', properties: {} },
-  },
-];
+const TOOLS = toOpenAIRealtimeTools();
 
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });

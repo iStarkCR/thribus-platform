@@ -10,6 +10,8 @@
  * - VAD adaptativo, menos sensível, com silêncio mais longo (não corta no meio).
  */
 
+import type { VoiceEngine } from '@/lib/voice/engine';
+
 // Logs de diagnóstico do VAD/voz — o da linha do RMS roda a cada frame de áudio
 // (serializa string síncrona, trava a main thread com DevTools aberto). Liga só
 // quando for depurar voz.
@@ -59,7 +61,7 @@ export interface VoiceControllerOpts {
 const SILENCE_1S = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=';
 
 // Tira markdown pra fala soar natural.
-function cleanForSpeech(s: string): string {
+export function cleanForSpeech(s: string): string {
   return (s || '')
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/`([^`]+)`/g, '$1')
@@ -72,7 +74,7 @@ function cleanForSpeech(s: string): string {
 }
 
 // Extrai frases COMPLETAS de um texto acumulado; devolve o resto pendente.
-function extractSentences(text: string): { sentences: string[]; remaining: string } {
+export function extractSentences(text: string): { sentences: string[]; remaining: string } {
   if (!text) return { sentences: [], remaining: '' };
   const sentences: string[] = [];
   const re = /[^.!?;:\n]+[.!?;:\n]+/g;
@@ -85,7 +87,8 @@ function extractSentences(text: string): { sentences: string[]; remaining: strin
   return { sentences, remaining: text.slice(last) };
 }
 
-export class VoiceController {
+export class VoiceController implements VoiceEngine {
+  readonly id = 'classic' as const;
   private o: VoiceControllerOpts;
   private state: VoiceState = 'idle';
   private cancelled = false;
