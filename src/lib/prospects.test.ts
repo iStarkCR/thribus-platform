@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
-  classify, cleanEmail, dedupe, emptyProspect, findHeaderRow, formatPhone, guessColumns, instagramHandle, mergeProspect, parseAddress,
-  parseStatus, prospectKey, readProspects, toCsv, whatsappLink, type Prospect, type SheetTable,
+  classify, cleanEmail, countFacets, dedupe, emptyProspect, findHeaderRow, formatPhone, guessColumns, instagramHandle, mergeProspect, parseAddress,
+  matches, parseCompanySize, parseStatus, prospectKey, readProspects, statusPatch, toCsv, whatsappLink, type Prospect, type SheetTable,
 } from '@/lib/prospects';
 
 const make = (p: Partial<Prospect>): Prospect => ({ ...emptyProspect(), id: '1', baseId: 'b', createdAt: '', ...p });
@@ -85,5 +85,34 @@ describe('planilha', () => {
     expect(csv).toContain(';+55 85 3222-1111;');
     expect(csv).toContain('https://instagram.com/sol');
     expect(csv).toContain(';4,5;');
+  });
+});
+
+describe('já trabalhado e porte', () => {
+  it('lê o porte como a Receita escreve e não inventa quando não sabe', () => {
+    expect(['MEI', 'Microempresa', 'ME', 'Pequeno porte (EPP)', 'Demais (médio/grande)', 'Não localizado', ''].map(parseCompanySize))
+      .toEqual(['MEI', 'ME', 'ME', 'EPP', 'DEMAIS', '', '']);
+  });
+  it('importa as colunas; porte desconhecido fica guardado como veio', () => {
+    const t = table(['Empresa', 'Já trabalhado', 'Porte na Receita', 'Status do contato'], [
+      ['A', 'Sim', 'MEI', 'Novo'], ['B', 'Não', 'Não localizado', 'Novo'], ['C', '', '', 'Contatado'],
+    ]);
+    const rows = readProspects(t, guessColumns(t));
+    expect(rows.map((p) => [p.worked, p.companySize])).toEqual([[true, 'MEI'], [false, ''], [true, '']]);
+    expect(rows[1].extra).toEqual({ 'Porte na Receita': 'Não localizado' });
+  });
+  it('sair de Novo marca como trabalhado; voltar não desmarca', () => {
+    expect(statusPatch('contatado')).toEqual({ status: 'contatado', worked: true });
+    expect(statusPatch('novo')).toEqual({ status: 'novo' });
+  });
+  it('subir de novo não apaga a marca', () => {
+    expect(mergeProspect(make({ name: 'X', worked: true }), make({ name: 'X', companySize: 'ME' }))).toMatchObject({ worked: true, companySize: 'ME' });
+  });
+  it('filtra e conta', () => {
+    const rows = [make({ name: 'A', worked: true, companySize: 'MEI' }), make({ name: 'B' })];
+    const f = { baseId: null, text: '', segment: null, status: null, worked: null, companySize: null, city: null, has: [] };
+    expect(rows.filter((p) => matches(p, { ...f, worked: false })).map((p) => p.name)).toEqual(['B']);
+    expect(rows.filter((p) => matches(p, { ...f, companySize: 'MEI' })).map((p) => p.name)).toEqual(['A']);
+    expect(countFacets(rows)).toMatchObject({ worked: 1, sizes: { MEI: 1 } });
   });
 });

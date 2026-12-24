@@ -275,9 +275,12 @@
       0 22px 48px -20px rgb(var(--shadow-ink) / 0.65);
   }
 
-  /* Entrada de página — fade + leve subida (curto, não atrapalha) */
+  /* Entrada de página — fade + leve subida (curto, não atrapalha).
+   * `backwards`, nunca `both`: animação de transform retida no fim faz o wrapper
+   * virar o referencial dos `position: fixed`, e o modal abre no meio da PÁGINA
+   * (fora da janela quando ela é longa: só o fundo escuro aparece). */
   .page-enter {
-    animation: pageEnter .34s var(--ease-out) both;
+    animation: pageEnter .34s var(--ease-out) backwards;
   }
 
   /* ─── Liquid Glass (ligado por padrão via <html class="glass">) ─────────────

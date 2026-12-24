@@ -10,17 +10,18 @@ interface Props {
   onSelect: (ids: string[], on: boolean) => void;
   onOpen: (p: Prospect) => void;
   onStatus: (p: Prospect, status: ProspectStatus) => void;
+  onWorked: (p: Prospect, worked: boolean) => void;
 }
 
 const th = 'px-2.5 py-2.5 text-left text-[12.5px] font-medium text-creme-mute whitespace-nowrap';
 const td = 'px-2.5 py-2 text-[13px] text-creme-dim align-middle';
 
-export function ProspectTable({ rows, selected, live, onSelect, onOpen, onStatus }: Props) {
+export function ProspectTable({ rows, selected, live, onSelect, onOpen, onStatus, onWorked }: Props) {
   const allOn = rows.length > 0 && rows.every((r) => selected.has(r.id));
   const reading = live?.status === 'running' ? live.terms[live.term]?.segment : null;
   return (
     <div className="overflow-x-auto">
-      <table className="w-full min-w-[740px] table-fixed border-collapse">
+      <table className="w-full min-w-[830px] table-fixed border-collapse">
         <thead>
           <tr className="border-b border-default">
             <th className="w-10 pl-4 text-left"><input type="checkbox" aria-label="Marcar a página" checked={allOn} onChange={(e) => onSelect(rows.map((r) => r.id), e.target.checked)} className="w-4 h-4 accent-[rgb(var(--brand))] align-middle" /></th>
@@ -29,6 +30,7 @@ export function ProspectTable({ rows, selected, live, onSelect, onOpen, onStatus
             <th className={clsx(th, 'w-[17%]')}>Instagram</th>
             <th className={clsx(th, 'w-[21%]')}>E-mail</th>
             <th className={clsx(th, 'w-[64px] hidden min-[1600px]:table-cell')}>Nota</th>
+            <th className={clsx(th, 'w-[92px] text-center')}>Trabalhado</th>
             <th className={clsx(th, 'w-[122px]')}>Status</th>
           </tr>
         </thead>
@@ -42,7 +44,7 @@ export function ProspectTable({ rows, selected, live, onSelect, onOpen, onStatus
                 <td className={td}>
                   <button onClick={() => onOpen(p)} className="block w-full text-left">
                     <span className="block truncate text-[13.5px] font-semibold text-creme hover:underline">{p.name}</span>
-                    <span className="block truncate text-[12px] text-creme-mute">{[p.segment, p.district || p.city].filter(Boolean).join(' · ')}</span>
+                    <span className="block truncate text-[12px] text-creme-mute">{[p.companySize && p.companySize !== 'DEMAIS' && p.companySize, p.segment, p.district || p.city].filter(Boolean).join(' · ')}</span>
                   </button>
                 </td>
                 <td className={clsx(td, 'whitespace-nowrap tabular-nums')}>
@@ -62,6 +64,7 @@ export function ProspectTable({ rows, selected, live, onSelect, onOpen, onStatus
                 <td className={clsx(td, 'whitespace-nowrap tabular-nums hidden min-[1600px]:table-cell')}>
                   {p.rating != null && <span className="inline-flex items-center gap-1"><Star size={12} className="text-gold fill-current" />{p.rating.toLocaleString('pt-BR', { minimumFractionDigits: 1 })}</span>}
                 </td>
+                <td className={clsx(td, 'text-center')}><input type="checkbox" aria-label={`${p.name} já foi trabalhado`} checked={p.worked} onChange={(e) => onWorked(p, e.target.checked)} className="w-4 h-4 accent-[rgb(var(--brand))] align-middle" /></td>
                 <td className={clsx(td, 'pr-4')}><StatusSelect value={p.status} label={`Status de ${p.name}`} onChange={(s) => onStatus(p, s)} /></td>
               </tr>
             );

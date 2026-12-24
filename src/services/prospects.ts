@@ -1,5 +1,5 @@
 /**
- * Captação — service (tabelas prospect_*, migration 20261223_prospects.sql).
+ * Captação — service (tabelas prospect_*, migrations 20261223_prospects.sql e 20261224_prospects_worked.sql).
  *
  * A pesquisa no Google é uma linha em `prospect_searches`: quem executa é a ponte,
  * no Mac (scripts/prospect-search.mjs). Sem Supabase, as bases ficam no navegador e
@@ -18,7 +18,7 @@ export const PAGE_SIZE = 50;
 
 /** O que uma ação em massa atinge: as linhas marcadas ou tudo que o filtro mostra. */
 export type ProspectTarget = { ids: string[] } | { filter: ProspectFilter };
-export type ProspectPatch = Partial<Pick<Prospect, 'segment' | 'status' | 'notes'>>;
+export type ProspectPatch = Partial<Pick<Prospect, 'segment' | 'status' | 'worked' | 'companySize' | 'notes'>>;
 export interface SearchRequest { baseId: string; terms: SearchTerm[]; place: string; depth: number }
 
 export interface ProspectStore {
@@ -41,14 +41,14 @@ export interface ProspectStore {
 // ─── Supabase ──────────────────────────────────────────────────────────────
 
 const ROW_COLUMNS =
-  'id, base_id, name, segment, category, phone, whatsapp, email, instagram, website, maps_url, city, district, state, address, cnpj, rating, reviews, status, notes, extra, created_at';
+  'id, base_id, name, segment, category, phone, whatsapp, email, instagram, website, maps_url, city, district, state, address, cnpj, rating, reviews, status, worked, company_size, notes, extra, created_at';
 
-interface Row extends Omit<ProspectInput, 'mapsUrl' | 'rating'> {
-  id: string; base_id: string; maps_url: string; rating: number | string | null; created_at: string;
+interface Row extends Omit<ProspectInput, 'mapsUrl' | 'rating' | 'companySize'> {
+  id: string; base_id: string; maps_url: string; company_size: ProspectInput['companySize']; rating: number | string | null; created_at: string;
 }
 
-const toProspect = ({ base_id, maps_url, created_at, rating, ...r }: Row): Prospect =>
-  ({ ...r, baseId: base_id, mapsUrl: maps_url, createdAt: created_at, rating: rating == null ? null : Number(rating) });
+const toProspect = ({ base_id, maps_url, company_size, created_at, rating, ...r }: Row): Prospect =>
+  ({ ...r, baseId: base_id, mapsUrl: maps_url, companySize: company_size, createdAt: created_at, rating: rating == null ? null : Number(rating) });
 
 const db = () => {
   if (!supabase) throw new Error('Supabase não configurado');
@@ -62,7 +62,7 @@ async function ok<T>(q: PromiseLike<{ data: T; error: { message: string } | null
 }
 
 interface Filterable {
-  eq(col: string, v: string): Filterable;
+  eq(col: string, v: string | boolean): Filterable;
   neq(col: string, v: string): Filterable;
   in(col: string, v: string[]): Filterable;
   ilike(col: string, v: string): Filterable;
@@ -76,6 +76,8 @@ function applyTarget<Q>(query: Q, target: ProspectTarget): Q {
   if (f.baseId) q = q.eq('base_id', f.baseId);
   if (f.segment) q = q.eq('segment', f.segment);
   if (f.status) q = q.eq('status', f.status);
+  if (f.worked !== null) q = q.eq('worked', f.worked);
+  if (f.companySize) q = q.eq('company_size', f.companySize);
   if (f.city) q = q.eq('city', f.city);
   for (const c of f.has) q = q.neq(c, '');
   const text = fold(f.text);
@@ -117,7 +119,7 @@ const remote: ProspectStore = {
   async merge(baseId, rows, onProgress) {
     const out = { added: 0, updated: 0 };
     for (let i = 0; i < rows.length; i += MERGE_CHUNK) {
-      const chunk = rows.slice(i, i + MERGE_CHUNK).map(({ mapsUrl, ...r }) => ({ ...r, maps_url: mapsUrl }));
+      const chunk = rows.slice(i, i + MERGE_CHUNK).map(({ mapsUrl, companySize, ...r }) => ({ ...r, maps_url: mapsUrl, company_size: companySize }));
       const [r] = await ok(db().rpc('prospects_merge', { p_base: baseId, p_rows: chunk })) as { added: number; updated: number }[];
       out.added += r.added;
       out.updated += r.updated;
@@ -125,7 +127,10 @@ const remote: ProspectStore = {
     }
     return out;
   },
-  async update(target, patch) { await ok(applyTarget(db().from('prospects').update(patch), target)); },
+  async update(target, { companySize, ...patch }) {
+    const row = companySize === undefined ? patch : { ...patch, company_size: companySize };
+    await ok(applyTarget(db().from('prospects').update(row), target));
+  },
   async remove(target) { await ok(applyTarget(db().from('prospects').delete(), target)); },
   async move(target, baseId) {
     let ids: string[] = [];

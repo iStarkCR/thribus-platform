@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Globe, Instagram, Mail, MapPin, MessageCircle, Phone, X, type LucideIcon } from 'lucide-react';
 import { StatusSelect } from '@/components/captacao/ProspectTable';
-import { whatsappLink, type Prospect } from '@/lib/prospects';
+import { COMPANY_SIZES, statusPatch, whatsappLink, type CompanySize, type Prospect } from '@/lib/prospects';
 import type { ProspectPatch } from '@/services/prospects';
 
 interface Props {
@@ -61,7 +61,21 @@ export function ProspectDrawer({ prospect: p, segments, onPatch, onClose }: Prop
             />
             <datalist id="captacao-classes">{segments.map((s) => <option key={s} value={s} />)}</datalist>
           </label>
-          <div className="pb-1.5"><StatusSelect value={p.status} label="Status" onChange={(status) => onPatch({ status })} /></div>
+          <div className="pb-1.5"><StatusSelect value={p.status} label="Status" onChange={(status) => onPatch(statusPatch(status))} /></div>
+        </div>
+
+        <div className="grid grid-cols-[1fr_auto] gap-3 items-end">
+          <label className="block">
+            <span className="block mb-1 text-[12.5px] font-semibold text-creme-mute">Porte</span>
+            <select value={p.companySize} onChange={(e) => onPatch({ companySize: e.target.value as CompanySize })} className="input !py-2">
+              <option value="">Não informado</option>
+              {COMPANY_SIZES.map((s) => <option key={s.key} value={s.key}>{s.label}</option>)}
+            </select>
+          </label>
+          <label className="flex items-center gap-2 pb-2.5 text-[13.5px] text-creme-dim cursor-pointer">
+            <input type="checkbox" checked={p.worked} onChange={(e) => onPatch({ worked: e.target.checked })} className="w-4 h-4 accent-[rgb(var(--brand))]" />
+            Já trabalhado
+          </label>
         </div>
 
         <label className="block">

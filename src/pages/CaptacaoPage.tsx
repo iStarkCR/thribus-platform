@@ -9,8 +9,8 @@ import { SearchCard, type NewSearch } from '@/components/captacao/SearchCard';
 import { useAppStore } from '@/hooks/useAppStore';
 import { downloadFile } from '@/lib/ideaSimExport';
 import {
-  isActive, STATUSES, toCsv,
-  type Contact, type Prospect, type ProspectBase, type ProspectFacets, type ProspectFilter,
+  COMPANY_SIZES, isActive, STATUSES, statusPatch, toCsv,
+  type CompanySize, type Contact, type Prospect, type ProspectBase, type ProspectFacets, type ProspectFilter,
   type ProspectInput, type ProspectSearch, type ProspectSort, type ProspectStatus,
 } from '@/lib/prospects';
 import { listAll, PAGE_SIZE, prospectStore, type ProspectPatch, type ProspectTarget } from '@/services/prospects';
@@ -21,8 +21,8 @@ const byCount = (r: Record<string, number>) => Object.entries(r).sort((a, b) => 
 const toast = (msg: string, tone: 'green' | 'amber' | 'red' = 'green') => useAppStore.getState().addToast(msg, tone);
 const fail = (e: unknown) => toast((e as Error).message || 'Falha inesperada', 'red');
 
-const NO_FILTER: ProspectFilter = { baseId: null, text: '', segment: null, status: null, city: null, has: [] };
-const NO_FACETS: ProspectFacets = { total: 0, phone: 0, email: 0, instagram: 0, segments: {}, statuses: {}, cities: {} };
+const NO_FILTER: ProspectFilter = { baseId: null, text: '', segment: null, status: null, worked: null, companySize: null, city: null, has: [] };
+const NO_FACETS: ProspectFacets = { total: 0, phone: 0, email: 0, instagram: 0, worked: 0, sizes: {}, segments: {}, statuses: {}, cities: {} };
 const KPIS: { key: Contact; label: string }[] = [
   { key: 'phone', label: 'Telefones' }, { key: 'instagram', label: 'Instagrams' }, { key: 'email', label: 'E-mails' },
 ];
@@ -97,7 +97,7 @@ export function CaptacaoPage() {
   const base = bases.find((b) => b.id === filter.baseId) ?? null;
   const total = data?.total ?? 0;
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  const filtered = !!(filter.text || filter.segment || filter.status || filter.city || filter.has.length);
+  const filtered = !!(filter.text || filter.segment || filter.status || filter.worked !== null || filter.companySize || filter.city || filter.has.length);
   const picked = wholeFilter ? total : selected.size;
   const target: ProspectTarget = wholeFilter ? { filter } : { ids: [...selected] };
 
@@ -241,7 +241,8 @@ export function CaptacaoPage() {
                   <button onClick={() => setWholeFilter(true)} className="text-[13px] font-semibold text-brand-bright hover:text-creme mr-1">Marcar as {n(total)}</button>
                 )}
                 <button onClick={bulkClass} className="btn btn-ghost">Mudar classe</button>
-                <Picker label="Mudar status" options={STATUSES.map((s) => [s.key, s.label])} onPick={(s) => bulk(prospectStore.update(target, { status: s as ProspectStatus }), 'Status atualizado')} />
+                <Picker label="Mudar status" options={STATUSES.map((s) => [s.key, s.label])} onPick={(s) => bulk(prospectStore.update(target, statusPatch(s as ProspectStatus)), 'Status atualizado')} />
+                <Picker label="Já trabalhado" options={[['sim', 'Marcar como trabalhado'], ['nao', 'Marcar como não trabalhado']]} onPick={(v) => bulk(prospectStore.update(target, { worked: v === 'sim' }), v === 'sim' ? 'Marcados como trabalhados' : 'Marcados como não trabalhados')} />
                 <Picker label="Mover para" options={[['nova', 'Nova base…'], ...bases.filter((b) => b.id !== filter.baseId).map((b): [string, string] => [b.id, b.name])]} onPick={bulkMove} />
                 <button onClick={exportCsv} className="btn btn-ghost"><Download size={13} /> Exportar</button>
                 <button onClick={bulkRemove} className="btn btn-danger"><Trash2 size={13} /> Apagar</button>
@@ -257,6 +258,17 @@ export function CaptacaoPage() {
                   <option value="">Todos os status</option>
                   {STATUSES.map((s) => <option key={s.key} value={s.key}>{s.label} ({n(facets.statuses[s.key] ?? 0)})</option>)}
                 </select>
+                <select value={filter.worked === null ? '' : filter.worked ? 'sim' : 'nao'} onChange={(e) => patchFilter({ worked: e.target.value ? e.target.value === 'sim' : null })} aria-label="Já trabalhado" className="input !w-auto !py-2 !text-[13px]">
+                  <option value="">Trabalhados ou não</option>
+                  <option value="sim">Já trabalhados ({n(facets.worked)})</option>
+                  <option value="nao">Não trabalhados ({n(facets.total - facets.worked)})</option>
+                </select>
+                {Object.keys(facets.sizes).length > 0 && (
+                  <select value={filter.companySize ?? ''} onChange={(e) => patchFilter({ companySize: (e.target.value || null) as CompanySize | null })} aria-label="Porte" className="input !w-auto !py-2 !text-[13px]">
+                    <option value="">Todos os portes</option>
+                    {COMPANY_SIZES.map((s) => <option key={s.key} value={s.key}>{s.label} ({n(facets.sizes[s.key] ?? 0)})</option>)}
+                  </select>
+                )}
                 <select value={filter.city ?? ''} onChange={(e) => patchFilter({ city: e.target.value || null })} aria-label="Cidade" className="input !w-auto max-w-[165px] !py-2 !text-[13px]">
                   <option value="">Todas as cidades</option>
                   {byCount(facets.cities).slice(0, 300).map(([c, count]) => <option key={c} value={c}>{c} ({n(count)})</option>)}
@@ -275,7 +287,7 @@ export function CaptacaoPage() {
           {data && (total > 0 ? (
             <ProspectTable
               rows={data.rows} selected={wholeFilter ? new Set(data.rows.map((r) => r.id)) : selected} live={live}
-              onOpen={setOpen} onStatus={(p, status) => void patchOne(p, { status })}
+              onOpen={setOpen} onStatus={(p, status) => void patchOne(p, statusPatch(status))} onWorked={(p, worked) => void patchOne(p, { worked })}
               onSelect={(ids, on) => {
                 const next = new Set(wholeFilter ? data.rows.map((r) => r.id) : selected);
                 ids.forEach((id) => (on ? next.add(id) : next.delete(id)));

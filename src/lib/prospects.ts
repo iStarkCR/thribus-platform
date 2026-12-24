@@ -3,7 +3,7 @@
  * filtros e a leitura das colunas de uma planilha.
  *
  * `prospectKey` e `mergeProspect` espelham `prospect_key` e `prospects_merge` da
- * migration 20261223_prospects.sql: mudou aqui, muda lá.
+ * migration 20261224_prospects_worked.sql: mudou aqui, muda lá.
  */
 
 export const STATUSES = [
@@ -15,6 +15,15 @@ export const STATUSES = [
   { key: 'descartado', label: 'Descartado', chip: 'chip-red' },
 ] as const;
 export type ProspectStatus = (typeof STATUSES)[number]['key'];
+
+/** Porte da empresa na Receita. MEI até R$ 81 mil/ano, ME até R$ 360 mil, EPP até R$ 4,8 milhões. */
+export const COMPANY_SIZES = [
+  { key: 'MEI', label: 'MEI' },
+  { key: 'ME', label: 'Microempresa (ME)' },
+  { key: 'EPP', label: 'Pequeno porte (EPP)' },
+  { key: 'DEMAIS', label: 'Média ou grande' },
+] as const;
+export type CompanySize = (typeof COMPANY_SIZES)[number]['key'] | '';
 
 export interface ProspectInput {
   name: string;
@@ -34,6 +43,10 @@ export interface ProspectInput {
   rating: number | null;
   reviews: number | null;
   status: ProspectStatus;
+  /** Alguém já abordou esse lead. Independe do status, que diz em que pé está. */
+  worked: boolean;
+  /** Vazio quando a planilha não informa: CNPJ sozinho não diz o porte. */
+  companySize: CompanySize;
   notes: string;
   /** Colunas da planilha que não têm campo próprio, com o nome original. */
   extra: Record<string, string>;
@@ -62,6 +75,8 @@ export interface ProspectFilter {
   text: string;
   segment: string | null;
   status: ProspectStatus | null;
+  worked: boolean | null;
+  companySize: CompanySize | null;
   city: string | null;
   has: Contact[];
 }
@@ -71,6 +86,8 @@ export interface ProspectFacets {
   phone: number;
   email: number;
   instagram: number;
+  worked: number;
+  sizes: Record<string, number>;
   segments: Record<string, number>;
   statuses: Record<string, number>;
   cities: Record<string, number>;
@@ -211,6 +228,8 @@ export function mergeProspect<T extends ProspectInput>(old: T, next: ProspectInp
   const out = { ...old, extra: { ...next.extra, ...old.extra } };
   for (const f of TEXT_FIELDS) if (!out[f]) out[f] = next[f];
   if (out.segment === UNCLASSIFIED) out.segment = next.segment;
+  out.worked = old.worked || next.worked;
+  out.companySize ||= next.companySize;
   out.rating = next.rating ?? old.rating;
   out.reviews = next.reviews ?? old.reviews;
   return out;
@@ -234,6 +253,8 @@ const searchText = (p: ProspectInput) =>
 export function matches(p: Prospect, f: ProspectFilter): boolean {
   if (f.segment && p.segment !== f.segment) return false;
   if (f.status && p.status !== f.status) return false;
+  if (f.worked !== null && p.worked !== f.worked) return false;
+  if (f.companySize && p.companySize !== f.companySize) return false;
   if (f.city && p.city !== f.city) return false;
   if (f.has.some((c) => !p[c])) return false;
   return !f.text || searchText(p).includes(fold(f.text));
@@ -246,10 +267,12 @@ export function sortProspects(rows: Prospect[], sort: ProspectSort): Prospect[] 
 }
 
 export function countFacets(rows: Prospect[]): ProspectFacets {
-  const out: ProspectFacets = { total: rows.length, phone: 0, email: 0, instagram: 0, segments: {}, statuses: {}, cities: {} };
+  const out: ProspectFacets = { total: rows.length, phone: 0, email: 0, instagram: 0, worked: 0, sizes: {}, segments: {}, statuses: {}, cities: {} };
   const add = (into: Record<string, number>, k: string) => { if (k) into[k] = (into[k] ?? 0) + 1; };
   for (const p of rows) {
     for (const c of CONTACTS) if (p[c]) out[c]++;
+    if (p.worked) out.worked++;
+    add(out.sizes, p.companySize);
     add(out.segments, p.segment);
     add(out.statuses, p.status);
     add(out.cities, p.city);
@@ -279,6 +302,8 @@ export const COLUMN_FIELDS: { key: Exclude<ColumnTarget, 'extra' | 'skip'>; labe
   { key: 'rating', label: 'Nota no Google', names: ['nota google', 'avaliacao google', 'nota', 'rating', 'review rating'] },
   { key: 'reviews', label: 'Avaliações', names: ['avaliacoes', 'n avaliacoes', 'n de avaliacoes', 'review count', 'reviews'] },
   { key: 'status', label: 'Status', names: ['status do contato', 'status contato'] },
+  { key: 'worked', label: 'Já trabalhado', names: ['ja trabalhado', 'trabalhado', 'lead trabalhado', 'ja contatado', 'ja abordado'] },
+  { key: 'companySize', label: 'Porte', names: ['porte na receita', 'porte', 'porte da empresa'] },
   { key: 'notes', label: 'Observações', names: ['observacoes', 'observacao', 'notas', 'obs'] },
 ];
 
@@ -335,9 +360,24 @@ export function parseStatus(v: string): ProspectStatus {
   return 'novo';
 }
 
+export const parseWorked = (v: string): boolean => /^(sim|s|x|1|ok|true|verdadeiro|trabalhado|contatado|abordado)$/.test(fold(v));
+
+export function parseCompanySize(v: string): CompanySize {
+  const t = fold(v);
+  if (/\bmei\b|microempreendedor/.test(t)) return 'MEI';
+  if (/\bepp\b|pequeno porte/.test(t)) return 'EPP';
+  if (/^me$|microempresa|micro empresa/.test(t)) return 'ME';
+  if (/^demais|medi[oa]|grande/.test(t)) return 'DEMAIS';
+  return '';
+}
+
+/** Mudar o status para qualquer coisa além de "Novo" já é ter trabalhado o lead. */
+export const statusPatch = (status: ProspectStatus): { status: ProspectStatus; worked?: true } =>
+  (status === 'novo' ? { status } : { status, worked: true });
+
 export const emptyProspect = (): ProspectInput => ({
   name: '', segment: '', category: '', phone: '', whatsapp: '', email: '', instagram: '', website: '', mapsUrl: '',
-  city: '', district: '', state: '', address: '', cnpj: '', rating: null, reviews: null, status: 'novo', notes: '', extra: {},
+  city: '', district: '', state: '', address: '', cnpj: '', rating: null, reviews: null, status: 'novo', worked: false, companySize: '', notes: '', extra: {},
 });
 
 export function readProspects(table: SheetTable, columns: ColumnTarget[]): ProspectInput[] {
@@ -369,10 +409,16 @@ export function readProspects(table: SheetTable, columns: ColumnTarget[]): Prosp
         case 'rating': p.rating = parseNumber(text); break;
         case 'reviews': p.reviews = parseNumber(text); break;
         case 'status': p.status = parseStatus(text); break;
+        case 'worked': p.worked = parseWorked(text); break;
+        case 'companySize':
+          p.companySize = parseCompanySize(text);
+          if (!p.companySize) p.extra[table.header[c]] = text;
+          break;
         default: p[target] = text;
       }
     });
     p.name ||= (cells[legalName] ?? '').trim();
+    p.worked ||= p.status !== 'novo';
     if (!p.name) return;
     p.segment ||= classify(p.category, p.name);
     if (!p.city && p.address) {
@@ -401,7 +447,9 @@ export function toCsv(rows: Prospect[]): string {
     ...COLUMN_FIELDS.map((f) => cell(
       f.key === 'instagram' && p.instagram ? `https://instagram.com/${p.instagram.slice(1)}`
         : f.key === 'status' ? STATUSES.find((s) => s.key === p.status)?.label ?? p.status
-          : p[f.key],
+          : f.key === 'worked' ? (p.worked ? 'Sim' : 'Não')
+            : f.key === 'companySize' ? COMPANY_SIZES.find((s) => s.key === p.companySize)?.label ?? ''
+              : p[f.key],
     )),
     ...extras.map((k) => cell(p.extra[k] ?? '')),
   ].join(';'));
