@@ -367,6 +367,25 @@ export async function runCodex(prompt, opts = {}) {
   }
 }
 
+/** Apps do ChatGPT, com os que a conta já conectou, sem gastar cota. */
+export async function listCodexApps({ kill = (c) => c.kill('SIGKILL') } = {}) {
+  if (codexUnavailable()) return null;
+  const srv = openServer({});
+  try {
+    await srv.init();
+    const apps = [];
+    let cursor;
+    do {
+      const r = await srv.call('app/list', { limit: 1000, cursor });
+      apps.push(...r.data);
+      cursor = r.nextCursor;
+    } while (cursor);
+    return apps;
+  } finally {
+    kill(srv.child);
+  }
+}
+
 /** Lê os limites do plano sem gastar cota. */
 export async function readCodexLimits({ kill = (c) => c.kill('SIGKILL') } = {}) {
   if (codexUnavailable()) return null;

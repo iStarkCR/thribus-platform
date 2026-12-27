@@ -47,7 +47,8 @@ import {
   extractRememberBlocks,
 } from './cortex-memory.mjs';
 import { contextSize, overLimit, sessionLimit, shouldCompact, summaryCutoff } from './compaction.mjs';
-import { runCodex, readCodexLimits, codexHome, codexUnavailable, isGptModel } from './codex-engine.mjs';
+import { makeConnections } from './connections.mjs';
+import { runCodex, listCodexApps, readCodexLimits, codexHome, codexUnavailable, isGptModel } from './codex-engine.mjs';
 import { makeKeyLock } from './key-lock.mjs';
 import { endsAnswer, makeSteering, userLine } from './steering.mjs';
 import { canMove, demandText, resumeNote, runningNote } from './to-team.mjs';
@@ -1152,10 +1153,14 @@ function whenFree(key, mode, waiting, opts, fn) {
 
 // Mesmo contrato nos dois motores. Pasta escolhida na conversa/demanda: Claude divide
 // com Claude; GPT entra sozinho, pra um não sobrescrever o que o outro está editando.
-function runEngine(engine, prompt, opts) {
+async function runEngine(engine, prompt, opts) {
+  const apps = await connections.open(opts).catch((e) => { console.error('[apps]', e.message); return null; });
+  try { return await runOn(engine, prompt, { ...opts, apps }); } finally { apps?.close(); }
+}
+function runOn(engine, prompt, opts) {
   if (engine !== 'gpt') {
     return whenFree(opts.lockDir, 'shared', `o GPT está usando ${opts.lockDir}`, opts, async () =>
-      runClaude(prompt, { ...opts, limits: await limitsFor(opts.agentId) }));
+      runClaude(prompt, { ...opts, mcpConfig: [opts.mcpConfig, opts.apps?.claude].flat().filter(Boolean), limits: await limitsFor(opts.agentId) }));
   }
   return whenFree(opts.lockDir, 'exclusive', `o Claude está usando ${opts.lockDir}`, opts, () =>
     runGpt(prompt, { ...opts, instructions: GUARD + GPT_NOTE }));
@@ -1163,7 +1168,7 @@ function runEngine(engine, prompt, opts) {
 function runGpt(prompt, opts) {
   return whenFree(GPT_KEY, 'exclusive', 'o GPT está ocupado', opts, async () => {
     const { config, files } = await skills.gptFor(opts.agentId);
-    const toolsConfig = await tools.gptFor(opts.agentId);
+    const toolsConfig = { ...await tools.gptFor(opts.agentId), ...(opts.apps && { mcp_servers: opts.apps.codex }) };
     if (opts.isCancelled?.()) throw new Error('cancelado');
     const used = new Set();
     return runCodex(prompt, {
@@ -1579,7 +1584,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
     ? await openRelay({ ...imageDest, agentId: msg.agent_id, kind: 'chat', dir: lockDir, onEvent, onImage: (i) => images.push(i) })
     : null;
   const opts = {
-    model: runModel, effort: runEffort, ...voice, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent, cwd, lockDir, agentId: msg.agent_id,
+    model: runModel, effort: runEffort, ...voice, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent, cwd, lockDir, agentId: msg.agent_id, userId: msg.user_id,
     mcpConfig: [freefallMcpConfig(msg.agent_id, msg.user_id), relay?.mcpConfig].filter(Boolean),
     gptHelp: Boolean(relay),
     onImage: (src) => saving.push(imageStore.save(src, imageDest).then((i) => images.push(i))),
@@ -2447,7 +2452,7 @@ function demandPlan(d) {
 function demandRunOpts(d, onEvent, cwd, { model, effort } = demandPlan(d)) {
   const timeoutMs = Number(d.max_minutes) > 0 ? Number(d.max_minutes) * 60_000 : DEMAND_TIMEOUT_MS;
   return {
-    timeoutMs, model, effort, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent, cwd, lockDir: cwd, agentId: d.agent_id,
+    timeoutMs, model, effort, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent, cwd, lockDir: cwd, agentId: d.agent_id, userId: d.user_id,
     mcpConfig: freefallMcpConfig(d.agent_id, d.user_id),
   };
 }
@@ -2958,7 +2963,13 @@ const skills = makeSkillSync({
   },
 });
 let _skillsBusy = false;
-const tools = makeToolSync({ sb, home: homedir(), bukowiskiDir: BUKOWISKI_CWD, freefall: FREEFALL_MCP_CONFIG });
+const CONNECTIONS_DIR = join(homedir(), '.thribus/connections');
+const tools = makeToolSync({ sb, home: homedir(), bukowiskiDir: BUKOWISKI_CWD, freefall: FREEFALL_MCP_CONFIG, connections: CONNECTIONS_DIR });
+// Apps conectados abrem contas do Charles: só nas conversas dele, como o Freefall.
+const connections = makeConnections({
+  sb, dir: CONNECTIONS_DIR, owners: FREEFALL_OWNER_IDS, allowed: (agentId) => tools.connectorsFor(agentId),
+  gptApps: () => listCodexApps({ kill: killTree }), onChange: () => tools.sync(),
+});
 /** O que o catálogo do painel tira deste colaborador no Claude. */
 const limitsFor = async (agentId) => ({ hiddenSkills: await skills.hiddenFor(agentId), deniedTools: await tools.deniedFor(agentId) });
 function startCatalogSync() {
@@ -2971,6 +2982,13 @@ function startCatalogSync() {
   };
   run();
   setInterval(run, 15_000);
+  setInterval(() => { if (!shuttingDown) connections.tick().catch((e) => console.error('[apps]', e.message)); }, 2000);
+  let reading = false;
+  setInterval(async () => {
+    if (reading || shuttingDown) return;
+    reading = true;
+    try { await connections.syncCatalog(); } catch (e) { console.error('[apps]', e.message); } finally { reading = false; }
+  }, 10_000);
 }
 
 console.log(

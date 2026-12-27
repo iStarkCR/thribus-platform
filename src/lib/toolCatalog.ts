@@ -80,8 +80,9 @@ const mcpKey = (server: string) => `mcp:${server.replace(/[^\w-]/g, '_')}`;
 export function toolKey({ label, engine }: Pick<ToolUse, 'label' | 'engine'>): string {
   if (engine === 'cliente') return `http:${label}`;
   if (label === 'Imagem') return 'gpt:imagem'; // também quando o Claude pede a imagem ao GPT
-  if (engine === 'gpt') return GPT_LABEL[label] ?? label;
+  if (engine === 'gpt' && GPT_LABEL[label]) return GPT_LABEL[label];
   if (label.startsWith('mcp__')) return mcpKey(label.slice(5));
+  if (engine === 'gpt') return label;
   if (/^(agent|script):/.test(label)) return label;
   return label === 'GPT' ? 'mcp:gpt' : `claude:${label === 'Agent' ? 'Task' : label}`;
 }
@@ -117,7 +118,7 @@ export const totalUse = (users: UseStat[]): UseStat => ({
 });
 
 /** App e kit (pasta de ferramentas) rodam fora dos passos gravados: não dá pra saber quem usou. */
-export const isTracked = (t: CatalogTool) => t.kind !== 'app' && (t.kind !== 'script' || /\.\w+$/.test(t.key));
+export const isTracked = (t: CatalogTool) => t.kind !== 'app' && !t.key.startsWith('gptapp:') && (t.kind !== 'script' || /\.\w+$/.test(t.key));
 
 export interface ToolFilter { origin: ToolOrigin | 'all'; search: string; category: string; agentId: string; status: 'all' | 'on' | 'off' }
 const fold = (t: string) => t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();

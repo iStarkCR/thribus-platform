@@ -78,6 +78,17 @@ export function mcpTool(server, where = 'ponte') {
   return { key: `mcp:${server}`, name, description, origin, category, kind: where === 'app' ? 'app' : 'conector', controllable: where !== 'app', essential: false, ...(where === 'bukowiski' && { access_restricted: true, access_agent_ids: [BUKOWISKI_ID] }) };
 }
 
+/** App conectado pela plataforma: nasce só com o Bukowiski, porque abre uma conta sua. */
+const OWN = { kind: 'conector', controllable: true, essential: false, access_restricted: true, access_agent_ids: [BUKOWISKI_ID] };
+export const connectedTool = ({ key, name, description, category }) => (
+  { key: `mcp:${key}`, name, description, category, origin: 'bukowiski', ...OWN });
+// Já vêm com o ChatGPT, sem conta de fora: seguem com o liga/desliga de "Apps do ChatGPT".
+const GPT_SITES = 'connector_20205bf7d4e99a89d7154bb849718324';
+const GPT_BUILT_IN = [GPT_SITES, ...['pages', 'audiogen', 'video_tool', 'automations', 'codex_document_control', 'plugin_management', 'chatgpt_pets', 'safety_settings', 'hotline'].map((n) => `connector_openai_${n}`)];
+const builtIn = (id) => id === GPT_SITES || id.startsWith('connector_openai_');
+export const gptAppTools = (apps) => apps.filter((a) => !builtIn(a.id.slice(4))).map(({ id, name, description, category }) => (
+  { key: `gptapp:${id.slice(4)}`, name, description, category, origin: 'chatgpt', ...OWN }));
+
 export function nativeTools(seen = []) {
   const names = new Set([...Object.keys(CLAUDE), ...seen.filter((n) => !n.startsWith('mcp__')).map(claudeTool)]);
   return [
@@ -114,9 +125,18 @@ export const claudeDeny = (tools, agent) => blocked(tools, agent).flatMap(({ key
   return [];
 }).sort();
 
+/** Conectores que este colaborador pode usar agora. */
+export const openConnectors = (tools, agent) => {
+  const off = new Set(blocked(tools, agent));
+  return new Set(tools.filter((t) => t.key.startsWith('mcp:') && !off.has(t)).map((t) => t.key.slice(4)));
+};
+
 /** Configuração do Codex que tira as ferramentas bloqueadas desta execução. */
 export function gptOff(tools, agent) {
-  const config = {};
+  const off = new Set(blocked(tools, agent));
+  const apps = [...GPT_BUILT_IN, ...tools.filter((t) => t.key.startsWith('gptapp:') && !off.has(t)).map((t) => t.key.slice(7))];
+  // App recém-conectado no ChatGPT fica fechado até entrar no catálogo com o acesso definido.
+  const config = { apps: { _default: { enabled: false }, ...Object.fromEntries(apps.map((id) => [id, { enabled: true }])) } };
   for (const { key } of blocked(tools, agent)) {
     const { features, ...rest } = GPT[key]?.[3] ?? {};
     Object.assign(config, rest);

@@ -60,6 +60,8 @@ import { ToastContainer } from '@/components/shared/ToastContainer';
 import { ConfirmDialog, PromptDialog } from '@/components/shared/Dialogs';
 import { ImageLightbox } from '@/components/shared/ImageLightbox';
 import { useAppStore } from '@/hooks/useAppStore';
+import { ConnectReturnPage } from '@/pages/ConnectReturnPage';
+import { CONNECT_PATH } from '@/services/connections';
 import { useSession } from '@/hooks/useSession';
 import { useAccess } from '@/hooks/useRole';
 import { NAV_ITEMS } from '@/lib/nav';
@@ -85,6 +87,9 @@ function resolvePayId(): string {
   return '';
 }
 
+// Volta da autorização de um app (scripts/connections.mjs): sem shell nem login.
+const isConnectReturn = () => typeof window !== 'undefined' && window.location.pathname === CONNECT_PATH;
+
 export function App() {
   const initialize = useAppStore((s) => s.initialize);
 
@@ -94,6 +99,7 @@ export function App() {
 
   // Subdomínio de pagamento — renderiza o checkout direto, sem shell nem
   // login, e sem inicializar o painel.
+  if (isConnectReturn()) return <ConnectReturnPage />;
   const payId = resolvePayId();
   if (payId) {
     return <PayPage chargeId={payId} />;

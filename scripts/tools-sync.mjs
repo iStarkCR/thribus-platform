@@ -3,7 +3,8 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { maskSecrets, parseSkill } from './skills-catalog.mjs';
-import { categoryOf, claudeDeny, gptOff, mcpTool, nativeTools } from './tools-catalog.mjs';
+import { listConnections } from './connections.mjs';
+import { categoryOf, claudeDeny, connectedTool, gptAppTools, gptOff, mcpTool, nativeTools, openConnectors } from './tools-catalog.mjs';
 
 const json = (file) => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return {}; } };
 const read = (file) => { try { return readFileSync(file, 'utf8'); } catch { return ''; } };
@@ -46,10 +47,13 @@ function scripts(dir) {
 }
 
 /** Ferramentas que o Mac tem hoje. `seen` = as que o CLI anunciou no início de uma execução. */
-export function scanTools({ home, bukowiskiDir, freefall, seen = [] }) {
+export function scanTools({ home, bukowiskiDir, freefall, connections, gptApps = [], seen = [] }) {
   const out = new Map();
   const add = (t) => { if (!out.has(t.key)) out.set(t.key, t); };
   nativeTools(seen).forEach(add);
+
+  if (connections) listConnections(connections).map(connectedTool).forEach(add);
+  gptAppTools(gptApps).forEach(add);
 
   const cfg = json(join(home, '.claude.json'));
   [...Object.keys(cfg.mcpServers ?? {}), 'gpt'].forEach((s) => add(mcpTool(s)));
@@ -109,7 +113,8 @@ export function makeToolSync({ sb, log = console, ...where }) {
     async sync() {
       await load();
       const known = new Map(rows.map((r) => [r.key, r]));
-      const now = scanTools({ ...where, seen: [...seen] });
+      const gptApps = where.connections ? await save(sb.from('cortex_apps').select('id,name,description,category').eq('source', 'chatgpt').eq('connected', true).limit(1000)) : [];
+      const now = scanTools({ ...where, gptApps, seen: [...seen] });
       const fresh = [...now.values()].filter((t) => !known.has(t.key));
       for (const t of now.values()) {
         const row = known.get(t.key);
@@ -130,5 +135,6 @@ export function makeToolSync({ sb, log = console, ...where }) {
     seen(names = []) { for (const n of names) seen.add(n); },
     deniedFor: (agentId) => limits(agentId, claudeDeny),
     gptFor: (agentId) => limits(agentId, gptOff),
+    connectorsFor: (agentId) => limits(agentId, openConnectors),
   };
 }

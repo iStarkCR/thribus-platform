@@ -21,7 +21,7 @@ LABEL="com.thribus.bukowiski-bridge"
 # A ponte importa os módulos de memória por caminho relativo — os três sobem juntos
 # (antes só a ponte era copiada e o memory.mjs de produção divergia do repo).
 # Idem o motor GPT (codex-engine) e a trava por pasta (key-lock).
-FILES=(bukowiski-bridge.mjs memory.mjs cortex-memory.mjs compaction.mjs codex-engine.mjs key-lock.mjs engine-swap.mjs steering.mjs to-team.mjs chat-images.mjs gpt-relay.mjs prospect-search.mjs skills-catalog.mjs skills-sync.mjs gpt-skills.mjs tools-catalog.mjs tools-sync.mjs)
+FILES=(bukowiski-bridge.mjs memory.mjs cortex-memory.mjs compaction.mjs codex-engine.mjs key-lock.mjs engine-swap.mjs steering.mjs to-team.mjs chat-images.mjs gpt-relay.mjs prospect-search.mjs skills-catalog.mjs skills-sync.mjs gpt-skills.mjs tools-catalog.mjs tools-sync.mjs connections.mjs mcp-oauth.mjs apps-catalog.mjs)
 
 echo "🔎 Validando sintaxe do repo…"
 for f in "${FILES[@]}"; do
@@ -56,6 +56,8 @@ code=$(curl -s -o /dev/null -w '%{http_code}' "$SUPA_URL/rest/v1/cortex_skills?s
 [ "$code" = "200" ] || { echo "❌ cortex_skills sem o catálogo (HTTP $code). Aplique supabase/migrations/20261226_cortex_skills_catalog.sql antes. Produção intacta."; exit 1; }
 code=$(curl -s -o /dev/null -w '%{http_code}' "$SUPA_URL/rest/v1/cortex_tools?select=access_restricted&limit=1" -H "apikey: $SUPA_KEY" -H "Authorization: Bearer $SUPA_KEY")
 [ "$code" = "200" ] || { echo "❌ sem a tabela cortex_tools (HTTP $code). Aplique supabase/migrations/20261226_cortex_tools_catalog.sql antes. Produção intacta."; exit 1; }
+code=$(curl -s -o /dev/null -w '%{http_code}' "$SUPA_URL/rest/v1/cortex_connections?select=key&limit=1" -H "apikey: $SUPA_KEY" -H "Authorization: Bearer $SUPA_KEY")
+[ "$code" = "200" ] || { echo "❌ sem a tabela cortex_connections (HTTP $code). Aplique supabase/migrations/20261227_cortex_connections.sql antes. Produção intacta."; exit 1; }
 echo "✅ schema ok"
 [ -f "${BRIDGE_CODEX_HOME:-$HOME/.thribus/codex}/auth.json" ] || echo "⚠️  GPT sem login na ponte — o chat do Claude segue normal; o GPT avisa até o login ser feito."
 

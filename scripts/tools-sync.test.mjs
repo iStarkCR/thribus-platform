@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { claudeDeny, gptOff } from './tools-catalog.mjs';
+import { claudeDeny, gptOff, openConnectors } from './tools-catalog.mjs';
 import { makeToolSync, scanTools } from './tools-sync.mjs';
 
 const tool = (key, over = {}) => ({ key, controllable: true, enabled: true, access_restricted: false, access_agent_ids: [], access_sector_ids: [], ...over });
@@ -55,8 +55,18 @@ describe('bloqueio', () => {
   });
   it('GPT: junta as features sem uma apagar a outra', () => {
     expect(gptOff(['gpt:web', 'gpt:imagem', 'gpt:ver-imagem'].map((k) => tool(k, { enabled: false })), turing))
-      .toEqual({ web_search: 'disabled', features: { image_generation: false, view_image: false } });
-    expect(gptOff([tool('gpt:web')], turing)).toEqual({});
+      .toMatchObject({ web_search: 'disabled', features: { image_generation: false, view_image: false } });
+    expect(Object.keys(gptOff([tool('gpt:web')], turing))).toEqual(['apps']);
+  });
+  it('app do ChatGPT só abre pra quem pode, e o que ainda não está no catálogo fica fechado', () => {
+    const gmail = tool('gptapp:c1', { access_restricted: true, access_agent_ids: ['argos'] });
+    expect(gptOff([gmail], { id: 'argos' }).apps).toMatchObject({ _default: { enabled: false }, c1: { enabled: true } });
+    expect(gptOff([gmail], turing).apps).not.toHaveProperty('c1');
+  });
+  it('conexão da plataforma só chega a quem pode', () => {
+    const notion = tool('mcp:notion', { access_restricted: true, access_agent_ids: ['argos'] });
+    expect([...openConnectors([notion, tool('claude:Bash')], { id: 'argos' })]).toEqual(['notion']);
+    expect([...openConnectors([notion], turing)]).toEqual([]);
   });
 });
 

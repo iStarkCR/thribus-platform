@@ -236,7 +236,7 @@ export async function checkForUpdates(onStatus?: (msg: string) => void): Promise
  * Abre uma URL no navegador padrão do sistema (plugin-opener). No web é no-op
  * — ali o `<a target="_blank">` já abre nova aba sozinho.
  */
-async function openExternal(url: string): Promise<boolean> {
+export async function openExternal(url: string): Promise<boolean> {
   if (!isTauri()) return false;
   try {
     const { openUrl } = await import('@tauri-apps/plugin-opener');

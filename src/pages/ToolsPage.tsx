@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { clsx } from 'clsx';
 import { ChevronRight, Lock, Plus, Search, Wrench } from 'lucide-react';
+import { AppsCatalog } from '@/components/tools/AppsCatalog';
 import { ToolLogo } from '@/components/tools/ToolLogo';
 import { ToolModal } from '@/components/tools/ToolModal';
 import { ToolPanel } from '@/components/tools/ToolPanel';
@@ -28,6 +29,7 @@ export function ToolsPage() {
   const [closed, setClosed] = useState<Set<string>>(new Set());
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showNew, setShowNew] = useState(false);
+  const [tab, setTab] = useState<'tools' | 'apps'>('tools');
   const [editing, setEditing] = useState<Tool | null>(null);
   const set = (p: Partial<ToolFilter>) => setFilter((f) => ({ ...f, ...p }));
 
@@ -60,6 +62,16 @@ export function ToolsPage() {
         <button className="btn btn-accent" onClick={() => setShowNew(true)}><Plus size={13} /> Nova Ferramenta</button>
       </div>
 
+      {admin && (
+        <div role="tablist" className="flex gap-4 mb-3 border-b border-default">
+          {([['tools', 'Ferramentas'], ['apps', 'Conectar apps']] as const).map(([id, label]) => (
+            <button key={id} role="tab" aria-selected={tab === id} onClick={() => setTab(id)}
+              className={clsx('pb-2 -mb-px text-[13px] font-semibold border-b-2', tab === id ? 'border-brand text-creme' : 'border-transparent text-creme-mute hover:text-creme')}>{label}</button>
+          ))}
+        </div>
+      )}
+
+      {admin && tab === 'apps' ? <AppsCatalog /> : (<>
       {admin && (
         <div className="flex items-center gap-1.5 mb-3 flex-wrap">
           {ORIGINS.map((o) => (
@@ -96,7 +108,7 @@ export function ToolsPage() {
 
       {error && <p role="alert" className="mb-3 text-[12.5px] text-semantic-red">{error}</p>}
 
-      <div className={clsx('grid gap-3 lg:h-[calc(100vh/1.1-235px)] lg:min-h-[460px]', selected && 'lg:grid-cols-[minmax(0,1fr)_300px]')}>
+      <div className={clsx('grid gap-3 lg:h-[calc(100vh/1.1-275px)] lg:min-h-[460px]', selected && 'lg:grid-cols-[minmax(0,1fr)_300px]')}>
         <div className="lg:overflow-y-auto lg:min-h-0 space-y-4 pr-1">
           {!shown.length && (
             <div className="bg-surface-2 border border-default rounded-[10px] px-8 py-12 text-center text-[13.5px] text-creme-mute">
@@ -130,6 +142,7 @@ export function ToolsPage() {
             patch={(p) => patch(selected.id, p)} onEdit={() => setEditing(selected.http!)} onClose={() => setSelectedId(null)} />
         )}
       </div>
+      </>)}
 
       {showNew && <ToolModal onClose={() => setShowNew(false)} />}
       {editing && <ToolModal tool={editing} onClose={() => setEditing(null)} />}

@@ -23,9 +23,11 @@ const BY_NAME: Array<[RegExp, string]> = [
   [/slack/i, 'slack'], [/notion/i, 'notion'], [/github/i, 'github'], [/supabase/i, 'supabase'], [/vercel/i, 'vercel'], [/cloudflare/i, 'cloudflare'], [/whatsapp/i, 'whatsapp'],
 ];
 
+export const brandByName = (name: string) => BY_NAME.find(([re]) => re.test(name))?.[1] ?? null;
+
 export function toolBrand(t: Pick<CatalogTool, 'key' | 'name' | 'origin' | 'kind'>): string | null {
   if (BY_KEY[t.key]) return BY_KEY[t.key];
-  if (t.kind === 'conector' || (t.kind === 'app' && t.origin === 'claude')) return BY_NAME.find(([re]) => re.test(t.name))?.[1] ?? null;
+  if (t.kind === 'conector' || (t.kind === 'app' && t.origin === 'claude')) return brandByName(t.name);
   if (t.origin === 'chatgpt') return 'openai';
   return t.origin === 'claude' ? 'claude' : null;
 }
