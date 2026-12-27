@@ -9,6 +9,8 @@ import { useAppStore } from '@/hooks/useAppStore';
 import { isWakeWordSupported } from '@/hooks/useWakeWordListener';
 import { VoiceAssistantConfig } from '@/components/settings/VoiceAssistantConfig';
 import { WorkspaceEditModal } from '@/components/settings/WorkspaceEditModal';
+import { MacSettings } from '@/components/mac/MacSettings';
+import { isMacApp } from '@/lib/native';
 import { supabase } from '@/lib/supabase';
 import { useTheme, useGlass, useAccent, useFontScale, type Accent, type UiScale } from '@/hooks/useTheme';
 import { useFont, FONTS, type Font } from '@/hooks/useFont';
@@ -278,6 +280,8 @@ export function SettingsPage() {
           <VoiceAssistantConfig />
         </div>
       </div>
+
+      {isMacApp() && <MacSettings />}
 
       <div className="grid grid-cols-2 gap-3">
         {/* ─── Workspace ativo ──────────────────────────────────────────── */}

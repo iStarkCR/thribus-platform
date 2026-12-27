@@ -9,12 +9,17 @@
  * Não é um parser completo, mas cobre o que o time usa pra mostrar dados.
  */
 
-import { memo, useState, type ReactNode } from 'react';
-import { AlertTriangle, ChevronRight, FileText, Check } from 'lucide-react';
+import { memo, useContext, useEffect, useState, type ReactNode } from 'react';
+import { AlertTriangle, AppWindow, ChevronRight, FileText, FolderOpen, Check, Loader2 } from 'lucide-react';
 import { CodeViewer } from '@/components/shared/CodeViewer';
 import { Chart } from '@/components/shared/Chart';
 import { GeneratedImage } from '@/components/shared/GeneratedImage';
+import { ReviewCard } from '@/components/code/ReviewCard';
+import { toReview } from '@/lib/review';
+import { LocalPathContext, isPathCode, isPathLink } from '@/components/shared/LocalPathContext';
 import { useAppStore } from '@/hooks/useAppStore';
+import { useArtifactPanel, type ArtifactRef } from '@/hooks/useArtifactPanel';
+import { isMacApp } from '@/lib/native';
 
 // URL aceita parênteses balanceados (ex.: .../Foo_(bar)) sem cortar no 1º ')'.
 // IMPORTANTE: classes disjuntas ([^\s()] vs. o grupo \(…\)) — SEM quantificador
@@ -33,8 +38,8 @@ const INLINE = new RegExp(
     '|(^|[^\\wÀ-ÿ*\\\\])(\\*(?!(?:\\*\\*)?[\\s.,;:)\\]/])((?:\\*\\*[^*\\n]+\\*\\*|[^*\\n])*(?:\\*\\*[^*\\n]+\\*\\*|[^*\\s]))\\*)(?![\\wÀ-ÿ*])',
   'g',
 );
-// Link pra arquivo do Mac ([x.md](pasta/x.md:12)), comum nas respostas do Claude Code. O
-// painel web não abre arquivo local: mostra o nome, com o caminho no title.
+// Link pra arquivo do Mac ([x.md](pasta/x.md:12)), comum nas respostas do Claude Code. Só vira
+// botão onde alguém sabe abrir (LocalPathContext); senão mostra o nome, com o caminho no title.
 const LOCAL_LINK = /\[([^[\]\n]+)\]\((?!(?:https?|mailto|tel|anexo|data|javascript):)([^()\n]+(?:\([^()\n]*\)[^()\n]*)*)\)/gi;
 const linkCls = 'text-brand-bright underline underline-offset-2 hover:text-brand break-words';
 
@@ -54,19 +59,39 @@ function PdfChip({ url }: { url: string }) {
   );
 }
 
-function LocalFile({ label, path }: { label: string; path: string }) {
+const codeCls = 'font-mono text-[0.88em] bg-surface-3 text-brand-bright px-1.5 py-0.5 rounded-md';
+
+function PathButton({ path, className, children }: { path: string; className: string; children: ReactNode }) {
+  const openPath = useContext(LocalPathContext)!;
   return (
-    <span title={path} className="inline-flex items-baseline gap-1 font-mono text-[0.88em] bg-surface-3 text-brand-bright px-1.5 py-0.5 rounded-md break-all">
-      <FileText size={12} className="shrink-0 self-center" />{label}
+    <span className="inline-flex max-w-full items-center gap-0.5 align-baseline">
+      <button type="button" onClick={() => openPath(path, 'open')} title={path} className={`${className} text-left break-all underline-offset-2 hover:underline`}>{children}</button>
+      {isMacApp() && (
+        <button type="button" onClick={() => openPath(path, 'reveal')} aria-label="Mostrar no Finder" title="Mostrar no Finder" className="shrink-0 rounded-md p-1 text-creme-faint hover:text-creme hover:bg-surface-hover">
+          <FolderOpen size={13} />
+        </button>
+      )}
     </span>
   );
 }
 
-// Código inline fica de fora: `[a](b)` entre crases é exemplo, não link.
+function LocalFile({ label, path }: { label: string; path: string }) {
+  const cls = `inline-flex items-baseline gap-1 ${codeCls}`;
+  const icon = <FileText size={12} className="shrink-0 self-center" />;
+  if (useContext(LocalPathContext) && isPathLink(path)) return <PathButton path={path} className={cls}>{icon}{label}</PathButton>;
+  return <span title={path} className={`${cls} break-all`}>{icon}{label}</span>;
+}
+
+function InlineCode({ code }: { code: string }) {
+  if (useContext(LocalPathContext) && isPathCode(code)) return <PathButton path={code.trim()} className={codeCls}>{code}</PathButton>;
+  return <code className={codeCls}>{code}</code>;
+}
+
+// Código inline fica de fora: `[a](b)` entre crases é exemplo, não link. Já [`a`](b) é link.
 function renderInline(text: string): ReactNode[] {
   if (!text.includes('](')) return renderSpans(text);
   const files: { label: string; path: string }[] = [];
-  const marked = text.split(/(`[^`]*`)/).map((part, k) => (k % 2 ? part : part.replace(LOCAL_LINK, (_, label: string, path: string) => {
+  const marked = text.split(/(\[`[^`\n]+`\]\([^()\n]+\)|`[^`]*`)/).map((part, k) => (k % 2 && part[0] === '`' ? part : part.replace(LOCAL_LINK, (_, label: string, path: string) => {
     files.push({ label: label.replace(/[`*]/g, ''), path: decodePath(path) });
     return `\uE000${files.length - 1}\uE001`;
   }))).join('');
@@ -79,7 +104,8 @@ function renderSpans(text: string, files: { label: string; path: string }[] = []
   const pushText = (t: string) => {
     if (!files.length) { out.push(t); return; }
     t.split(/\uE000(\d+)\uE001/).forEach((part, k) => {
-      if (k % 2) out.push(<LocalFile key={`f${part}`} {...files[Number(part)]} />);
+      const file = k % 2 ? files[Number(part)] : undefined;
+      if (file) out.push(<LocalFile key={`f${part}`} {...file} />);
       else if (part) out.push(part);
     });
   };
@@ -111,7 +137,7 @@ function renderSpans(text: string, files: { label: string; path: string }[] = []
       if (/^https?:\/\/\S+$/.test(code.trim())) {
         out.push(<a key={key++} href={code.trim()} target="_blank" rel="noopener noreferrer" className="font-mono text-[0.88em] bg-surface-3 text-brand-bright px-1.5 py-0.5 rounded-md underline underline-offset-2 hover:text-brand break-all">{code}</a>);
       } else {
-        out.push(<code key={key++} className="font-mono text-[0.88em] bg-surface-3 text-brand-bright px-1.5 py-0.5 rounded-md">{code}</code>);
+        out.push(<InlineCode key={key++} code={code} />);
       }
     } else if (m[10] || m[13]) {
       const edge = m[9] || m[12];
@@ -367,7 +393,7 @@ function CardList({ items, multi, onAction }: { items: CardItem[]; multi?: boole
             style={{ borderLeft: `3px solid rgb(var(${acc}))` }}
             title={multi ? 'Marcar/desmarcar esta opção' : 'Selecionar esta opção'}
           >
-            {inner}
+            <LocalPathContext.Provider value={null}>{inner}</LocalPathContext.Provider>
           </button>
         ) : (
           <div key={i} className={`${base} ${selCls} ${dimmed ? 'opacity-50' : ''} ${!isSel ? 'hover:bg-surface-hover/40' : ''}`} style={{ borderLeft: `3px solid rgb(var(${acc}))` }}>
@@ -394,14 +420,34 @@ function CardList({ items, multi, onAction }: { items: CardItem[]; multi?: boole
 // Artefato (bloco ```artifact): documento/relatório longo que abre num painel
 // lateral (canvas) em vez de rolar no chat. Sem handler (ex: orbe/voz), cai pro
 // conteúdo inline pra não perder nada.
-interface ArtifactInfo { title?: string; type?: string; content: string; partial?: boolean }
+interface ArtifactInfo extends ArtifactRef { partial?: boolean; pending?: boolean }
+
+const UUID = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
+// O bloco é texto do modelo: só passa adiante campo com o tipo certo. Com `file` e sem `id`, a
+// página ainda está sendo escrita; a ponte troca pelo id quando a resposta termina.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function toArtifact(data: any): ArtifactInfo | undefined {
+  const id = UUID.test(data?.id) ? data.id : undefined;
+  // Página com id: o `content` do bloco é só o aviso que os apps antigos mostram.
+  const content = typeof data?.content === 'string' && !(id && data.format === 'html') ? data.content : undefined;
+  const pending = content === undefined && !id && typeof data?.file === 'string';
+  if (content === undefined && !id && !pending) return undefined;
+  return {
+    title: String(data.title || 'Documento'),
+    type: typeof data.type === 'string' ? data.type : undefined,
+    content, id, pending,
+    format: data.format === 'html' || pending ? 'html' : 'md',
+    key: typeof data.key === 'string' ? data.key : undefined,
+    version: Number.isInteger(data.version) ? data.version : undefined,
+  };
+}
 
 // ```artifact sem fechamento = JSON cortado no meio (ex: retorno de demanda que a
 // ponte truncava em 6000 chars). JSON.parse não fecha, então recupera
 // title/type/content campo a campo: vira cartão com o que chegou, em vez de JSON cru.
 function salvageArtifact(body: string): ArtifactInfo | undefined {
-  const full = safeJson(body); // JSON inteiro, só faltou fechar a cerca
-  if (full && typeof full.content === 'string') return full;
+  const full = toArtifact(safeJson(body)); // JSON inteiro, só faltou fechar a cerca
+  if (full) return full;
   const field = (k: string) => {
     const m = new RegExp(`"${k}"\\s*:\\s*"`).exec(body);
     if (!m) return undefined;
@@ -417,24 +463,38 @@ function salvageArtifact(body: string): ArtifactInfo | undefined {
     try { return JSON.parse(`"${raw}"`) as string; } catch { return undefined; }
   };
   const content = field('content');
-  return content ? { title: field('title'), type: field('type'), content, partial: true } : undefined;
+  return content ? { title: field('title') || 'Documento', type: field('type'), content, partial: true } : undefined;
 }
 
-function ArtifactChip({ data, onOpen }: { data: ArtifactInfo; onOpen?: (a: { title: string; type?: string; content: string }) => void }) {
-  const title = String(data.title || 'Documento');
-  if (!onOpen) return <div className="my-2">{/* fallback inline */}<Markdown text={data.content} /></div>;
+function ArtifactChip({ data, onOpen }: { data: ArtifactInfo; onOpen?: (a: ArtifactRef) => void }) {
+  const { partial, pending, ...artifact } = data;
+  const { id, key, version } = artifact;
+  useEffect(() => { if (id && key) useArtifactPanel.getState().see(key, id); }, [id, key]);
+
+  const open = onOpen ?? (id ? useArtifactPanel.getState().open : undefined);
+  if (!open && !pending) return <div className="my-2">{/* fallback inline */}<Markdown text={artifact.content ?? ''} /></div>;
+  const interactive = artifact.format === 'html';
+  const Icon = pending ? Loader2 : interactive ? AppWindow : FileText;
+  const about = pending ? ['Preparando…'] : [
+    interactive ? 'Página interativa' : artifact.type,
+    version && `versão ${version}`,
+    partial && 'incompleto (íntegra no quadro de demandas)',
+    !interactive && 'abrir no painel',
+  ];
   return (
     <button
-      onClick={() => onOpen({ title, type: data.type, content: data.content })}
-      className="my-2 w-full flex items-center gap-3 rounded-xl border border-default bg-surface-1/70 px-3.5 py-3 text-left transition-colors hover:bg-surface-hover hover:border-brand/50"
-      title="Abrir no painel"
+      type="button"
+      onClick={() => open?.(artifact)}
+      disabled={pending}
+      className="my-2 w-full flex items-center gap-3 rounded-xl border border-default bg-surface-1/70 px-3.5 py-3 text-left transition-colors enabled:hover:bg-surface-hover enabled:hover:border-brand/50"
+      title={pending ? undefined : 'Abrir no painel'}
     >
-      <span className="w-9 h-9 rounded-lg bg-brand/12 text-brand-bright flex items-center justify-center shrink-0"><FileText size={17} /></span>
+      <span className="w-9 h-9 rounded-lg bg-brand/12 text-brand-bright flex items-center justify-center shrink-0"><Icon size={17} className={pending ? 'animate-spin' : undefined} /></span>
       <div className="min-w-0 flex-1">
-        <div className="text-[14px] font-semibold text-creme truncate">{title}</div>
-        <div className="text-[11.5px] text-creme-faint">{data.type ? `${data.type} · ` : ''}{data.partial ? 'incompleto (íntegra no quadro de demandas) · ' : ''}abrir no painel</div>
+        <div className="text-[14px] font-semibold text-creme truncate">{artifact.title}</div>
+        <div className="text-[11.5px] text-creme-faint">{about.filter(Boolean).join(' · ')}</div>
       </div>
-      <ChevronRight size={17} className="shrink-0 text-creme-faint" />
+      {!pending && <ChevronRight size={17} className="shrink-0 text-creme-faint" />}
     </button>
   );
 }
@@ -534,7 +594,7 @@ function List({ list }: { list: ListData }) {
     : <ul className="list-disc ml-4 my-1 space-y-0.5">{items}</ul>;
 }
 
-function MarkdownImpl({ text, className, onAction, onOpenArtifact }: { text: string; className?: string; onAction?: (t: string) => void; onOpenArtifact?: (a: { title: string; type?: string; content: string }) => void }) {
+function MarkdownImpl({ text, className, onAction, onOpenArtifact }: { text: string; className?: string; onAction?: (t: string) => void; onOpenArtifact?: (a: ArtifactRef) => void }) {
   const lines = unescapeProseWhitespace(text.replace(FINAL_MARKER_G, '')).replace(/\r/g, '').split('\n');
   const blocks: ReactNode[] = [];
   let i = 0;
@@ -560,16 +620,20 @@ function MarkdownImpl({ text, className, onAction, onOpenArtifact }: { text: str
         // Blocos especiais: cards ricos, confirmação de ação e artefato (canvas).
         // safeJson tenta JSON.parse direto; se falhar (ex: newlines reais no
         // campo "content" do artifact), sanitiza e tenta de novo antes de desistir.
-        if (lk === 'cards' || lk === 'confirm' || lk === 'artifact') {
+        if (lk === 'cards' || lk === 'confirm' || lk === 'artifact' || lk === 'review') {
           const data = safeJson(body);
           if (lk === 'cards') {
             const its = Array.isArray(data) ? data : data?.items;
             const multi = !Array.isArray(data) && Boolean(data?.multi);
             if (Array.isArray(its) && its.length) { blocks.push(<CardList key={key++} items={its} multi={multi} onAction={onAction} />); i = j + 1; continue; }
+          } else if (lk === 'review') {
+            const review = toReview(data);
+            if (review) { blocks.push(<ReviewCard key={key++} review={review} onAction={onAction} />); i = j + 1; continue; }
           } else if (lk === 'confirm' && data) {
             blocks.push(<ConfirmCard key={key++} data={data} onAction={onAction} />); i = j + 1; continue;
-          } else if (lk === 'artifact' && data && typeof data.content === 'string') {
-            blocks.push(<ArtifactChip key={key++} data={data} onOpen={onOpenArtifact} />); i = j + 1; continue;
+          } else if (lk === 'artifact') {
+            const artifact = toArtifact(data);
+            if (artifact) { blocks.push(<ArtifactChip key={key++} data={artifact} onOpen={onOpenArtifact} />); i = j + 1; continue; }
           }
         }
         blocks.push(

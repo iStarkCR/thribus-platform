@@ -50,6 +50,18 @@ export async function listCortexSkills(): Promise<CatalogSkill[]> {
   return ((await ok(db().from('cortex_skills').select(COLUMNS).order('slug').limit(2000))) as unknown as Row[]).map(toSkill);
 }
 
+/** Menu `/` do chat: as que este colaborador pode chamar no Claude, sem o corpo (pesa). */
+export async function listSkillMenu(agentId: string): Promise<Pick<CatalogSkill, 'slug' | 'name' | 'description'>[]> {
+  const rows = await ok(db().from('cortex_skills')
+    .select('slug,name,description,access_restricted,access_agent_ids,access_sector_ids')
+    .eq('enabled', true).is('missing_since', null).contains('engines', ['claude']).not('source', 'like', 'gpt%')
+    .order('slug').limit(2000)) ?? [];
+  if (!rows.some((r) => r.access_restricted)) return rows;
+  const agent = await ok(db().from('agents').select('sector_id').eq('id', agentId).maybeSingle());
+  return rows.filter((r) => !r.access_restricted || r.access_agent_ids.includes(agentId)
+    || Boolean(agent?.sector_id && r.access_sector_ids.includes(agent.sector_id)));
+}
+
 export async function getSkillBody(id: string): Promise<string> {
   return ((await ok(db().from('cortex_skills').select('body').eq('id', id).single())) as { body: string }).body;
 }

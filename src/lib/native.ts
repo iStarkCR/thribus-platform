@@ -18,6 +18,59 @@ export function isTauri(): boolean {
   );
 }
 
+/** App do Mac (não o do iPhone/iPad): só nele existem terminal, janela de preview e edição de arquivo. */
+export const isMacApp = () => isTauri() && /Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints === 0;
+
+/** Janela principal, a que mostra o app inteiro. Fora do app do Mac só existe ela. */
+export function isMainWindow(): boolean {
+  if (!isTauri()) return true;
+  const { __TAURI_INTERNALS__: tauri } = window as { __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: string } } } };
+  return (tauri?.metadata?.currentWindow?.label ?? 'main') === 'main';
+}
+
+/** Comando do app do Mac. O erro já vem pronto pra mostrar. */
+async function mac<T = void>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (!isMacApp()) throw new Error('Isso só funciona no app do Mac.');
+  const { invoke } = await import('@tauri-apps/api/core');
+  try {
+    return await invoke<T>(cmd, args);
+  } catch (err) {
+    throw err instanceof Error ? err : new Error(String(err));
+  }
+}
+
+function listenTo<T>(event: string, cb: (payload: T) => void): () => void {
+  if (!isMacApp()) return () => {};
+  let off: (() => void) | null = null;
+  let left = false;
+  import('@tauri-apps/api/event')
+    .then(({ listen }) => listen<T>(event, (e) => cb(e.payload)))
+    .then((unlisten) => { if (left) unlisten(); else off = unlisten; })
+    .catch((err) => console.warn(`[native] ${event} falhou`, err));
+  return () => { left = true; off?.(); };
+}
+
+/** Janela separada com o projeto em localhost. Ela não acessa os comandos do app. */
+export async function openPreviewWindow(url: string): Promise<void> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke('open_preview', { url });
+}
+
+export interface TerminalHandle { write: (data: string) => void; resize: (cols: number, rows: number) => void; close: () => void }
+export async function openTerminal(cwd: string, cols: number, rows: number, onData: (d: Uint8Array) => void, onExit: () => void): Promise<TerminalHandle> {
+  const { invoke, Channel } = await import('@tauri-apps/api/core');
+  const output = new Channel<ArrayBuffer>();
+  // Pacote vazio = o shell terminou.
+  output.onmessage = (buf) => { if (buf.byteLength) onData(new Uint8Array(buf)); else onExit(); };
+  const id = await invoke<number>('terminal_open', { cwd, cols, rows, output });
+  const call = (cmd: string, args: Record<string, unknown>) => { void invoke(cmd, { id, ...args }).catch(() => { /* já fechou */ }); };
+  return {
+    write: (data) => call('terminal_write', { data }),
+    resize: (c, r) => call('terminal_resize', { cols: c, rows: r }),
+    close: () => call('terminal_close', {}),
+  };
+}
+
 let permissionReady: Promise<boolean> | null = null;
 
 /** Garante (uma vez) que temos permissão da Central de Notificações do macOS. */
@@ -42,10 +95,11 @@ async function ensurePermission(): Promise<boolean> {
 
 /**
  * Dispara uma notificação nativa do macOS (Central de Notificações).
- * No web é no-op silencioso. Retorna `true` se de fato notificou.
+ * No web é no-op silencioso. Só a janela principal notifica: as outras repetiriam o aviso.
+ * Retorna `true` se de fato notificou.
  */
 export async function notify(title: string, body?: string, route?: string): Promise<boolean> {
-  if (!isTauri()) return false;
+  if (!isTauri() || !isMainWindow()) return false;
   try {
     if (!(await ensurePermission())) return false;
     const { sendNotification } = await import('@tauri-apps/plugin-notification');
@@ -59,30 +113,6 @@ export async function notify(title: string, body?: string, route?: string): Prom
   }
 }
 
-// ---------------------------------------------------------------------------
-// Integrações nativas do macOS (Agenda, Lembretes, Notas, Atalhos)
-//
-// Comandos Rust expostos via `invoke()`. Todos atrás de `isTauri()` — no web
-// retornam valor vazio/no-op (o backend Rust não existe no browser). Os
-// comandos só são registrados no target macOS (ver src-tauri/src/lib.rs).
-// ---------------------------------------------------------------------------
-
-export type CalendarEvent = { start: string; end: string; calendar: string; title: string };
-export type ReminderItem = { list: string; title: string; due: string };
-export type NoteItem = { title: string; snippet: string };
-
-/** Chama um comando Tauri. No web (sem backend) devolve `fallback`. */
-async function call<T>(cmd: string, args: Record<string, unknown>, fallback: T): Promise<T> {
-  if (!isTauri()) return fallback;
-  try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    return (await invoke(cmd, args)) as T;
-  } catch (err) {
-    console.warn(`[native] ${cmd} falhou`, err);
-    return fallback;
-  }
-}
-
 /**
  * Dynamic Island do modo voz (só no app iOS). `start` cria a Live Activity
  * (o iOS só mostra na ilha quando o app sai da tela), `update` troca o estado,
@@ -90,91 +120,115 @@ async function call<T>(cmd: string, args: Record<string, unknown>, fallback: T):
  */
 export function voiceIsland(action: 'start' | 'update' | 'end', phase = '', label = '', agent = ''): void {
   if (!isTauri() || !/iPhone|iPad|iPod/.test(navigator.userAgent)) return;
-  void call('voice_island', { action, phase, label, agent }, undefined);
+  import('@tauri-apps/api/core')
+    .then(({ invoke }) => invoke('voice_island', { action, phase, label, agent }))
+    .catch((err) => console.warn('[native] voice_island falhou', err));
 }
 
-/** Eventos da Agenda nos próximos `days` dias (a partir de hoje 00:00). */
-export async function getCalendarEvents(days = 1): Promise<CalendarEvent[]> {
-  const raw = await call<string>('get_calendar_events', { days }, '[]');
-  try {
-    return JSON.parse(raw) as CalendarEvent[];
-  } catch {
-    return [];
-  }
+// ---------------------------------------------------------------------------
+// App do Mac (src-tauri/src). Tudo aqui lança Error com mensagem curta em
+// português, salvo quando o comentário diz o contrário.
+// ---------------------------------------------------------------------------
+
+/** Abre a tela em outra janela; se ela já estiver aberta, só traz pra frente. */
+export async function openAppWindow(route: string, title: string): Promise<void> {
+  if (isMacApp()) return mac('open_window', { route, title });
+  if (isTauri()) window.location.hash = route; // no iPhone só existe uma janela
+  else window.open(`${window.location.pathname}#${route}`, '_blank');
 }
 
-/** Cria um evento. `date` em formato que o AppleScript consegue parsear (locale do macOS). */
-export async function createCalendarEvent(
-  title: string,
-  date: string,
-  calendar?: string,
-): Promise<boolean> {
-  if (!isTauri()) return false;
-  try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('create_calendar_event', { title, date, calendar: calendar ?? null });
-    return true;
-  } catch (err) {
-    console.warn('[native] createCalendarEvent falhou', err);
-    return false;
-  }
+/** Mostra a janela principal e leva ela até a rota (ver `onMainRoute`). */
+export async function openInMain(route: string): Promise<void> {
+  if (isMacApp()) await mac('open_in_main', { route });
+  else window.location.hash = route;
 }
 
-/** Lembretes pendentes (todas as listas). */
-export async function listReminders(): Promise<ReminderItem[]> {
-  const raw = await call<string>('list_reminders', {}, '[]');
-  try {
-    return JSON.parse(raw) as ReminderItem[];
-  } catch {
-    return [];
-  }
+export function onMainRoute(cb: (route: string) => void): () => void {
+  return isMainWindow() ? listenTo('main-route', cb) : () => {};
 }
 
-/** Cria um lembrete na lista padrão. `dueDate` opcional (formato parseável pelo AppleScript). */
-export async function createReminder(title: string, dueDate?: string): Promise<boolean> {
-  if (!isTauri()) return false;
-  try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('create_reminder', { title, dueDate: dueDate ?? null });
-    return true;
-  } catch (err) {
-    console.warn('[native] createReminder falhou', err);
-    return false;
-  }
+/** Na principal: o botão de fechar escondeu a janela, e o app segue aberto. */
+export const onMainHidden = (cb: () => void): (() => void) => listenTo('main-hidden', () => cb());
+
+/** Esconde a janela rápida. Fora do app do Mac não faz nada. */
+export async function hideQuick(): Promise<void> {
+  if (isMacApp()) await mac('hide_quick');
 }
 
-/** Lista/busca notas. Sem `query` devolve só títulos; com `query` inclui trecho (até 280 chars). */
-export async function listNotes(query?: string): Promise<NoteItem[]> {
-  const raw = await call<string>('list_notes', { query: query ?? null }, '[]');
-  try {
-    return JSON.parse(raw) as NoteItem[];
-  } catch {
-    return [];
-  }
+/** Ligado, a janela rápida continua na tela quando o usuário vai pra outro app. Nunca lança. */
+export async function pinQuick(pinned: boolean): Promise<void> {
+  if (isMacApp()) await mac('set_quick_pinned', { pinned }).catch((err) => console.warn('[native] pinQuick falhou', err));
 }
 
-/** Cria uma nota. `body` aceita HTML simples (<h1>, <p>, <ul><li>, <b>, <a href>...). */
-export async function createNote(title: string, body: string): Promise<boolean> {
-  if (!isTauri()) return false;
-  try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('create_note', { title, body });
-    return true;
-  } catch (err) {
-    console.warn('[native] createNote falhou', err);
-    return false;
-  }
+/** Na principal: a voz ligou ou desligou na janela rápida. */
+export const onQuickPinned = (cb: (pinned: boolean) => void): (() => void) => listenTo('quick-pinned', cb);
+
+/** Dispara em todas as janelas cada vez que o atalho ou a barra de menus chama a janela rápida. */
+export const onQuickShown = (cb: () => void): (() => void) => listenTo('quick-shown', () => cb());
+
+export interface OpenPathOptions { line?: number; base?: string; reveal?: boolean }
+
+/** Abre no app certo (editor, app padrão ou Finder) ou só mostra no Finder. `base` resolve caminho relativo. */
+export async function openLocalPath(path: string, { line, base, reveal = false }: OpenPathOptions = {}): Promise<void> {
+  await mac('open_local_path', { path, line, base, reveal });
 }
 
-/** Nomes dos Atalhos disponíveis (um por linha, como o `shortcuts list` devolve). */
-export async function listShortcuts(): Promise<string[]> {
-  const raw = await call<string>('list_shortcuts', {}, '');
-  return raw.split('\n').map((l) => l.trim()).filter(Boolean);
+export interface DroppedPath { path: string; name: string; dir: boolean; size: number }
+
+/** Caminhos do que está sendo solto agora. Só chame dentro de um drop de arquivos: fora dele vêm os do arrasto anterior. */
+export async function droppedPaths(): Promise<DroppedPath[]> {
+  return isMacApp() ? mac('dropped_paths') : [];
 }
 
-/** Dispara um Atalho pelo nome, com `input` opcional. Retorna a saída (stdout) do atalho. */
-export async function runShortcut(name: string, input?: string): Promise<string> {
-  return call<string>('run_shortcut', { name, input: input ?? null }, '');
+export interface MacSettings {
+  /** `null` = desligado. */
+  shortcut: string | null;
+  autostart: boolean;
+  /** `null` = automático: o primeiro de `editors`. */
+  editor: string | null;
+  editors: string[];
+}
+export const getMacSettings = (): Promise<MacSettings> => mac('get_mac_settings');
+/** Se falhar, o atalho anterior continua valendo. O macOS não avisa quando outro app já usa a combinação. */
+export const setMacShortcut = (accelerator: string | null): Promise<void> => mac('set_mac_shortcut', { accelerator });
+/** Solta o atalho enquanto o usuário grava outro. Não muda a preferência. */
+export const pauseMacShortcut = (paused: boolean): Promise<void> => mac('pause_mac_shortcut', { paused });
+export const setMacAutostart = (on: boolean): Promise<void> => mac('set_mac_autostart', { on });
+export const setMacEditor = (name: string | null): Promise<void> => mac('set_mac_editor', { name });
+
+export interface TrayItem { id: string; title: string; kind: 'chat' | 'demand' }
+
+/** Atualiza o menu da barra do Mac. Só a janela principal pode. Nunca lança. */
+export async function setTray(state: { running: TrayItem[]; questions: TrayItem[] }): Promise<void> {
+  if (isMacApp()) await mac('set_tray', { state }).catch((err) => console.warn('[native] setTray falhou', err));
+}
+
+export type TrayAction = { action: 'open' | 'stop'; id: string; kind: 'chat' | 'demand' } | { action: 'stop_all' };
+export function onTrayAction(cb: (a: TrayAction) => void): () => void {
+  return isMainWindow() ? listenTo('tray-action', cb) : () => {};
+}
+
+/** Datas em milissegundos (epoch). Evento que se repete vem uma vez por ocorrência, com `id` próprio. */
+export interface CalendarEvent { id: string; title: string; start: number; end: number; allDay: boolean; calendar: string; location: string | null }
+export const getCalendarEvents = (from: number, to: number): Promise<CalendarEvent[]> => mac('get_calendar_events', { from, to });
+export const createCalendarEvent = (e: { title: string; start: number; end: number; notes?: string }): Promise<void> => mac('create_calendar_event', e);
+
+export interface ReminderItem { id: string; title: string; list: string; due: number | null; dueHasTime: boolean }
+export const listReminders = (): Promise<ReminderItem[]> => mac('list_reminders');
+/** Com `due`, o horário vale salvo `dueHasTime: false`. */
+export const createReminder = (r: { title: string; due?: number; dueHasTime?: boolean; notes?: string }): Promise<void> => mac('create_reminder', { ...r, dueHasTime: r.dueHasTime ?? true });
+export const completeReminder = (id: string): Promise<void> => mac('complete_reminder', { id });
+
+/** Nota na pasta padrão do Notas. Aceita HTML simples. */
+export const createNote = (title: string, html: string): Promise<void> => mac('create_note', { title, html });
+export const listShortcuts = (): Promise<string[]> => mac('list_shortcuts');
+/** Devolve o que o atalho escreveu. */
+export const runShortcut = (name: string, input?: string): Promise<string> => mac('run_shortcut', { name, input });
+
+// Com o app já aberto, a janela principal pode estar escondida: no Mac quem navega é a rota de `openInMain`.
+function goTo(route: string, cb: (route: string) => void) {
+  if (isMacApp()) openInMain(route).catch(() => cb(route));
+  else cb(route);
 }
 
 // thribus://talk?agent=123  →  "/talk?agent=123" (rota interna do HashRouter)
@@ -200,14 +254,14 @@ export async function onDeepLink(cb: (route: string) => void): Promise<void> {
   if (!isTauri()) return;
   try {
     const dl = await import('@tauri-apps/plugin-deep-link');
-    const handle = (urls: string[] | null) => {
+    const handle = (urls: string[] | null, go: (route: string) => void) => {
       for (const url of urls ?? []) {
         const route = deepLinkToRoute(url);
-        if (route) cb(route);
+        if (route) go(route);
       }
     };
-    handle(await dl.getCurrent());
-    await dl.onOpenUrl(handle);
+    handle(await dl.getCurrent(), cb);
+    await dl.onOpenUrl((urls) => handle(urls, (route) => goTo(route, cb)));
   } catch (err) {
     console.warn('[native] deep link falhou', err);
   }
@@ -217,18 +271,21 @@ export async function onDeepLink(cb: (route: string) => void): Promise<void> {
  * Auto-updater (GitHub Releases): checa se há versão nova; se houver, baixa e
  * instala. Não força reinício — avisa via `onStatus` pra o usuário reiniciar
  * quando quiser (a nova versão aplica no próximo open). No web é no-op.
+ * Devolve `true` se instalou: a partir daí, checar de novo acharia a mesma versão.
  */
-export async function checkForUpdates(onStatus?: (msg: string) => void): Promise<void> {
-  if (!isTauri()) return;
+export async function checkForUpdates(onStatus?: (msg: string) => void): Promise<boolean> {
+  if (!isTauri()) return false;
   try {
     const { check } = await import('@tauri-apps/plugin-updater');
     const update = await check();
-    if (!update) return; // já está na última
+    if (!update) return false; // já está na última
     onStatus?.(`Baixando atualização ${update.version}…`);
     await update.downloadAndInstall();
-    onStatus?.(`Atualização ${update.version} instalada — reinicie o app pra aplicar.`);
+    onStatus?.(`Atualização ${update.version} instalada. Para aplicar, use Sair no menu da barra e abra o app de novo.`);
+    return true;
   } catch (err) {
     console.warn('[native] checkForUpdates falhou', err);
+    return false;
   }
 }
 
@@ -271,7 +328,7 @@ export function installExternalLinkHandler(): () => void {
 }
 
 /**
- * Clique numa notificação nativa → navega pra rota que ela carrega (`extra.route`).
+ * Clique numa notificação nativa → mostra o app na rota que ela carrega (`extra.route`).
  * No web é no-op.
  */
 export async function onNotificationClick(cb: (route: string) => void): Promise<void> {
@@ -279,8 +336,9 @@ export async function onNotificationClick(cb: (route: string) => void): Promise<
   try {
     const { onAction } = await import('@tauri-apps/plugin-notification');
     await onAction((n) => {
-      const route = (n as { extra?: Record<string, unknown> })?.extra?.route;
-      if (typeof route === 'string' && route) cb(route);
+      // O plugin entrega a notificação dentro de `notification`, diferente do tipo que ele declara.
+      const route = (n as { notification?: { extra?: Record<string, unknown> } }).notification?.extra?.route;
+      if (typeof route === 'string' && route) goTo(route, cb);
     });
   } catch (err) {
     console.warn('[native] onNotificationClick falhou', err);

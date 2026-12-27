@@ -7,7 +7,7 @@ import { ttsBlob, transcribeBlob, quickAck } from '@/services/voiceSkill';
 import { VoiceController, type VoiceState as RawVoiceState } from '@/lib/voiceMode';
 
 const BUKOWISKI_ID = 'bukowiski-thribus';
-const ORB_SESSION_KEY = 'orbSessionId'; // sessão dedicada do orbe (não compartilha c/ o painel)
+export const ORB_SESSION_KEY = 'orbSessionId'; // sessão dedicada do orbe (não compartilha c/ o painel)
 // Pasta-marcador da sessão do orbe. O painel ESCONDE essa pasta e suas sessões,
 // pra que orbe e painel nunca compartilhem a mesma conversa (o orbe dá touch e
 // viraria a "mais recente", que o painel auto-seleciona).
@@ -53,7 +53,6 @@ export function useOrbConversation(enabled = false) {
   const userId = user?.id ?? null;
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [sessionId, setSessionId] = useState<string | null>(null);
   const [voiceActive, setVoiceActive] = useState(false);
   const [state, setState] = useState<VoiceState>('idle');
 
@@ -68,50 +67,70 @@ export function useOrbConversation(enabled = false) {
   const inflightMsgIdRef = useRef<string | null>(null);
   // TTS streaming: callback que recebe o conteúdo PARCIAL da resposta em andamento.
   const partialCbRef = useRef<((t: string) => void) | null>(null);
-  useEffect(() => { sessionRef.current = sessionId; }, [sessionId]);
 
   // ─── Sessão dedicada do orbe (localStorage) + mensagens ─────────────────────
+  // Abrir e trocar de conversa acontecem um por vez, e quem envia espera a vez:
+  // senão a mensagem cai numa conversa que a tela não vai mostrar.
+  const switching = useRef<Promise<unknown>>(Promise.resolve());
+  const inTurn = useCallback(<T>(job: () => Promise<T>): Promise<T> => {
+    const run = switching.current.then(job);
+    switching.current = run.catch(() => {});
+    return run;
+  }, []);
+
+  async function orbFolder(uid: string): Promise<string> {
+    if (!orbFolderRef.current) {
+      const folders = await listFolders(BUKOWISKI_ID, uid);
+      const folder = folders.find((f) => f.name === ORB_FOLDER_NAME) ?? await createFolder(BUKOWISKI_ID, uid, ORB_FOLDER_NAME);
+      orbFolderRef.current = folder.id;
+    }
+    return orbFolderRef.current;
+  }
+
+  async function startSession(uid: string): Promise<string> {
+    const { id } = await createSession(BUKOWISKI_ID, uid, { title: 'Orbe — conversa rápida', folderId: await orbFolder(uid) });
+    localStorage.setItem(ORB_SESSION_KEY, id);
+    return id;
+  }
+
+  /** Abre a conversa guardada ou começa outra. Sem rede lança sem mudar nada: criar às cegas perderia a guardada. */
+  async function openSession(uid: string): Promise<string> {
+    const stored = localStorage.getItem(ORB_SESSION_KEY);
+    const [folderId, sessions] = await Promise.all([orbFolder(uid), listSessions(BUKOWISKI_ID, uid)]);
+    // Só reusa a sessão guardada se ela existe E está na pasta do orbe. Se o
+    // estado antigo apontava p/ uma sessão do painel (contaminada), cria nova.
+    let sid = stored && sessions.some((s) => s.id === stored && s.folderId === folderId) ? stored : null;
+    let msgs = sid ? await listMessages(sid) : [];
+    // Sessão VELHA (última msg > 12h) → começa limpa. A thread eterna da orbe
+    // era o que a deixava lenta vs o modo voz do painel: a ponte reprocessava
+    // um contexto gordo a cada turno. Conversa rápida pede sessão enxuta.
+    const ORB_STALE_MS = 12 * 60 * 60 * 1000;
+    const lastAt = msgs.length ? new Date(msgs[msgs.length - 1].createdAt).getTime() : 0;
+    if (sid && lastAt && Date.now() - lastAt > ORB_STALE_MS) { sid = null; msgs = []; }
+    sid ??= await startSession(uid);
+    sessionRef.current = sid;
+    setMessages(msgs);
+    return sid;
+  }
+
+  /** Conversa da próxima mensagem. A chave guardada manda: outra janela pode ter começado uma nova ou levado esta embora. */
+  function ensureSession(uid: string): Promise<string> {
+    return inTurn(async () => {
+      const held = sessionRef.current;
+      return held && held === localStorage.getItem(ORB_SESSION_KEY) ? held : openSession(uid);
+    });
+  }
+
   useEffect(() => {
-    if (!userId) return;
-    const uid = userId;
-    let alive = true;
-    (async () => {
-      const [folders, sessions] = await Promise.all([
-        listFolders(BUKOWISKI_ID, uid).catch(() => []),
-        listSessions(BUKOWISKI_ID, uid).catch(() => []),
-      ]);
-      // Garante a pasta dedicada do orbe.
-      let folder = folders.find((f) => f.name === ORB_FOLDER_NAME) ?? null;
-      if (!folder) folder = await createFolder(BUKOWISKI_ID, uid, ORB_FOLDER_NAME).catch(() => null);
-      const folderId = folder?.id ?? null;
-      orbFolderRef.current = folderId;
-      // Só reusa a sessão guardada se ela existe E está na pasta do orbe. Se o
-      // estado antigo apontava p/ uma sessão do painel (contaminada), cria nova.
-      const stored = typeof localStorage !== 'undefined' ? localStorage.getItem(ORB_SESSION_KEY) : null;
-      let sid: string | null = stored && sessions.some((s) => s.id === stored && s.folderId === folderId) ? stored : null;
-      let msgs = sid ? await listMessages(sid).catch(() => []) : [];
-      // Sessão VELHA (última msg > 12h) → começa limpa. A thread eterna da orbe
-      // era o que a deixava lenta vs o modo voz do painel: a ponte reprocessava
-      // um contexto gordo a cada turno. Conversa rápida pede sessão enxuta.
-      const ORB_STALE_MS = 12 * 60 * 60 * 1000;
-      const lastAt = msgs.length ? new Date(msgs[msgs.length - 1].createdAt).getTime() : 0;
-      if (sid && lastAt && Date.now() - lastAt > ORB_STALE_MS) { sid = null; msgs = []; }
-      if (!sid) {
-        const s = await createSession(BUKOWISKI_ID, uid, { title: 'Orbe — conversa rápida', folderId }).catch(() => null);
-        sid = s?.id ?? null;
-        if (sid && typeof localStorage !== 'undefined') localStorage.setItem(ORB_SESSION_KEY, sid);
-      }
-      if (!alive) return;
-      setSessionId(sid);
-      setMessages(msgs);
-    })();
-    return () => { alive = false; };
-  }, [userId]);
+    if (userId) inTurn(() => openSession(userId)).catch(() => { /* sem rede: a próxima mensagem tenta de novo */ });
+  }, [userId, inTurn]);
 
   const refetch = useCallback(async () => {
     const sid = sessionRef.current;
     if (!sid) return;
-    setMessages(await listMessages(sid).catch(() => []));
+    const rows = await listMessages(sid).catch(() => null);
+    // Sem rede fica o que já está na tela; e a conversa pode ter trocado durante a leitura.
+    if (rows && sessionRef.current === sid) setMessages(rows);
   }, []);
 
   useEffect(() => {
@@ -120,7 +139,8 @@ export function useOrbConversation(enabled = false) {
     // canal Supabase recebendo TODO evento do usuário em paralelo ao painel —
     // duplicava a carga de realtime na sessão longa. Sem uso, não há canal.
     if (!userId || (!enabled && !voiceActive)) return;
-    refetch(); // ao (re)ativar, sincroniza a thread na hora
+    if (sessionRef.current) refetch(); // ao (re)ativar, sincroniza a thread na hora
+    else ensureSession(userId).catch(() => { /* sem rede: a próxima mensagem tenta de novo */ });
     // Só refetch se o evento for da sessão do orbe — antes qualquer mensagem de
     // qualquer conversa disparava um SELECT * da thread do orbe à toa.
     let last = 0;
@@ -151,38 +171,28 @@ export function useOrbConversation(enabled = false) {
     }
   }, [messages]);
 
-  async function ensureSession(uid: string): Promise<string | null> {
-    if (sessionRef.current) return sessionRef.current;
-    const s = await createSession(BUKOWISKI_ID, uid, { title: 'Orbe — conversa rápida', folderId: orbFolderRef.current }).catch(() => null);
-    if (s) {
-      setSessionId(s.id);
-      sessionRef.current = s.id;
-      if (typeof localStorage !== 'undefined') localStorage.setItem(ORB_SESSION_KEY, s.id);
-    }
-    return sessionRef.current;
-  }
-
   // Envia o texto e RESOLVE com a resposta do daemon (via realtime). Recria a
   // sessão se ela sumiu (FK). Usado pelo modo voz e pelo chat de texto.
   const sendAndAwait = useCallback(async (textArg: string, isVoice = false, replyRef: ReplyRef | null = null): Promise<string> => {
     const text = textArg.trim();
     if (!text || !userId) return '';
-    let sid = await ensureSession(userId);
-    if (!sid) return '';
     // Reply/quote: o marcador fica embutido no content (invisível na UI, lido pela ponte).
     const content = buildReplyContent(replyRef, text);
-    setMessages((m) => [...m, { id: `tmp-${m.length}`, sessionId: sid as string, agentId: BUKOWISKI_ID, userId, role: 'user', content, status: 'pending', channel: 'thribus', error: null, attachments: [], createdAt: '' }]);
+    const show = (sessionId: string) => setMessages((m) => [...m, { id: `tmp-${m.length}`, sessionId, agentId: BUKOWISKI_ID, userId, role: 'user', content, status: 'pending', channel: 'thribus', error: null, attachments: [], createdAt: '' }]);
     try {
+      let sid = await ensureSession(userId);
+      show(sid);
       let sent;
       try {
         sent = await sendMessage(sid, BUKOWISKI_ID, userId, content, undefined, isVoice);
       } catch (e) {
         if (!/foreign key|violates|constraint/i.test((e as Error).message)) throw e;
-        setSessionId(null); sessionRef.current = null;
-        sid = await ensureSession(userId);
-        if (!sid) throw e;
+        sessionRef.current = null;
+        sid = await ensureSession(userId); // relê a tela inteira, sem a mensagem que está indo
+        show(sid);
         sent = await sendMessage(sid, BUKOWISKI_ID, userId, content, undefined, isVoice);
       }
+      if (sessionRef.current !== sid) return ''; // trocou de conversa enquanto gravava: a resposta fica na outra
       inflightMsgIdRef.current = sent.id; // pra cancelar na ponte se pedir parada
       await touchSession(sid);
     } catch (e) {
@@ -227,20 +237,34 @@ export function useOrbConversation(enabled = false) {
     });
     ctrlRef.current = ctrl;
     setVoiceActive(true);
-    ctrl.start();
+    ctrl.start().then(() => {
+      // Microfone negado ou ocupado: o motor avisa e não começa; sem isto a tela ficaria "ligando" pra sempre.
+      if (ctrlRef.current === ctrl && !ctrl.active) stopVoice({ keepTask: true });
+    });
     if (initialText) ctrl.injectText(initialText);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sendAndAwait]);
 
-  const stopVoice = useCallback(() => {
-    // "Parar" também MATA o processo na ponte (senão o claude segue rodando e
-    // queimando a janela mesmo com a voz fechada). Cancela a msg em voo.
-    const inflight = inflightMsgIdRef.current;
-    inflightMsgIdRef.current = null;
-    if (inflight) cancelMessage(inflight).catch(() => { /* best-effort */ });
+  // Se o realtime cair, a resposta ainda aparece.
+  const awaiting = messages.some((m) => m.status === 'pending' || m.status === 'processing');
+  useEffect(() => {
+    if (!awaiting || (!enabled && !voiceActive)) return;
+    const t = window.setInterval(refetch, 10_000);
+    return () => window.clearInterval(t);
+  }, [awaiting, enabled, voiceActive, refetch]);
+
+  // `keepTask` só desliga o microfone: o pedido segue e a resposta fica na conversa.
+  const stopVoice = useCallback((opts?: { keepTask?: boolean }) => {
+    if (!opts?.keepTask) {
+      // "Parar" também MATA o processo na ponte (senão o claude segue rodando e
+      // queimando a janela mesmo com a voz fechada). Cancela a msg em voo.
+      const inflight = inflightMsgIdRef.current;
+      inflightMsgIdRef.current = null;
+      pendingReplyRef.current = null;
+      if (inflight) cancelMessage(inflight).catch(() => { /* best-effort */ });
+    }
     ctrlRef.current?.stop();
     ctrlRef.current = null;
-    pendingReplyRef.current = null;
     setVoiceActive(false);
     setState('idle');
   }, []);
@@ -249,18 +273,23 @@ export function useOrbConversation(enabled = false) {
 
   // "/limpar": abre uma sessão NOVA da orbe (contexto zerado — nada é
   // reprocessado). A antiga fica no histórico da pasta __orbe__.
-  const resetSession = useCallback(async () => {
+  const resetSession = useCallback(async (opts?: { keepTask?: boolean }) => {
     if (!userId) return;
-    stopVoice();
-    pendingReplyRef.current = null;
-    const s = await createSession(BUKOWISKI_ID, userId, { title: 'Orbe — conversa rápida', folderId: orbFolderRef.current }).catch(() => null);
-    if (!s) { useAppStore.getState().addToast('Não consegui criar a conversa nova.', 'red'); return; }
-    sessionRef.current = s.id;
-    setSessionId(s.id);
-    if (typeof localStorage !== 'undefined') localStorage.setItem(ORB_SESSION_KEY, s.id);
-    setMessages([]);
-    useAppStore.getState().addToast('Conversa da orbe limpa — contexto zerado.', 'green');
-  }, [userId, stopVoice]);
+    stopVoice(opts);
+    try {
+      await inTurn(async () => {
+        sessionRef.current = await startSession(userId);
+        // O pedido que continua é da conversa anterior: parar a voz nesta não pode cancelar ele.
+        inflightMsgIdRef.current = null;
+        pendingReplyRef.current = null;
+        setMessages([]);
+      });
+    } catch {
+      useAppStore.getState().addToast('Não consegui criar a conversa nova.', 'red');
+      return;
+    }
+    useAppStore.getState().addToast('Conversa nova, com o contexto zerado', 'green');
+  }, [userId, stopVoice, inTurn]);
 
   // Chat de texto (OrbChat) — envia sem TTS. `reply` opcional (citação).
   const send = useCallback((textArg: string, replyRef: ReplyRef | null = null) => { void sendAndAwait(textArg, false, replyRef).then(() => refetch()); }, [sendAndAwait, refetch]);

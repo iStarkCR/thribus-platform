@@ -10,7 +10,7 @@
  * NÃO integrado na ponte nem no daemon ainda.
  *
  * Refinamentos preservados do daemon:
- *   - sticky model : dentro da conversa o modelo só SOBE (cache quente);
+ *   - sticky model : dentro da conversa o modelo e o esforço só SOBEM (cache quente);
  *   - imagem→sonnet: imagem nunca roda em haiku (piso de visão);
  *   - override     : pin manual (/opus, /sonnet, ...) vence a heurística.
  */
@@ -46,6 +46,8 @@ export interface RouteInput {
   hasImage?: boolean;
   /** Sticky atual da conversa (o último modelo automático). null = sem sticky. */
   currentModel?: CortexModel | null;
+  /** Esforço da última rodada automática, par do `currentModel`. */
+  currentEffort?: CortexEffort | null;
   /** Perfil de calibragem. Default: 'whatsapp'. */
   profile?: RouterProfileId;
   /** Override manual + outros hooks. */
@@ -57,7 +59,7 @@ export interface RouteResult {
   tier: Tier;
   /** Modelo EFETIVO — já com override, sticky e imagem aplicados. */
   model: CortexModel;
-  /** Esforço EFETIVO — null quando o modelo não é effortable (só opus/fable). */
+  /** Esforço EFETIVO — null quando o modelo não usa esforço (haiku). */
   effort: CortexEffort | null;
   /** Motivo curto da decisão. */
   reason: string;
@@ -70,6 +72,8 @@ export interface RouteResult {
    * na conversa.
    */
   stickyModel: CortexModel | null;
+  /** Esforço a persistir junto do `stickyModel`. */
+  stickyEffort: CortexEffort | null;
   /**
    * true = o modelo desta rodada veio do STICKY (a mensagem em si classificou
    * mais baixo). O caller usa isso pra NÃO renovar o timestamp do sticky — uma
@@ -80,11 +84,16 @@ export interface RouteResult {
 
 const rankOf = (m: CortexModel): number => MODEL_RANK[m] ?? DEFAULT_RANK;
 
+const EFFORT_ORDER: CortexEffort[] = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const higherEffort = (a: CortexEffort | null, b: CortexEffort | null): CortexEffort | null =>
+  EFFORT_ORDER.indexOf(a as CortexEffort) >= EFFORT_ORDER.indexOf(b as CortexEffort) ? a : b;
+
 export function route(input: RouteInput): RouteResult {
   const {
     text,
     hasImage = false,
     currentModel = null,
+    currentEffort = null,
     profile = DEFAULT_PROFILE,
     ctx = {},
   } = input;
@@ -98,6 +107,7 @@ export function route(input: RouteInput): RouteResult {
   let stickyModel: CortexModel | null;
   let reason: string;
   let kept = false;
+  let stickyEffort: CortexEffort | null = null;
 
   if (ctx.forcedModel) {
     // Override manual: vence a heurística e NÃO mexe no sticky (igual daemon).
@@ -114,8 +124,11 @@ export function route(input: RouteInput): RouteResult {
       model = currentModel;
       kept = true;
     }
-    // Esforço segue a mensagem só quando NÃO mantivemos um modelo maior à força.
-    effort = ctx.forcedEffort ?? (kept ? null : brain.effort);
+    // No mesmo modelo o esforço também só sobe: trocar o valor entre mensagens derruba o
+    // cache da conversa. Mantido à força (mensagem mais simples), fica o que já estava.
+    const own = kept ? null : brain.effort;
+    effort = ctx.forcedEffort ?? (model === currentModel ? higherEffort(currentEffort, own) : own);
+    stickyEffort = effort;
     source = 'auto';
     // Sticky persiste o modelo PRÉ-imagem (no daemon, prefs.activeModel é gravado
     // antes do ajuste de visão).
@@ -129,10 +142,7 @@ export function route(input: RouteInput): RouteResult {
     model = VISION_FLOOR_MODEL;
   }
 
-  // --effort faz efeito em opus/fable; no sonnet a ponte repassa via forceEffort
-  // (Fase 3: o esforço é a alavanca principal do sonnet-cavalo-de-batalha; se o
-  // CLI ignorar, é no-op inofensivo). Só o haiku descarta.
-  const effectiveEffort = brainOf(model).effortable || model === 'sonnet' ? effort : null;
+  const effectiveEffort = brainOf(model).effortable ? effort : null;
 
-  return { tier: brain.tier, model, effort: effectiveEffort, reason, source, stickyModel, kept };
+  return { tier: brain.tier, model, effort: effectiveEffort, reason, source, stickyModel, stickyEffort, kept };
 }

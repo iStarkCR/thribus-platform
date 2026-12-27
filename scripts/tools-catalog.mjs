@@ -28,6 +28,7 @@ const CLAUDE = {
   ToolSearch: ['Carregar ferramenta', 'Busca as ferramentas de conector só quando precisa delas.', TEAM, true],
   Task: ['Chamar especialista', 'Passa um pedaço do trabalho pra outro agente.', TEAM],
   SendMessage: ['Falar com agente', 'Continua a conversa com um agente já aberto.', TEAM],
+  ListAgents: ['Ver agentes', 'Lista os agentes já abertos.', TEAM],
   Workflow: ['Orquestrar agentes', 'Roda vários agentes em etapas. Gasta bastante cota.', TEAM],
   WebSearch: ['Pesquisar na internet', 'Busca na web.', WEB],
   WebFetch: ['Ler página', 'Abre uma URL e extrai o conteúdo.', WEB],
@@ -144,3 +145,11 @@ export function gptOff(tools, agent) {
   }
   return config;
 }
+
+/**
+ * Soma os apps conectados à configuração do Codex. Só leitura fica sem nenhum: app no GPT aprova
+ * sozinho e não passa pela trava do plano (plan-gate.mjs), que é do claude.
+ */
+export const withGptApps = (config, { noApps, apps }) => ({
+  ...config, ...(noApps ? { apps: { _default: { enabled: false } } } : apps && { mcp_servers: apps.codex }),
+});

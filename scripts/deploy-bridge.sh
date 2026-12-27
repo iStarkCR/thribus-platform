@@ -21,12 +21,21 @@ LABEL="com.thribus.bukowiski-bridge"
 # A ponte importa os módulos de memória por caminho relativo — os três sobem juntos
 # (antes só a ponte era copiada e o memory.mjs de produção divergia do repo).
 # Idem o motor GPT (codex-engine) e a trava por pasta (key-lock).
-FILES=(bukowiski-bridge.mjs memory.mjs cortex-memory.mjs compaction.mjs codex-engine.mjs key-lock.mjs engine-swap.mjs steering.mjs to-team.mjs chat-images.mjs gpt-relay.mjs prospect-search.mjs skills-catalog.mjs skills-sync.mjs gpt-skills.mjs tools-catalog.mjs tools-sync.mjs connections.mjs mcp-oauth.mjs apps-catalog.mjs)
+FILES=(bukowiski-bridge.mjs memory.mjs cortex-memory.mjs compaction.mjs codex-engine.mjs key-lock.mjs engine-swap.mjs steering.mjs claude-run.mjs session-cost.mjs run-progress.mjs artifacts.mjs local-files.mjs to-team.mjs chat-images.mjs gpt-relay.mjs mcp-relay.mjs ask-relay.mjs plan-gate.mjs turn-extras.mjs work-files.mjs code-work.mjs code-pr.mjs code-preview.mjs code-requests.mjs prospect-search.mjs skills-catalog.mjs skills-sync.mjs gpt-skills.mjs tools-catalog.mjs tools-sync.mjs connections.mjs mcp-oauth.mjs apps-catalog.mjs)
+
+# Roteador do modo Auto: TS compilado num .mjs. Ficou cinco meses parado numa cópia velha
+# porque nada o recompilava; agora sobe junto.
+ROUTER=cortex-router.built.mjs
+BUILD_DIR="$(mktemp -d)"
+trap 'rm -rf "$BUILD_DIR"' EXIT
+node "$REPO_DIR/build-router.mjs" "$BUILD_DIR/$ROUTER" || { echo "❌ não compilei o roteador (rode npm install no repo). Produção intacta."; exit 1; }
+src_of() { if [ "$1" = "$ROUTER" ]; then echo "$BUILD_DIR/$1"; else echo "$REPO_DIR/$1"; fi; }
+FILES+=("$ROUTER")
 
 echo "🔎 Validando sintaxe do repo…"
 for f in "${FILES[@]}"; do
-  [ -f "$REPO_DIR/$f" ] || { echo "❌ não encontrado no repo: $f"; exit 1; }
-  node --check "$REPO_DIR/$f" || { echo "❌ sintaxe inválida em $f — abortado (produção intacta)"; exit 1; }
+  [ -f "$(src_of "$f")" ] || { echo "❌ não encontrado no repo: $f"; exit 1; }
+  node --check "$(src_of "$f")" || { echo "❌ sintaxe inválida em $f — abortado (produção intacta)"; exit 1; }
 done
 
 # A ponte depende das colunas da migration 20261210_demands_schedule_callback_timing
@@ -58,6 +67,21 @@ code=$(curl -s -o /dev/null -w '%{http_code}' "$SUPA_URL/rest/v1/cortex_tools?se
 [ "$code" = "200" ] || { echo "❌ sem a tabela cortex_tools (HTTP $code). Aplique supabase/migrations/20261226_cortex_tools_catalog.sql antes. Produção intacta."; exit 1; }
 code=$(curl -s -o /dev/null -w '%{http_code}' "$SUPA_URL/rest/v1/cortex_connections?select=key&limit=1" -H "apikey: $SUPA_KEY" -H "Authorization: Bearer $SUPA_KEY")
 [ "$code" = "200" ] || { echo "❌ sem a tabela cortex_connections (HTTP $code). Aplique supabase/migrations/20261227_cortex_connections.sql antes. Produção intacta."; exit 1; }
+# Interação no chat: a ponte lê chat_sessions.side_of em toda mensagem.
+for probe in "chat_sessions?select=side_of&limit=1" "chat_questions?select=id&limit=1" "work_file_requests?select=id&limit=1"; do
+  code=$(curl -s -o /dev/null -w '%{http_code}' "$SUPA_URL/rest/v1/$probe" -H "apikey: $SUPA_KEY" -H "Authorization: Bearer $SUPA_KEY")
+  [ "$code" = "200" ] || { echo "❌ schema desatualizado ($probe → HTTP $code). Aplique supabase/migrations/20261226_chat_interaction.sql antes. Produção intacta."; exit 1; }
+done
+# Código no chat: a ponte lê chat_sessions.isolate em toda mensagem.
+for probe in "chat_sessions?select=isolate,pr_watch&limit=1" "code_requests?select=id&limit=1"; do
+  code=$(curl -s -o /dev/null -w '%{http_code}' "$SUPA_URL/rest/v1/$probe" -H "apikey: $SUPA_KEY" -H "Authorization: Bearer $SUPA_KEY")
+  [ "$code" = "200" ] || { echo "❌ schema desatualizado ($probe → HTTP $code). Aplique supabase/migrations/20261226_code_work.sql antes. Produção intacta."; exit 1; }
+done
+# Subagentes, lista de tarefas e versões dos artifacts.
+for probe in "run_events?select=parent_tool_use_id,data&limit=1" "artifact_versions?select=id&limit=1"; do
+  code=$(curl -s -o /dev/null -w '%{http_code}' "$SUPA_URL/rest/v1/$probe" -H "apikey: $SUPA_KEY" -H "Authorization: Bearer $SUPA_KEY")
+  [ "$code" = "200" ] || { echo "❌ schema desatualizado ($probe → HTTP $code). Aplique supabase/migrations/20261227_chat_workspace.sql antes. Produção intacta."; exit 1; }
+done
 echo "✅ schema ok"
 [ -f "${BRIDGE_CODEX_HOME:-$HOME/.thribus/codex}/auth.json" ] || echo "⚠️  GPT sem login na ponte — o chat do Claude segue normal; o GPT avisa até o login ser feito."
 
@@ -78,7 +102,7 @@ mkdir -p "$PROD_DIR"
 TS=$(date +%Y%m%d-%H%M%S)
 changed=0
 for f in "${FILES[@]}"; do
-  if [ -f "$PROD_DIR/$f" ] && diff -q "$REPO_DIR/$f" "$PROD_DIR/$f" >/dev/null; then continue; fi
+  if [ -f "$PROD_DIR/$f" ] && diff -q "$(src_of "$f")" "$PROD_DIR/$f" >/dev/null; then continue; fi
   changed=1
   if [ -f "$PROD_DIR/$f" ]; then
     cp "$PROD_DIR/$f" "$PROD_DIR/$f.bak-$TS"
@@ -87,7 +111,7 @@ for f in "${FILES[@]}"; do
 done
 [ "$changed" = "1" ] || { echo "✅ Já idênticos — nada a deployar."; exit 0; }
 
-for f in "${FILES[@]}"; do cp "$REPO_DIR/$f" "$PROD_DIR/$f"; done
+for f in "${FILES[@]}"; do cp "$(src_of "$f")" "$PROD_DIR/$f"; done
 for f in "${FILES[@]}"; do
   node --check "$PROD_DIR/$f" || { echo "❌ check pós-cópia falhou em $f — restaure os backups .bak-$TS!"; exit 1; }
 done

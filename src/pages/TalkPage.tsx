@@ -5,16 +5,19 @@ import {
   Users, Check, Settings2, Mic, MicOff, Volume2, VolumeX, Pencil, Palette, FolderPlus as SubfolderIcon, Headphones, AudioLines, X, Cog, Paperclip, Square, Copy, RefreshCw, ArrowRight,
   ListChecks, Lightbulb, Clock, BarChart3, MoreVertical, Archive, Pin, History, Sparkles, Search,
   PanelLeftClose, PanelLeft, GitBranch, AlertTriangle, FileText, ChevronUp, Monitor, MessageCircle, Menu,
-  Maximize2, Minimize2, Reply, Columns2,
+  Maximize2, Minimize2, Reply, Columns2, Code2, GitPullRequest, AppWindow, BellPlus, CalendarPlus, NotebookPen, PanelRight, Workflow, FileDown,
 } from 'lucide-react';
 import { useAppStore } from '@/hooks/useAppStore';
 import { useIsMobile } from '@/hooks/useIsMobile';
 import { useSession } from '@/hooks/useSession';
 import { useVoice } from '@/hooks/useVoice';
-import { isStopPhrase, isNoise, mapVoiceState, ORB_FOLDER_NAME, type VoiceState } from '@/hooks/useOrbConversation';
+import { useComposerMenu, type PanelCommand } from '@/hooks/useComposerMenu';
+import { usePendingQuestion } from '@/hooks/usePendingQuestion';
+import { answerQuestion } from '@/services/chatInteraction';
+import { isStopPhrase, isNoise, mapVoiceState, ORB_FOLDER_NAME, ORB_SESSION_KEY, type VoiceState } from '@/hooks/useOrbConversation';
 import { VoiceController, type VoiceTurn } from '@/lib/voiceMode';
 import { RealtimeVoice, buildRealtimeInstructions } from '@/lib/realtimeVoice';
-import { voiceIsland } from '@/lib/native';
+import { isMacApp, onMainHidden, onQuickPinned, openAppWindow, voiceIsland } from '@/lib/native';
 import { AudioRecorderBar } from '@/components/voice/AudioRecorderBar';
 import { NeuralSphere } from '@/components/visual/NeuralSphere';
 import { CortexBrainBar, type BrainDraft } from '@/components/cortex/CortexBrainBar';
@@ -24,9 +27,10 @@ import { RoutingBadge } from '@/components/cortex/RoutingBadge';
 import { WorkFolderBar } from '@/components/cortex/WorkFolderBar';
 import { ThinkingActivity, MessageSteps, type StepAction } from '@/components/shared/ThinkingActivity';
 import { type RunEvent } from '@/services/runEvents';
-import { listMessages, sendMessage, cancelMessage, waitForReply, deleteMessagesFrom, subscribeChat, chatConfigured, uploadAttachment, improvePrompt, buildReplyContent, parseReply, summarizeForQuote, recordSentToDemands, type ChatMessage, type Attachment, type ReplyRef } from '@/services/collaboratorChat';
+import { listMessages, sendMessage, cancelMessage, waitForReply, deleteMessagesFrom, subscribeChat, chatConfigured, improvePrompt, buildReplyContent, parseReply, summarizeForQuote, recordSentToDemands, type ChatMessage, type ReplyRef } from '@/services/collaboratorChat';
 import { demandDescription, demandTitle } from '@/lib/demandContext';
 import { DemandCard, TeamAsk } from '@/components/chat/TeamHandoff';
+import { AttachmentChips } from '@/components/chat/AttachmentChips';
 import { MessageAttachments } from '@/components/chat/MessageAttachments';
 import { ReplyQuote } from '@/components/chat/ReplyQuote';
 import { createDemand } from '@/services/demands';
@@ -34,11 +38,27 @@ import { listStatusComponents, platformConfigured } from '@/services/platform';
 import { RoutineModal } from '@/components/routines/RoutineModal';
 import { SessionUsageModal } from '@/components/chat/SessionUsageModal';
 import { SessionContextMenu } from '@/components/chat/SessionContextMenu';
-import { ArtifactPanel, type ArtifactData } from '@/components/chat/ArtifactPanel';
+import { AskCard } from '@/components/chat/AskCard';
+import { SideChat } from '@/components/chat/SideChat';
+import { CodePanel } from '@/components/code/CodePanel';
+import { ChangesChip, RestoredNote, restoreFiles } from '@/components/code/MessageFiles';
+import { useCodePanel } from '@/hooks/useCodePanel';
+import { useArtifactPanel, type ArtifactRef } from '@/hooks/useArtifactPanel';
+import { type ArtifactVersion } from '@/services/artifacts';
+import { useAttachments } from '@/hooks/useAttachments';
+import { useFileDrop } from '@/hooks/useFileDrop';
+import { useOpenPath } from '@/hooks/useOpenPath';
+import { LocalPathContext } from '@/components/shared/LocalPathContext';
+import { ConversationPane } from '@/components/chat/ConversationPane';
+import { CreateOnMacDialog } from '@/components/mac/CreateOnMacDialog';
+import { ShortcutPickerDialog } from '@/components/mac/ShortcutPickerDialog';
+import { finalAnswer, saveToNotes } from '@/components/mac/saveNote';
+import { publishRequest, restoreRequest } from '@/lib/artifactRequests';
+import { ArtifactPanel } from '@/components/chat/ArtifactPanel';
 import { StreamingMarkdown } from '@/components/chat/StreamingMarkdown';
 import { TranscriptModal } from '@/components/chat/TranscriptModal';
 import {
-  listFolders, createFolder, updateFolder, deleteFolder, listSessions, createSession, renameSession, deleteSession, touchSession, moveSession, setSessionArchived, setSessionColor, setSessionPinned, setSessionWorkingDir, forkSession, requestCompaction,
+  listFolders, createFolder, updateFolder, deleteFolder, listSessions, getSession, ensureWorkFolder, createSession, renameSession, deleteSession, touchSession, moveSession, setSessionArchived, setSessionColor, setSessionPinned, setSessionWorkingDir, setSessionIsolate, isolatePreference, forkSession, requestCompaction,
   type ChatFolder, type ChatSession,
 } from '@/services/chatSessions';
 
@@ -78,12 +98,12 @@ export function TalkPage() {
   const escalations = useAppStore((s) => s.escalations);
   const setVoiceModeActive = useAppStore((s) => s.setVoiceModeActive);
   const setSttBusy = useAppStore((s) => s.setSttBusy);
-  const openLightbox = useAppStore((s) => s.openLightbox);
   const { user } = useSession();
   const userId = user?.id ?? null;
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const agentParam = searchParams.get('agent');
+  const sessionParam = searchParams.get('session'); // conversa pedida pela barra de menu, pela janela rápida ou por outra janela
 
   // Agente único — da URL (?agent=) ou Bukowiski por padrão.
   const agent = useMemo(() => {
@@ -148,16 +168,24 @@ export function TalkPage() {
   const [pendingBrain, setPendingBrain] = useState<BrainDraft | null>(null);
   const pendingBrainRef = useRef<BrainDraft | null>(null);
   pendingBrainRef.current = pendingBrain;
-  const [cmdIdx, setCmdIdx] = useState(0); // item selecionado no menu de comandos "/"
-  const [menIdx, setMenIdx] = useState(0); // item selecionado no menu de @menção
   const [sending, setSending] = useState(false);
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
-  const [uploading, setUploading] = useState(0);
+  const { attachments, uploading, add: addFiles, drop: dropFiles, remove: removeAttachment, set: setAttachments, kept: keptFiles } = useAttachments(userId, activeId, (path) => { void takeFolder(path); });
   const fileInputRef = useRef<HTMLInputElement>(null);
   const heroFileRef = useRef<HTMLInputElement>(null);
   const [plusOpen, setPlusOpen] = useState(false);
   const [delegateOpen, setDelegateOpen] = useState(false);
   const [planMode, setPlanMode] = useState(false);
+  const [sideFor, setSideFor] = useState<string | null>(null); // conversa com a lateral aberta
+  const codeOpen = useCodePanel((s) => s.open);
+  const [pendingIsolate, setPendingIsolate] = useState(isolatePreference.get);
+  const [besideId, setBesideId] = useState<string | null>(null); // conversa aberta ao lado
+  const { artifact, close: closeArtifact } = useArtifactPanel();
+  const openArtifact = useCallback((a: ArtifactRef) => useArtifactPanel.getState().open({ ...a, sessionId: activeId ?? undefined }), [activeId]);
+  // Um painel de cada vez. O artifact aberto com outro painel na tela vai por cima, sem fechar nada.
+  useEffect(() => { if (codeOpen) { setSideFor(null); setBesideId(null); closeArtifact(); } }, [codeOpen, closeArtifact]);
+  useEffect(() => closeArtifact, [activeId, closeArtifact]);
+  useEffect(() => { if (besideId && besideId === activeId) setBesideId(null); }, [besideId, activeId]);
+  const [macDialog, setMacDialog] = useState<{ kind: 'reminder' | 'event'; title: string; notes: string } | { kind: 'shortcut'; input: string } | null>(null);
   const [routineOpen, setRoutineOpen] = useState(false);
   const [usageOpen, setUsageOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
@@ -196,7 +224,6 @@ export function TalkPage() {
   const [menuFor, setMenuFor] = useState<string | null>(null); // pasta com menu (engrenagem) aberto
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
   const [sessMenu, setSessMenu] = useState<{ id: string; x: number; y: number } | null>(null); // menu (…) de uma conversa
-  const [artifact, setArtifact] = useState<ArtifactData | null>(null); // painel lateral (canvas)
   const [convSearch, setConvSearch] = useState<string | null>(null); // busca na conversa (null = fechada)
   const [searchIdx, setSearchIdx] = useState(0);
   const [flashId, setFlashId] = useState<string | null>(null); // mensagem destacada ao pular
@@ -336,15 +363,6 @@ export function TalkPage() {
   useEffect(() => { setReplyTo(null); }, [activeId]);
   // O card "isso parece um processo longo" é da conversa onde nasceu: trocou de
   // conversa, some (senão mandava o texto/pedido pra conversa errada).
-  // Anexos são por conversa: ao trocar de sessão, os que ainda não foram enviados
-  // (selecionados no composer) não devem "vazar" pra próxima conversa.
-  useEffect(() => {
-    setAttachments((prev) => {
-      prev.forEach((a) => { if (a.previewUrl) URL.revokeObjectURL(a.previewUrl); });
-      return [];
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeId]);
 
   // Carrega routing info (tier/reason) das msgs done pra exibir no RoutingBadge
   useEffect(() => {
@@ -362,7 +380,7 @@ export function TalkPage() {
     if (voiceSessionIdRef.current) return voiceSessionIdRef.current;
     if (!agent || !userId) return null;
     if (!ensuringSessionRef.current) {
-      ensuringSessionRef.current = createSession(agent.id, userId, { workingDir: pendingWorkingDirRef.current, modelOverride: pendingBrainRef.current?.model, effortOverride: pendingBrainRef.current?.effort })
+      ensuringSessionRef.current = createSession(agent.id, userId, { workingDir: pendingWorkingDirRef.current, isolate: isolatePreference.get(), modelOverride: pendingBrainRef.current?.model, effortOverride: pendingBrainRef.current?.effort })
         .then((s) => {
           bindVoiceSession(s.id);
           setSessions((prev) => [s, ...prev]);
@@ -537,6 +555,18 @@ export function TalkPage() {
     setVoiceMode(false); voiceModeRef.current = false; setVoiceModeActive(false);
   }
 
+  // A janela fechada só some, e a voz da janela rápida usa o mesmo microfone: esta para, a tarefa segue.
+  useEffect(() => {
+    const stopListening = () => {
+      if (!panelVoiceRef.current) return;
+      panelInflightRef.current = null;
+      stopPanelVoice();
+    };
+    const offs = [onMainHidden(() => { setRecording(false); stopListening(); }), onQuickPinned((pinned) => { if (pinned) stopListening(); })];
+    return () => offs.forEach((off) => off());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // Limpa o flag global de modo voz + para o motor ao sair da página.
   useEffect(() => () => { panelVoiceRef.current?.stop(); panelVoiceRef.current = null; setVoiceModeActive(false); }, [setVoiceModeActive]);
 
@@ -549,9 +579,12 @@ export function TalkPage() {
   const sphereIntensity = voice.listening || voice.speaking || speakingProvider ? 0.85 : 0;
 
   // Carrega pastas + sessões do agente.
+  const treeLoad = useRef(0);
   const loadTree = useCallback(async () => {
+    const mine = ++treeLoad.current;
     if (!agentId || !userId) return;
     const [f, s] = await Promise.all([listFolders(agentId, userId), listSessions(agentId, userId)]);
+    if (mine !== treeLoad.current) return; // já trocou de colaborador: esta lista é do anterior
     // Esconde a pasta do orbe e suas sessões — o orbe tem conversa própria, fora
     // do painel (senão o painel auto-selecionaria a sessão do orbe).
     const orbFolderId = f.find((x) => x.name === ORB_FOLDER_NAME)?.id ?? null;
@@ -697,6 +730,10 @@ export function TalkPage() {
     const t = window.setTimeout(() => setBridgeStale(true), 15000);
     return () => window.clearTimeout(t);
   }, [waitingMsg?.id, lastPending]);
+
+  const { question, refresh: refreshQuestion } = usePendingQuestion(activeId, waitingMsg !== null || runningRequest(messages) !== null);
+  const lastMsg = messages[messages.length - 1];
+  const suggestion = lastMsg?.role === 'assistant' && lastMsg.status === 'done' ? lastMsg.meta?.suggestion ?? null : null;
 
   // Rede de segurança: enquanto aguarda resposta, refetch leve a cada 10s — cobre
   // o caso do canal realtime ter caído sem o reconnect ainda ter pego o evento.
@@ -1054,6 +1091,49 @@ export function TalkPage() {
     setView('chat');
   }
 
+  useEffect(() => {
+    if (!sessionParam || !treeLoaded || !agentId) return;
+    let on = true;
+    (async () => {
+      const listed = sessionsRef.current.find((s) => s.id === sessionParam);
+      const s = listed ?? await getSession(sessionParam).catch(() => null);
+      if (!on) return;
+      if (s && s.agentId !== agentId) { navigate(`/talk?agent=${s.agentId}&session=${s.id}`, { replace: true }); return; }
+      setSearchParams((p) => { p.delete('session'); return p; }, { replace: true });
+      if (!s) { useAppStore.getState().addToast('Não encontrei essa conversa', 'amber'); return; }
+      if (!listed) {
+        // Conversa rápida (pasta escondida do orbe): vira conversa normal ao continuar aqui. Fora
+        // dela, só é mais nova que a lista: fica na pasta em que está.
+        const orb = s.folderId && (await listFolders(s.agentId, userId ?? '').catch(() => [])).find((f) => f.name === ORB_FOLDER_NAME)?.id;
+        const hidden = Boolean(orb) && s.folderId === orb;
+        if (hidden) {
+          await moveSession(s.id, null).catch(() => {});
+          if (localStorage.getItem(ORB_SESSION_KEY) === s.id) localStorage.removeItem(ORB_SESSION_KEY); // a orbe começa outra
+        }
+        setSessions((prev) => (prev.some((x) => x.id === s.id) ? prev : [hidden ? { ...s, folderId: null } : s, ...prev]));
+      }
+      void enterConversation(s.id);
+    })();
+    return () => { on = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionParam, treeLoaded, agentId]);
+
+  // Pasta solta na janela do app do Mac → pasta de trabalho desta conversa (ou da próxima).
+  async function takeFolder(path: string) {
+    try {
+      const dir = (await ensureWorkFolder(path)).path;
+      if (!active) setPendingWorkingDir(dir);
+      else {
+        await setSessionWorkingDir(active.id, dir);
+        patchSession(active.id, { workingDir: dir });
+        if (!messages.length && active.isolate !== pendingIsolate) changeIsolate(pendingIsolate);
+      }
+      useAppStore.getState().addToast(`Pasta de trabalho: ${dir.split('/').pop()}`, 'green');
+    } catch (e) {
+      useAppStore.getState().addToast('Não consegui usar esta pasta: ' + (e as Error).message, 'red');
+    }
+  }
+
   async function newSession(folderId: string | null = null) {
     if (!agentId || !userId) return;
     setConvDrawer(false); // mobile: fecha o drawer de conversas
@@ -1118,34 +1198,17 @@ export function TalkPage() {
     });
   }
 
-  async function addFiles(files: File[]) {
-    if (!userId || !files.length) return;
-    for (const file of files) {
-      setUploading((n) => n + 1);
-      const previewUrl = /^image\//.test(file.type) ? URL.createObjectURL(file) : undefined;
-      try {
-        const att = await uploadAttachment(userId, activeId, file);
-        setAttachments((prev) => [...prev, { ...att, previewUrl }]);
-      } catch (e) {
-        if (previewUrl) URL.revokeObjectURL(previewUrl);
-        useAppStore.getState().addToast('Falha no anexo: ' + (e as Error).message, 'red');
-      } finally {
-        setUploading((n) => n - 1);
-      }
-    }
-  }
-
-  function removeAttachment(i: number) {
-    setAttachments((prev) => {
-      if (prev[i]?.previewUrl) URL.revokeObjectURL(prev[i].previewUrl!);
-      return prev.filter((_, k) => k !== i);
-    });
-  }
-
-  /** Abre o lightbox no anexo `a`, com navegação entre todas as imagens já anexadas no composer. */
-  function openAttachmentLightbox(a: Attachment) {
-    const images = attachments.filter((x) => x.previewUrl).map((x) => ({ url: x.previewUrl!, alt: x.name }));
-    openLightbox(a.previewUrl!, a.name, images);
+  /** O pedido vai pra conversa onde o artifact foi aberto: com duas na tela, pode não ser a principal. */
+  function askAboutArtifact(a: ArtifactRef | ArtifactVersion, text: string) {
+    const owner = artifact?.sessionId ?? a.sessionId;
+    if (!artifactDocked || isMobile) closeArtifact(); // cobrindo o chat, sai da frente
+    if (!owner || owner === activeId || !agent || !userId) { void send(text, null, false); return; }
+    sendMessage(owner, agent.id, userId, text)
+      .then(() => {
+        if (owner !== beside?.id) useAppStore.getState().addToast('Pedido enviado pra outra conversa', 'green');
+        return touchSession(owner);
+      })
+      .catch((e: Error) => useAppStore.getState().addToast('Falha ao enviar: ' + e.message, 'red'));
   }
 
   // Vira o texto digitado numa DEMANDA (fila async), opcionalmente delegada a outro agente.
@@ -1213,7 +1276,7 @@ export function TalkPage() {
     try {
       let sessionId = activeId;
       if (!sessionId) {
-        const s = await createSession(agent.id, userId, { workingDir: pendingWorkingDir, modelOverride: pendingBrain?.model, effortOverride: pendingBrain?.effort });
+        const s = await createSession(agent.id, userId, { workingDir: pendingWorkingDir, isolate: pendingIsolate, modelOverride: pendingBrain?.model, effortOverride: pendingBrain?.effort });
         const title = text.slice(0, 40);
         await renameSession(s.id, title).catch(() => {});
         setSessions((prev) => [{ ...s, title }, ...prev]);
@@ -1257,16 +1320,31 @@ export function TalkPage() {
     }
   }
 
-  async function send(textArg?: string, replyArg?: ReplyRef | null) {
-    const raw = (textArg ?? input).trim();
-    const text = planMode && raw
-      ? `${raw}\n\n[MODO PLANO: liste os passos que você faria pra isso e PARE — não execute ainda, espere meu OK.]`
-      : raw;
+  /** Verdadeiro só quando a mensagem foi mesmo gravada. */
+  async function send(textArg?: string, replyArg?: ReplyRef | null, plan = planMode): Promise<boolean> {
+    const text = (textArg ?? input).trim();
     // Citação: só do composer principal (textArg undefined). Envio programático
     // (sugestões, refazer) pode passar replyArg explícito; senão vai sem citação.
     const reply = replyArg !== undefined ? replyArg : (textArg === undefined ? replyTo : null);
     const atts = attachments;
-    if ((!raw && atts.length === 0) || !agent || !userId || sending || uploading > 0) return;
+    if ((!text && atts.length === 0) || !agent || !userId) return false;
+    if (sending || uploading > 0) {
+      useAppStore.getState().addToast(sending ? 'Ainda estou enviando a mensagem anterior. Tente de novo em instantes.' : 'Espere o anexo terminar de subir e envie de novo.', 'amber');
+      return false;
+    }
+    // Se falhar, o texto volta sem apagar o que ele escreveu nesse meio-tempo.
+    const giveBack = () => setInput((cur) => (textArg === undefined && cur ? `${text}\n${cur}` : cur || text));
+    // Com pergunta aberta a execução está parada esperando: o que ele digita é a resposta.
+    if (question && textArg === undefined && !atts.length && !editingFrom) {
+      setInput('');
+      try { await answerQuestion(question.id, question.questions.map((q) => ({ question: q.question, answer: text }))); }
+      catch (e) {
+        setInput(text);
+        useAppStore.getState().addToast('Não consegui responder: ' + (e as Error).message, 'red');
+      }
+      void refreshQuestion();
+      return false;
+    }
     stickToBottomRef.current = true; // ao enviar, volta a acompanhar o fundo
     setSending(true);
     setHistOpen(false);
@@ -1286,7 +1364,7 @@ export function TalkPage() {
       let s: Awaited<ReturnType<typeof createSession>> | null = null;
       let createErr: unknown = null;
       try {
-        s = await createSession(agent.id, userId, { workingDir: pendingWorkingDir, modelOverride: pendingBrain?.model, effortOverride: pendingBrain?.effort });
+        s = await createSession(agent.id, userId, { workingDir: pendingWorkingDir, isolate: pendingIsolate, modelOverride: pendingBrain?.model, effortOverride: pendingBrain?.effort });
       } catch (err) {
         createErr = err;
       }
@@ -1297,7 +1375,7 @@ export function TalkPage() {
         console.warn('[talk] createSession falhou; envio abortado', { message: errMsg, code: errCode, error: createErr, session: s });
         const isAuth = /jwt|expired|token|not authenticated|auth/i.test(errMsg) || errCode === 'PGRST301' || errObj?.status === 401;
         setSending(false);
-        setInput(text);
+        giveBack();
         setAttachments(atts);
         // Charles só vê print da tela (sem DevTools) → o detalhe real vai no toast.
         const detail = errMsg || String(errCode) || 'erro desconhecido';
@@ -1305,7 +1383,7 @@ export function TalkPage() {
           (isAuth ? 'Sessão expirada — faça login de novo.' : `Não consegui criar a conversa: ${detail}`).slice(0, 140),
           'amber',
         );
-        return;
+        return false;
       }
       setSessions((prev) => [s, ...prev]);
       setActiveId(s.id);
@@ -1322,34 +1400,35 @@ export function TalkPage() {
         setMessages((m) => m.filter((x) => !x.createdAt || x.createdAt < edit.createdAt));
       } catch (e) {
         setSending(false);
-        setInput(text);
+        giveBack();
         setEditingFrom(edit);
         useAppStore.getState().addToast('Falha ao editar: ' + (e as Error).message, 'red');
-        return;
+        return false;
       }
     }
 
     setMessages((m) => [
       ...m,
-      { id: `tmp-${m.length}`, sessionId, agentId: agent.id, userId, role: 'user', content, status: 'pending', channel: 'thribus', error: null, attachments: atts, createdAt: '' },
+      { id: `tmp-${m.length}`, sessionId, agentId: agent.id, userId, role: 'user', content, status: 'pending', channel: 'thribus', error: null, attachments: atts, createdAt: '', meta: plan ? { plan: true } : null },
     ]);
     setView('chat'); setChatMode(true); // só vai pro chat com sessão + mensagem já no ar (sem flash)
 
     try {
-      await sendMessage(sessionId, agent.id, userId, content, atts);
+      await sendMessage(sessionId, agent.id, userId, content, atts, false, plan ? { plan: true } : null);
       await touchSession(sessionId);
       // auto-título na primeira mensagem
       if (isFirst) {
         const title = (text || atts[0]?.name || 'Anexo').slice(0, 40);
-        await renameSession(sessionId, title);
-        setSessions((prev) => prev.map((s) => (s.id === sessionId ? { ...s, title } : s)));
+        await renameSession(sessionId, title).then(() => patchSession(sessionId, { title })).catch(() => { /* a mensagem já foi; fica “Nova conversa” */ });
       }
       await refetch();
+      return true;
     } catch (e) {
       setMessages((m) => m.filter((x) => !x.id.startsWith('tmp-')));
-      setInput(text);
+      giveBack();
       setAttachments(atts);
       useAppStore.getState().addToast('Falha ao enviar: ' + (e as Error).message, 'red');
+      return false;
     } finally {
       setSending(false);
     }
@@ -1410,27 +1489,74 @@ export function TalkPage() {
     );
   };
 
-  if (!chatConfigured) {
-    return <div className="p-6 text-creme-mute text-[13px]">Supabase não configurado — defina <code className="font-mono text-creme">.env.local</code>.</div>;
+  function changeIsolate(on: boolean) {
+    setPendingIsolate(on);
+    isolatePreference.set(on);
+    if (!active) return;
+    patchSession(active.id, { isolate: on });
+    setSessionIsolate(active.id, on).catch(() => {
+      patchSession(active.id, { isolate: !on });
+      useAppStore.getState().addToast('Falha ao salvar a escolha', 'red');
+    });
   }
-  if (!agent && agentsLoading) {
-    return (
-      <div className="p-6 flex items-center gap-2 text-creme-faint text-[13px]">
-        <Loader2 size={14} className="animate-spin" /> Carregando colaboradores…
-      </div>
-    );
+  const toggleCode = () => { if (codeOpen) useCodePanel.getState().close(); else useCodePanel.getState().show(); };
+  const openSide = (id: string | null) => {
+    if (id) { useCodePanel.getState().close(); setBesideId(null); closeArtifact(); }
+    setSideFor(id);
+  };
+  const openBeside = (s: ChatSession) => {
+    useCodePanel.getState().close(); setSideFor(null); closeArtifact();
+    setBesideId(s.id);
+    if (active?.workingDir && s.workingDir === active.workingDir && !(active.isolate && s.isolate)) {
+      useAppStore.getState().addToast('As duas conversas mexem na mesma pasta. Evite pedir mudanças nos mesmos arquivos ao mesmo tempo.', 'amber');
+    }
+  };
+  async function newBeside() {
+    if (!agent || !userId) return;
+    try {
+      const s = await createSession(agent.id, userId, { workingDir: active?.workingDir, isolate: isolatePreference.get() });
+      setSessions((prev) => [s, ...prev]);
+      openBeside(s);
+    } catch (e) {
+      useAppStore.getState().addToast('Não consegui criar a conversa: ' + (e as Error).message, 'red');
+    }
   }
-  if (!agent) {
-    return <div className="p-6 text-creme-faint text-[13px]">Colaborador não encontrado.</div>;
-  }
+  const openWindow = (s: ChatSession) => {
+    openAppWindow(`/janela/conversa/${s.id}`, s.title).catch((e: Error) => useAppStore.getState().addToast(e.message, 'red'));
+  };
+  const saveNote = (text: string) => {
+    const plain = finalAnswer(plainImages(text));
+    const title = plain.split('\n').find((l) => /\p{L}/u.test(l))?.replace(/[#*_`>]/g, '').trim().slice(0, 80) || `Resposta do ${agent?.name ?? 'Bukowiski'}`;
+    saveToNotes(title, plain)
+      .then(() => useAppStore.getState().addToast('Salvo no app Notas', 'green'))
+      .catch((e: Error) => useAppStore.getState().addToast(e.message, 'red'));
+  };
+  const createOnMac = (kind: 'reminder' | 'event', text = '') => {
+    const plain = finalAnswer(plainImages(text));
+    setMacDialog({ kind, title: plain.split('\n')[0].replace(/[#*_`>]/g, '').trim().slice(0, 80), notes: plain.slice(0, 2000) });
+  };
+  const lastReplyId = [...messages].reverse().find((m) => m.role === 'assistant' && m.status === 'done')?.id ?? '';
+  const codePanelOn = Boolean(inChat && active && codeOpen);
+  const beside = !isMobile && inChat && !(voiceMode && voiceSplit) ? sessions.find((s) => s.id === besideId && s.id !== activeId) ?? null : null;
+  const artifactDocked = Boolean(inChat && artifact && !codePanelOn && !beside && sideFor !== activeId && !(voiceMode && voiceSplit));
+  const wideAside = codePanelOn || Boolean(beside) || artifactDocked || Boolean(inChat && active && sideFor === active.id); // tela estreita: ocupa o lugar da lista de conversas
+  const openPath = useOpenPath(activeId, Boolean(active?.workingDir));
+  const fileDrop = useFileDrop((e) => { void dropFiles(e); });
 
-  // ─── Comandos "/" (estilo Claude) — ações locais, não viram mensagem ──────────
-  // Disparam ao digitar "/" no início do input. Cada um mapeia pra uma ação que já
-  // existe no chat; selecionar limpa o input (o comando NÃO é enviado ao daemon).
-  const slashCommands: { id: string; label: string; hint: string; icon: React.ReactNode; keywords: string[]; run: () => void }[] = [
+  // ─── Comandos "//" — ações do painel, não viram mensagem ──────────────────────
+  const panelCommands: PanelCommand[] = [
     { id: 'limpar', label: 'Nova conversa', hint: 'limpa o contexto', icon: <Plus size={15} />, keywords: ['clear', 'nova', 'limpar', 'novo', 'reset', 'new'], run: () => newSession(null) },
     { id: 'plano', label: planMode ? 'Desligar modo plano' : 'Modo plano', hint: 'planeja antes de executar', icon: <Lightbulb size={15} />, keywords: ['plano', 'plan', 'planejar'], run: () => setPlanMode((p) => !p) },
-    { id: 'anexar', label: 'Anexar arquivo', hint: 'img · PDF · vídeo', icon: <Paperclip size={15} />, keywords: ['anexar', 'arquivo', 'file', 'upload', 'attach'], run: () => fileInputRef.current?.click() },
+    { id: 'anexar', label: 'Anexar arquivo', hint: 'img · PDF · vídeo', icon: <Paperclip size={15} />, keywords: ['anexar', 'arquivo', 'file', 'upload', 'attach'], run: () => (fileInputRef.current ?? heroFileRef.current)?.click() },
+    ...(active && messages.length > 0 ? [{ id: 'lateral', label: 'Conversa lateral', hint: 'pergunta à parte, sem sujar esta', icon: <Columns2 size={15} />, keywords: ['lateral', 'side', 'btw', 'paralelo'], run: () => openSide(active.id) }] : []),
+    ...(active && messages.length > 0 ? [{ id: 'codigo', label: 'Código', hint: 'mudanças, arquivos, PR e preview', icon: <Code2 size={15} />, keywords: ['codigo', 'code', 'diff', 'mudancas', 'arquivos', 'pr', 'preview', 'terminal'], run: () => useCodePanel.getState().show() }] : []),
+    ...(!isMobile && inChat ? [{ id: 'ao-lado', label: 'Nova conversa ao lado', hint: 'duas conversas na mesma tela', icon: <PanelRight size={15} />, keywords: ['lado', 'dividir', 'split', 'duas'], run: () => { void newBeside(); } }] : []),
+    ...(!isMobile && active && messages.length > 0 ? [{ id: 'janela', label: 'Abrir em outra janela', hint: 'esta conversa numa janela só dela', icon: <AppWindow size={15} />, keywords: ['janela', 'window', 'separar'], run: () => openWindow(active) }] : []),
+    ...(isMacApp() ? [
+      { id: 'lembrete', label: 'Criar lembrete', hint: 'no app Lembretes', icon: <BellPlus size={15} />, keywords: ['lembrete', 'reminder', 'lembrar'], run: () => createOnMac('reminder') },
+      { id: 'evento', label: 'Criar evento', hint: 'no app Calendário', icon: <CalendarPlus size={15} />, keywords: ['evento', 'agenda', 'calendario', 'reuniao'], run: () => createOnMac('event') },
+      { id: 'atalho', label: 'Rodar um Atalho do Mac', hint: 'app Atalhos', icon: <Workflow size={15} />, keywords: ['atalho', 'shortcut', 'automacao'], run: () => setMacDialog({ kind: 'shortcut', input: '' }) },
+    ] : []),
     { id: 'agendar', label: 'Agendar rotina', hint: 'repetir no tempo', icon: <Clock size={15} />, keywords: ['agendar', 'rotina', 'schedule', 'cron'], run: () => setRoutineOpen(true) },
     { id: 'voz', label: 'Modo voz', hint: 'conversar falando', icon: <AudioLines size={15} />, keywords: ['voz', 'voice', 'falar', 'audio'], run: () => startPanelVoice() },
     { id: 'usage', label: 'Uso do contexto', hint: 'quanto da janela já usei', icon: <BarChart3 size={15} />, keywords: ['usage', 'uso', 'contexto', 'context', 'tokens', 'janela'], run: () => {
@@ -1445,23 +1571,34 @@ export function TalkPage() {
     { id: 'compress', label: 'Comprimir contexto', hint: 'resume e libera a janela', icon: <Archive size={15} />, keywords: ['compress', 'comprimir', 'resumir', 'compact', 'limpar contexto'], run: () => compactConversation() },
     { id: 'skill', label: 'Salvar como skill', hint: 'vira procedimento reusável', icon: <Sparkles size={15} />, keywords: ['skill', 'salvar', 'procedimento', 'aprender', 'save'], run: () => send('/skill save') },
   ];
-  const slashQuery = input.startsWith('/') && !input.includes(' ') && !input.includes('\n') ? input.slice(1).toLowerCase() : null;
-  const slashMatches = slashQuery === null ? [] : slashCommands.filter(
-    (c) => slashQuery === '' || c.id.includes(slashQuery) || c.label.toLowerCase().includes(slashQuery) || c.keywords.some((k) => k.includes(slashQuery)),
+  const planChip = planMode && (
+    <button onClick={() => setPlanMode(false)} className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-brand/15 text-brand-bright text-[11px] shrink-0" title="Só leitura: ele planeja e espera você aprovar. Clique pra desligar">
+      <Lightbulb size={11} /> Modo plano <X size={11} />
+    </button>
   );
-  const slashOpen = slashMatches.length > 0;
-  const runSlash = (c: { run: () => void }) => { c.run(); setInput(''); setCmdIdx(0); };
+  const composerMenu = useComposerMenu({
+    input, setInput, commands: panelCommands, people: collaborators, agentId,
+    folder: (active ? active.workingDir : pendingWorkingDir) ?? null,
+  });
 
-  // @menção — autocomplete de colaborador no fim do que está sendo digitado.
-  // Inserir o nome faz o Bukowiski (supervisor) delegar pra ele.
-  const mentionQuery = (() => { const m = input.match(/(?:^|\s)@([\p{L}\d_-]*)$/u); return m ? m[1].toLowerCase() : null; })();
-  const mentionMatches = mentionQuery === null ? [] : collaborators.filter((c) => c.id !== agent.id && c.name.toLowerCase().includes(mentionQuery));
-  const mentionOpen = mentionMatches.length > 0;
-  const insertMention = (c: { name: string }) => { setInput((prev) => prev.replace(/(^|\s)@([\p{L}\d_-]*)$/u, `$1@${c.name} `)); setMenIdx(0); };
+  if (!chatConfigured) {
+    return <div className="p-6 text-creme-mute text-[13px]">Supabase não configurado — defina <code className="font-mono text-creme">.env.local</code>.</div>;
+  }
+  if (!agent && agentsLoading) {
+    return (
+      <div className="p-6 flex items-center gap-2 text-creme-faint text-[13px]">
+        <Loader2 size={14} className="animate-spin" /> Carregando colaboradores…
+      </div>
+    );
+  }
+  if (!agent) {
+    return <div className="p-6 text-creme-faint text-[13px]">Colaborador não encontrado.</div>;
+  }
 
   // "Processar aqui": usa o que está no composer (o card é desta conversa) ou o
   // texto original, se o composer foi esvaziado.
   return (
+    <LocalPathContext.Provider value={openPath}>
     <div className="relative flex-1 min-h-0 flex overflow-hidden">
       {/* Backdrop do drawer de conversas (mobile). absolute (não fixed): fica dentro
           da área do app, sem invadir a barra de status/notch no iOS. */}
@@ -1469,7 +1606,7 @@ export function TalkPage() {
       {/* Sessões + pastas — inline no desktop (recolhível), drawer no mobile */}
       <div className={`glass-strong border-r border-default flex flex-col bg-surface-1 min-h-0
         absolute inset-y-0 left-0 z-[60] w-[86vw] max-w-[320px] transition-transform duration-200 ${convDrawer ? 'translate-x-0 shadow-2xl' : '-translate-x-full'}
-        md:static md:z-auto md:translate-x-0 md:shadow-none md:w-[300px] md:shrink-0 ${navCollapsed ? 'md:hidden' : ''}`}>
+        md:static md:z-auto md:translate-x-0 md:shadow-none md:w-[300px] md:shrink-0 ${navCollapsed ? 'md:hidden' : wideAside ? '[@media(min-width:768px)_and_(max-width:1700px)]:hidden' : ''}`}>
         <div className="p-3.5 border-b border-default space-y-2.5">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold uppercase tracking-widest text-creme-faint">Conversas</span>
@@ -1600,9 +1737,16 @@ export function TalkPage() {
       </div>
 
       {/* Thread */}
-      <div className={`flex-1 flex flex-col bg-surface-0 min-w-0 min-h-0 ${voiceMini ? 'pt-12' : ''}`}>
+      <div {...fileDrop.handlers} className={`relative flex-1 flex flex-col bg-surface-0 min-w-0 min-h-0 ${wideAside ? 'md:min-w-[380px]' : ''} ${voiceMini ? 'pt-12' : ''}`}>
+        {fileDrop.over && (
+          <div className="absolute inset-2 z-[57] pointer-events-none rounded-2xl border-2 border-dashed border-brand/60 bg-surface-1/80 flex flex-col items-center justify-center gap-1.5 text-center">
+            <FileDown size={26} className="text-brand-bright" />
+            <div className="text-[15px] font-semibold text-creme">Solte aqui</div>
+            <div className="text-[13px] text-creme-mute">{isMacApp() ? 'Arquivo vira anexo. Pasta vira a pasta de trabalho desta conversa.' : 'O arquivo vira anexo desta conversa.'}</div>
+          </div>
+        )}
         <div className="glass-panel relative z-30 h-14 md:h-16 px-1.5 md:px-6 flex items-center justify-between gap-1 md:gap-3 border-b border-default shrink-0">
-          <div className="flex items-center gap-1 md:gap-3 min-w-0 flex-1 md:flex-none">
+          <div className="flex items-center gap-1 md:gap-3 min-w-0 flex-1 md:flex-initial">
             {/* Celular: um menu só — abre as conversas (e de lá o menu do app) */}
             <button onClick={() => setConvDrawer(true)} aria-label="Abrir menu" className="md:hidden w-11 h-11 rounded-xl text-creme-dim hover:text-creme hover:bg-surface-hover inline-flex items-center justify-center transition-colors shrink-0">
               <Menu size={20} />
@@ -1621,7 +1765,7 @@ export function TalkPage() {
               {agent.name[0]}
             </button>
             {/* Título = a conversa aberta (antes não aparecia); sem conversa, o agente. */}
-            <button onClick={() => setInfoOpen(true)} title={`Ver perfil de ${agent.name}`} className="min-w-0 flex-1 md:flex-none text-left">
+            <button onClick={() => setInfoOpen(true)} title={`Ver perfil de ${agent.name}`} className="min-w-0 flex-1 md:flex-initial text-left">
               <div className="text-[15px] md:text-[17px] font-bold tracking-tight text-creme flex items-center gap-2 hover:text-brand-bright transition-colors min-w-0">
                 <span className="truncate">{inChat && active ? sessionSource(active.title, active.source).clean : agent.name}</span>
                 {!(inChat && active) && agent.isSupervisor && <Crown size={15} className="text-gold-bright shrink-0" />}
@@ -1649,6 +1793,7 @@ export function TalkPage() {
                     {[
                       { label: 'Tela inicial', icon: <Sparkles size={16} />, on: () => { setActiveId(null); setMessages([]); setView('orb'); setChatMode(false); setHistOpen(false); } },
                       ...(inChat ? [{ label: 'Buscar na conversa', icon: <Search size={16} />, on: () => { setConvSearch(''); window.setTimeout(() => searchInputRef.current?.focus(), 30); } }] : []),
+                      ...(inChat && active ? [{ label: 'Conversa lateral', icon: <Columns2 size={16} />, on: () => openSide(active.id) }, { label: 'Código', icon: <Code2 size={16} />, on: toggleCode }] : []),
                       ...(inChat && messages.length >= 8 && !waiting ? [{ label: isCompacting ? 'Compactando…' : 'Compactar conversa', icon: <History size={16} />, on: () => { if (!isCompacting) compactConversation(); } }] : []),
                       { label: 'Uso por sessão', icon: <BarChart3 size={16} />, on: () => setUsageOpen(true) },
                       { label: 'Trocar colaborador', icon: <Users size={16} />, on: () => setSwitcherOpen(true) },
@@ -1690,6 +1835,27 @@ export function TalkPage() {
               </button>
             </div>
 
+            {inChat && active && (
+              <button
+                onClick={() => openSide(sideFor === active.id ? null : active.id)}
+                title="Conversa lateral: pergunta à parte, sem sujar esta"
+                aria-pressed={sideFor === active.id}
+                className={`hidden md:inline-flex w-9 h-9 rounded-xl items-center justify-center transition-colors shrink-0 ${sideFor === active.id ? 'bg-brand/15 text-brand-bright' : 'text-creme-mute hover:text-creme hover:bg-surface-hover'}`}
+              >
+                <Columns2 size={16} />
+              </button>
+            )}
+            {inChat && active && (
+              <button
+                onClick={toggleCode}
+                title="Código: mudanças, arquivos, PR e preview"
+                aria-label="Código"
+                aria-pressed={codeOpen}
+                className={`hidden md:inline-flex w-9 h-9 rounded-xl items-center justify-center transition-colors shrink-0 ${codeOpen ? 'bg-brand/15 text-brand-bright' : 'text-creme-mute hover:text-creme hover:bg-surface-hover'}`}
+              >
+                <Code2 size={16} />
+              </button>
+            )}
             {inChat && (
               <button
                 onClick={() => { setConvSearch((s) => (s === null ? '' : null)); window.setTimeout(() => searchInputRef.current?.focus(), 30); }}
@@ -1865,42 +2031,20 @@ export function TalkPage() {
                 {/* Composer no MEIO (igual à referência) — onde estava. Celular: por último, no polegar. */}
                 <div className="w-full order-last md:order-none mt-3 md:mt-0">
                   {/* Anexos selecionados no hero — mesmo state do composer da conversa */}
-                  {(attachments.length > 0 || uploading > 0) && (
-                    <div className="flex flex-wrap gap-2 mb-2 px-1 justify-center">
-                      {attachments.map((a, i) => (
-                        <div key={a.path} className="flex items-center gap-1.5 pl-1 pr-1 py-1 rounded-lg bg-surface-3 border border-default text-[11.5px] text-creme-dim max-w-[180px]">
-                          {a.previewUrl ? (
-                            <button type="button" onClick={() => openAttachmentLightbox(a)} className="shrink-0 cursor-zoom-in">
-                              <img src={a.previewUrl} alt={a.name} className="w-6 h-6 rounded object-cover" />
-                            </button>
-                          ) : (
-                            <span>{/^video\//.test(a.mime) ? '🎬' : '📄'}</span>
-                          )}
-                          <span className="truncate">{a.name}</span>
-                          <button onClick={() => removeAttachment(i)} className="text-creme-faint hover:text-semantic-red shrink-0"><X size={13} /></button>
-                        </div>
-                      ))}
-                      {uploading > 0 && (
-                        <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-surface-3 border border-default text-[11.5px] text-creme-faint">
-                          <Loader2 size={12} className="animate-spin" /> enviando {uploading}…
-                        </div>
-                      )}
-                    </div>
-                  )}
+                  <AttachmentChips attachments={attachments} uploading={uploading} onRemove={removeAttachment} className="justify-center" />
                   <input ref={heroFileRef} type="file" multiple className="hidden" onChange={(e) => { addFiles(Array.from(e.target.files ?? [])); e.target.value = ''; }} />
                   {recording ? (
                     <AudioRecorderBar agentId={agentId ?? ''} onResult={(t) => { setRecording(false); if (t) setInput((c) => (c ? `${c} ${t}` : t)); }} onCancel={() => setRecording(false)} />
                   ) : (
                     <div
-                      className="glass-panel flex items-center gap-2 bg-surface-2 border border-default rounded-2xl pl-4 pr-2.5 py-2.5 transition-colors shadow-[0_18px_46px_-22px_rgba(0,0,0,0.75)]"
-                      onDragOver={(e) => e.preventDefault()}
-                      onDrop={(e) => { e.preventDefault(); addFiles(Array.from(e.dataTransfer.files)); }}
+                      className="glass-panel relative flex items-center gap-2 bg-surface-2 border border-default rounded-2xl pl-4 pr-2.5 py-2.5 transition-colors shadow-[0_18px_46px_-22px_rgba(0,0,0,0.75)]"
                     >
+                      {composerMenu.menu}
                       <textarea
                         ref={landingComposerRef}
                         value={input}
                         onChange={(e) => setInput(e.target.value)}
-                        onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}
+                        onKeyDown={(e) => { if (composerMenu.onKeyDown(e)) return; if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}
                         onPaste={(e) => { const fs = Array.from(e.clipboardData?.files ?? []); if (fs.length) { e.preventDefault(); addFiles(fs); } }}
                         rows={1}
                         placeholder={`Mensagem para ${agent.name}…`}
@@ -1918,14 +2062,19 @@ export function TalkPage() {
                     <CortexBrainBar sessionId={activeId} compact draft={pendingBrain} onDraftChange={setPendingBrain} />
                     <WorkFolderBar
                       workingDir={active ? active.workingDir : pendingWorkingDir}
+                      isolate={active ? active.isolate : pendingIsolate}
+                      onIsolate={changeIsolate}
+                      started={messages.length > 0}
                       onChange={(path) => {
                         setPendingWorkingDir(path);
                         if (active) {
                           patchSession(active.id, { workingDir: path });
                           setSessionWorkingDir(active.id, path).catch(() => useAppStore.getState().addToast('Falha ao salvar a pasta', 'red'));
+                          if (!messages.length && active.isolate !== pendingIsolate) changeIsolate(pendingIsolate);
                         }
                       }}
                     />
+                    {planChip}
                     <button
                       onClick={playBriefing}
                       className="md:hidden ml-auto h-[30px] flex items-center gap-1.5 px-2.5 rounded-full border border-gold/40 bg-gold/10 text-gold-bright text-[12px] font-semibold whitespace-nowrap active:bg-gold/20 transition-colors"
@@ -2026,7 +2175,7 @@ export function TalkPage() {
                       </button>
                       {expandedMsgs.has(m.id) ? (
                         /* Mesmo renderizador rico das mensagens (markdown: títulos, tabelas, código, negrito) */
-                        <StreamingMarkdown text={m.content} streaming={false} onAction={handleSuggestion} onOpenArtifact={setArtifact} />
+                        <StreamingMarkdown text={m.content} streaming={false} onAction={handleSuggestion} onOpenArtifact={openArtifact} />
                       ) : (
                         <button onClick={() => toggleExpanded(m.id)} className="text-left w-full">
                           <div className="whitespace-pre-wrap line-clamp-3 text-[13.5px] leading-relaxed text-creme-dim">{m.content}</div>
@@ -2039,6 +2188,10 @@ export function TalkPage() {
                     <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-gold/40 bg-gold/10 text-gold-bright text-[13px] font-semibold">
                       <Volume2 size={13} /> Briefing do dia
                     </span>
+                  </div>
+                ) : m.meta?.type === 'files_restored' ? (
+                  <div key={m.id} data-msg-id={m.id}>
+                    <RestoredNote text={m.content} onUndo={m.meta.point && m.sessionId ? () => restoreFiles(m.sessionId!, m.meta!.point!) : undefined} />
                   </div>
                 ) : m.role === 'user' ? (() => {
                   const { reply, body } = parseReply(m.content);
@@ -2078,6 +2231,12 @@ export function TalkPage() {
                     {m.meta?.type === 'sent_to_demands' && m.meta.demand_id && (
                       <DemandCard demandId={m.meta.demand_id} agentNames={agentNames} onOpen={() => navigate('/demands')} onStepAct={handleStepAct} />
                     )}
+                    {m.meta?.plan && (
+                      <span className="flex items-center gap-1 mr-0.5 text-[11px] font-semibold text-creme-faint"><Lightbulb size={12} className="text-brand-bright" /> Modo plano</span>
+                    )}
+                    {m.meta?.type === 'pr_fix' && (
+                      <span className="flex items-center gap-1 mr-0.5 text-[11px] font-semibold text-creme-faint"><GitPullRequest size={12} className="text-brand-bright" /> Pedido automático do PR</span>
+                    )}
                     {m.meta?.steered_into && (
                       <span className="flex items-center gap-1.5 mr-0.5 text-[11px] font-semibold text-creme-faint" title="Ele leu enquanto trabalhava no pedido anterior; a resposta sai junto">
                         <Check size={12} className="text-brand-bright" /> Lida durante a tarefa
@@ -2091,11 +2250,12 @@ export function TalkPage() {
                         { icon: Pencil, label: 'Editar & reenviar', on: () => { if (!m.sessionId) return; setInput(body); setEditingFrom({ id: m.id, sessionId: m.sessionId, createdAt: m.createdAt }); requestAnimationFrame(() => composerRef.current?.focus()); useAppStore.getState().addToast('Editando — ao reenviar, esta e as mensagens seguintes são substituídas', 'green'); } },
                         { icon: Copy, label: 'Copiar', on: () => copyMsg(body) },
                         { icon: GitBranch, label: 'Bifurcar a conversa', on: () => { if (active) forkSessionAction(active); } },
+                        ...(m.meta?.point && m.sessionId ? [{ icon: History, label: 'Voltar os arquivos pra antes daqui', on: () => { void restoreFiles(m.sessionId!, m.meta!.point!); } }] : []),
                         { icon: ListChecks, label: 'Virar demanda', on: () => msgToDemand(body) },
                       ].map((a) => (
                         <button key={a.label} onClick={a.on} title={a.label} className="group/act h-7 px-1.5 rounded-lg bg-surface-3 border border-default text-creme-faint hover:text-creme hover:bg-surface-hover flex items-center transition-all">
                           <a.icon size={12} className="shrink-0" />
-                          <span className="max-w-0 group-hover/act:max-w-[150px] group-hover/act:ml-1.5 overflow-hidden whitespace-nowrap text-[11px] font-semibold transition-all duration-200">{a.label}</span>
+                          <span className="max-w-0 group-hover/act:max-w-[230px] group-hover/act:ml-1.5 overflow-hidden whitespace-nowrap text-[11px] font-semibold transition-all duration-200">{a.label}</span>
                         </button>
                       ))}
                       <button
@@ -2128,7 +2288,7 @@ export function TalkPage() {
                         )}
                       </div>
                       <div className="text-creme text-[15px] md:text-[16px] leading-[1.6]">
-                        <StreamingMarkdown text={m.content} streaming={m.status === 'pending' || m.status === 'processing'} onAction={handleSuggestion} onOpenArtifact={setArtifact} />
+                        <StreamingMarkdown text={m.content} streaming={m.status === 'pending' || m.status === 'processing'} onAction={handleSuggestion} onOpenArtifact={openArtifact} />
                         {/* Streaming: cursor piscando enquanto a resposta ainda chega */}
                         {(m.status === 'pending' || m.status === 'processing') && <span className="inline-block w-[2px] h-[1.1em] -mb-[2px] ml-0.5 bg-brand-bright align-middle animate-[twBlink_1.05s_step-end_infinite]" />}
                         {m.status === 'error' && <div className="text-[11px] mt-1 text-semantic-red">erro: {m.error}</div>}
@@ -2148,6 +2308,7 @@ export function TalkPage() {
                           />
                         );
                       })()}
+                      {m.status === 'done' && m.meta?.changes && <div><ChangesChip changes={m.meta.changes} /></div>}
                       <RoutingBadge info={routingMap[precedingUserId.get(m.id) ?? '']} swap={m.meta?.swap} />
                       {/* Ações: hover no desktop, toque na mensagem no celular */}
                       {m.status === 'done' && (
@@ -2158,6 +2319,10 @@ export function TalkPage() {
                             { icon: Volume2, label: 'Ouvir', on: () => speakReply(m.content), gold: true },
                             ...(m.meta?.type === 'demand_callback' ? [] : [{ icon: RefreshCw, label: 'Refazer', on: () => regenerate(mi), gold: false }]),
                             { icon: ListChecks, label: 'Virar demanda', on: () => msgToDemand(m.content), gold: false },
+                            ...(isMacApp() ? [
+                              { icon: NotebookPen, label: 'Salvar nas Notas', on: () => saveNote(m.content), gold: false },
+                              { icon: BellPlus, label: 'Criar lembrete', on: () => createOnMac('reminder', m.content), gold: false },
+                            ] : []),
                           ].map((a) => (
                             <button key={a.label} onClick={a.on} title={a.label} className={`group/act h-7 px-1.5 rounded-lg border flex items-center transition-all ${a.gold ? 'bg-surface-3 border-gold/30 text-gold-bright hover:bg-gold/10' : 'bg-surface-3 border-default text-creme-faint hover:text-creme hover:bg-surface-hover'}`}>
                               <a.icon size={13} className="shrink-0" />
@@ -2166,7 +2331,7 @@ export function TalkPage() {
                           ))}
                           {/* Respostas longas → abrir no painel lateral (canvas) */}
                           {m.content.length > 1200 && (
-                            <button onClick={() => setArtifact({ title: 'Resposta do ' + agent.name, type: 'análise', content: m.content })} title="Abrir no painel" className="group/act h-7 px-1.5 rounded-lg border bg-surface-3 border-brand/30 text-brand-bright hover:bg-brand/10 flex items-center transition-all">
+                            <button onClick={() => openArtifact({ title: 'Resposta do ' + agent.name, type: 'análise', content: m.content })} title="Abrir no painel" className="group/act h-7 px-1.5 rounded-lg border bg-surface-3 border-brand/30 text-brand-bright hover:bg-brand/10 flex items-center transition-all">
                               <FileText size={13} className="shrink-0" />
                               <span className="max-w-0 group-hover/act:max-w-[150px] group-hover/act:ml-1.5 overflow-hidden whitespace-nowrap text-[11px] font-semibold transition-all duration-200">Abrir no painel</span>
                             </button>
@@ -2174,7 +2339,24 @@ export function TalkPage() {
                         </div>
                       )}
                       {/* Sugestões de próximo passo (só na última resposta) */}
-                      {m.status === 'done' && mi === messages.length - 1 && (
+                      {m.status === 'done' && mi === messages.length - 1 && m.meta?.plan && (
+                        <div className="flex flex-wrap items-center gap-2 mt-3">
+                          <button
+                            onClick={() => { setPlanMode(false); void send('Plano aprovado. Pode executar.', null, false); }}
+                            disabled={sending}
+                            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-brand text-white text-[13px] font-semibold hover:bg-brand-bright disabled:opacity-50 transition-colors"
+                          >
+                            <Check size={14} /> Executar o plano
+                          </button>
+                          <button
+                            onClick={() => { setPlanMode(true); requestAnimationFrame(() => composerRef.current?.focus()); }}
+                            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-surface-3 border border-default text-creme-dim text-[13px] font-semibold hover:text-creme hover:bg-surface-hover transition-colors"
+                          >
+                            <Pencil size={13} /> Ajustar
+                          </button>
+                        </div>
+                      )}
+                      {m.status === 'done' && mi === messages.length - 1 && !m.meta?.plan && (
                         <div className="flex flex-wrap gap-2 mt-3">
                           {['Detalha isso', 'Resume em 1 linha', 'Próximos passos', 'Vira relatório'].map((f) => (
                             <button key={f} onClick={() => send(f)} className="flex items-center gap-1.5 pl-2.5 pr-3 py-1.5 rounded-xl bg-surface-3 border border-brand/25 text-creme-dim text-[12.5px] font-medium hover:border-brand/50 hover:text-creme hover:bg-surface-hover transition-all">
@@ -2216,25 +2398,24 @@ export function TalkPage() {
         <div className="px-3 md:px-6 py-3 md:py-4 border-t border-default shrink-0">
           {/* Desktop: indicadores acima do composer. No celular eles viram chips
               dentro do composer (modelo + contexto). */}
-          <div className="hidden md:flex md:flex-nowrap items-center justify-between mb-2 px-1 gap-2 gap-y-1.5">
-            <div className="flex flex-wrap md:flex-nowrap items-center gap-2 gap-y-1.5 min-w-0 w-full md:w-auto [&>*]:shrink-0 md:[&>*]:shrink">
+          <div className="hidden md:flex flex-wrap items-center justify-between mb-2 px-1 gap-2 gap-y-1.5">
+            <div className={`flex flex-wrap items-center gap-2 gap-y-1.5 min-w-0 w-full md:w-auto [&>*]:shrink-0 ${wideAside ? '' : 'md:flex-nowrap md:[&>*]:shrink'}`}>
               <CortexBrainBar sessionId={activeId} />
               <CortexUsageBadge />
               <ReasoningViewBadge />
               {active && (
                 <WorkFolderBar
                   workingDir={active.workingDir}
+                  isolate={active.isolate}
+                  onIsolate={changeIsolate}
+                  started={messages.length > 0}
                   onChange={(path) => {
                     patchSession(active.id, { workingDir: path });
                     setSessionWorkingDir(active.id, path).catch(() => useAppStore.getState().addToast('Falha ao salvar a pasta', 'red'));
                   }}
                 />
               )}
-              {planMode && (
-                <button onClick={() => setPlanMode(false)} className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-brand/15 text-brand-bright text-[11px] shrink-0" title="Desligar modo plano">
-                  <Lightbulb size={11} /> Modo plano <X size={11} />
-                </button>
-              )}
+              {planChip}
             </div>
             {active && active.contextTokens > 0 && <ContextMeter key={active.id} sessionId={active.id} tokens={active.contextTokens} />}
           </div>
@@ -2253,7 +2434,21 @@ export function TalkPage() {
             </div>
           )}
 
-          {inChat && runningMsg?.startedAt && active?.source === 'panel' && !runningMsg.meta?.demand_id && !teamAskOff.has(runningMsg.id) && !teamAskOff.has(runningMsg.sessionId ?? '') && (
+          {question && <AskCard key={question.id} question={question} agentName={agent.name} onAnswered={refreshQuestion} />}
+
+          {suggestion && !input && !question && (
+            <button
+              onClick={() => { setInput(suggestion); requestAnimationFrame(() => composerRef.current?.focus()); }}
+              title="Usar esta sugestão"
+              className="flex items-center gap-2 mb-2 max-w-full pl-2.5 pr-2 py-1.5 rounded-xl border border-dashed border-brand/35 text-[13px] text-creme-mute hover:text-creme hover:border-brand/60 hover:bg-surface-hover transition-colors"
+            >
+              <ArrowRight size={13} className="shrink-0 text-brand-bright" />
+              <span className="truncate">{suggestion}</span>
+              <kbd className="hidden md:inline shrink-0 px-1.5 rounded border border-default bg-surface-3 font-sans text-[10.5px] text-creme-faint">Tab</kbd>
+            </button>
+          )}
+
+          {inChat && !question && runningMsg?.startedAt && active?.source === 'panel' && !runningMsg.meta?.demand_id && !teamAskOff.has(runningMsg.id) && !teamAskOff.has(runningMsg.sessionId ?? '') && (
             <TeamAsk
               key={runningMsg.id}
               message={runningMsg}
@@ -2262,28 +2457,7 @@ export function TalkPage() {
             />
           )}
 
-          {(attachments.length > 0 || uploading > 0) && (
-            <div className="flex flex-wrap gap-2 mb-2 px-1">
-              {attachments.map((a, i) => (
-                <div key={a.path} className="flex items-center gap-1.5 pl-1 pr-1 py-1 rounded-lg bg-surface-3 border border-default text-[11.5px] text-creme-dim max-w-[180px]">
-                  {a.previewUrl ? (
-                    <button type="button" onClick={() => openAttachmentLightbox(a)} className="shrink-0 cursor-zoom-in">
-                      <img src={a.previewUrl} alt={a.name} className="w-6 h-6 rounded object-cover" />
-                    </button>
-                  ) : (
-                    <span>{/^video\//.test(a.mime) ? '🎬' : '📄'}</span>
-                  )}
-                  <span className="truncate">{a.name}</span>
-                  <button onClick={() => removeAttachment(i)} className="text-creme-faint hover:text-semantic-red shrink-0"><X size={13} /></button>
-                </div>
-              ))}
-              {uploading > 0 && (
-                <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-surface-3 border border-default text-[11.5px] text-creme-faint">
-                  <Loader2 size={12} className="animate-spin" /> enviando {uploading}…
-                </div>
-              )}
-            </div>
-          )}
+          <AttachmentChips attachments={attachments} uploading={uploading} onRemove={removeAttachment} />
 
           <input
             ref={fileInputRef}
@@ -2301,46 +2475,8 @@ export function TalkPage() {
           ) : (
           <div
             className="glass-panel relative flex flex-wrap md:flex-nowrap items-end gap-1 md:gap-2.5 bg-surface-2 border border-default rounded-[22px] md:rounded-2xl px-2.5 md:px-3 pt-2 pb-2 transition-colors"
-            onDragOver={(e) => e.preventDefault()}
-            onDrop={(e) => { e.preventDefault(); addFiles(Array.from(e.dataTransfer.files)); }}
           >
-            {slashOpen && (
-              <div className="absolute bottom-full mb-2 left-0 right-0 z-[61] rounded-xl border border-default bg-surface-1 shadow-2xl p-1.5 max-h-72 overflow-y-auto">
-                <div className="px-2.5 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-creme-faint">Comandos</div>
-                {slashMatches.map((c, i) => (
-                  <button
-                    key={c.id}
-                    onMouseEnter={() => setCmdIdx(i)}
-                    onClick={() => runSlash(c)}
-                    className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[13px] transition-colors ${i === Math.min(cmdIdx, slashMatches.length - 1) ? 'bg-brand/10 text-brand-bright' : 'text-creme-mute hover:bg-surface-hover'}`}
-                  >
-                    <span className={`shrink-0 ${i === Math.min(cmdIdx, slashMatches.length - 1) ? 'text-brand-bright' : 'text-creme-faint'}`}>{c.icon}</span>
-                    <span className="font-mono text-[12px] shrink-0 opacity-80">/{c.id}</span>
-                    <span className="flex-1 text-left font-medium">{c.label}</span>
-                    <span className="text-[10.5px] text-creme-faint shrink-0">{c.hint}</span>
-                  </button>
-                ))}
-              </div>
-            )}
-            {mentionOpen && (
-              <div className="absolute bottom-full mb-2 left-0 right-0 z-[61] rounded-xl border border-default bg-surface-1 shadow-2xl p-1.5 max-h-72 overflow-y-auto">
-                <div className="px-2.5 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-creme-faint">Mencionar colaborador</div>
-                {mentionMatches.map((c, i) => (
-                  <button
-                    key={c.id}
-                    onMouseEnter={() => setMenIdx(i)}
-                    onClick={() => insertMention(c)}
-                    className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[13px] transition-colors ${i === Math.min(menIdx, mentionMatches.length - 1) ? 'bg-brand/10 text-brand-bright' : 'text-creme-mute hover:bg-surface-hover'}`}
-                  >
-                    {c.id === BUKOWISKI_ID
-                      ? <Crown size={14} className="text-gold-bright shrink-0" />
-                      : <span className="w-5 h-5 rounded-full bg-brand/15 text-brand-bright text-[10px] font-bold flex items-center justify-center shrink-0">{c.name[0]}</span>}
-                    <span className="flex-1 text-left font-medium">{c.name}</span>
-                    <span className="text-[10.5px] text-creme-faint shrink-0 truncate max-w-[150px]">{c.sector}</span>
-                  </button>
-                ))}
-              </div>
-            )}
+            {composerMenu.menu}
             <div className="relative shrink-0">
               <button
                 onClick={() => { setPlusOpen((o) => !o); setDelegateOpen(false); }}
@@ -2389,21 +2525,11 @@ export function TalkPage() {
             <textarea
               ref={composerRef}
               value={input}
-              onChange={(e) => { setInput(e.target.value); setCmdIdx(0); setMenIdx(0); }}
+              onChange={(e) => setInput(e.target.value)}
               onPaste={(e) => { const fs = Array.from(e.clipboardData?.files ?? []); if (fs.length) { e.preventDefault(); addFiles(fs); } }}
               onKeyDown={(e) => {
-                if (mentionOpen) {
-                  if (e.key === 'ArrowDown') { e.preventDefault(); setMenIdx((i) => (i + 1) % mentionMatches.length); return; }
-                  if (e.key === 'ArrowUp') { e.preventDefault(); setMenIdx((i) => (i - 1 + mentionMatches.length) % mentionMatches.length); return; }
-                  if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); insertMention(mentionMatches[Math.min(menIdx, mentionMatches.length - 1)]); return; }
-                  if (e.key === 'Escape') { e.preventDefault(); setInput((p) => `${p} `); return; }
-                }
-                if (slashOpen) {
-                  if (e.key === 'ArrowDown') { e.preventDefault(); setCmdIdx((i) => (i + 1) % slashMatches.length); return; }
-                  if (e.key === 'ArrowUp') { e.preventDefault(); setCmdIdx((i) => (i - 1 + slashMatches.length) % slashMatches.length); return; }
-                  if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); runSlash(slashMatches[Math.min(cmdIdx, slashMatches.length - 1)]); return; }
-                  if (e.key === 'Escape') { e.preventDefault(); setInput(''); return; }
-                }
+                if (composerMenu.onKeyDown(e)) return;
+                if (e.key === 'Tab' && !e.shiftKey && !input && suggestion) { e.preventDefault(); setInput(suggestion); return; }
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
                   send();
@@ -2412,7 +2538,7 @@ export function TalkPage() {
               rows={1}
               onFocus={() => setComposerFocused(true)}
               onBlur={() => setComposerFocused(false)}
-              placeholder={voice.listening ? 'Ouvindo… fale agora' : `Mensagem para ${agent.name}…`}
+              placeholder={voice.listening ? 'Ouvindo… fale agora' : question ? 'Escreva sua resposta…' : `Mensagem para ${agent.name}…`}
               className="order-first md:order-none basis-full md:basis-auto flex-1 resize-none bg-transparent px-1.5 py-1.5 text-[16px] md:text-[16.5px] leading-[1.5] text-creme placeholder-creme-faint focus:outline-none"
             />
             {voice.ttsSupported && (
@@ -2453,6 +2579,50 @@ export function TalkPage() {
         </div>
         )}
       </div>
+
+      {inChat && active && userId && sideFor === active.id && (
+        <SideChat
+          parent={active}
+          userId={userId}
+          agentName={agent.name}
+          onClose={() => setSideFor(null)}
+          onBring={(t) => {
+            setInput((cur) => `${cur ? `${cur}\n\n` : ''}Da conversa lateral:\n${plainImages(t).trim()}`);
+            if (isMobile) setSideFor(null);
+            requestAnimationFrame(() => composerRef.current?.focus());
+          }}
+        />
+      )}
+
+      {codePanelOn && active && (
+        <CodePanel
+          sessionId={active.id}
+          hasFolder={Boolean(active.workingDir)}
+          isolated={active.isolate}
+          version={lastReplyId}
+          onSend={async (t) => {
+            if (isMobile) useCodePanel.getState().close();
+            const ok = await send(t, null, false);
+            if (!ok && !isMobile) setInput((cur) => (cur === t.trim() ? '' : cur)); // o painel guardou: aqui seria repetido
+            return ok;
+          }}
+        />
+      )}
+
+      {beside && userId && (
+        <ConversationPane
+          key={beside.id}
+          session={beside}
+          userId={userId}
+          agentName={agent.name}
+          onClose={() => setBesideId(null)}
+          drafts={draftsRef.current}
+          keptFiles={keptFiles}
+          onOpenMain={() => { const back = activeId; if (back) draftsRef.current.set(back, input); void enterConversation(beside.id); setBesideId(back); }}
+          onNewWindow={() => { openWindow(beside); setBesideId(null); }}
+          onSessionChange={(patch) => patchSession(beside.id, patch)}
+        />
+      )}
 
       {usageOpen && (
         <SessionUsageModal
@@ -2515,6 +2685,8 @@ export function TalkPage() {
             onTranscript={() => setTranscriptFor(s)}
             onToggleArchive={() => toggleArchive(s)}
             onDelete={() => removeSession(s.id)}
+            onOpenBeside={!isMobile && inChat && s.id !== activeId ? () => openBeside(s) : undefined}
+            onOpenWindow={isMobile ? undefined : () => openWindow(s)}
           />
         );
       })()}
@@ -2525,9 +2697,22 @@ export function TalkPage() {
 
       <ArtifactPanel
         artifact={artifact}
-        onClose={() => setArtifact(null)}
-        onPublish={(a) => { setArtifact(null); send(`Publica este relatório no Hub Thribus: "${a.title}" (o artefato/relatório que você acabou de me mostrar). Gera no padrão de relatório Thribus e me devolve o link de compartilhamento pro cliente.`); }}
+        docked={artifactDocked}
+        onClose={closeArtifact}
+        onPublish={(a) => askAboutArtifact(a, publishRequest(a))}
+        onRestore={(v) => askAboutArtifact(v, restoreRequest(v))}
       />
+
+      {macDialog && macDialog.kind !== 'shortcut' && (
+        <CreateOnMacDialog kind={macDialog.kind} title={macDialog.title} notes={macDialog.notes} onClose={() => setMacDialog(null)} />
+      )}
+      {macDialog?.kind === 'shortcut' && (
+        <ShortcutPickerDialog
+          input={macDialog.input}
+          onUse={(t) => { setInput((cur) => (cur ? `${cur}\n\n${t}` : t)); setMacDialog(null); }}
+          onClose={() => setMacDialog(null)}
+        />
+      )}
 
       {/* Modo voz — tela cheia imersiva (estilo CORTEX) ou coluna à direita
           (dividido: o chat continua navegável ao lado). */}
@@ -2728,6 +2913,7 @@ export function TalkPage() {
         </div>
       )}
     </div>
+    </LocalPathContext.Provider>
   );
 }
 

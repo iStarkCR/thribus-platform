@@ -6,7 +6,7 @@
 import { supabase } from '@/lib/supabase';
 
 export const CONNECT_PATH = '/conectar';
-const SITE = 'https://thribus-platform.vercel.app';
+export const SITE = 'https://thribus-platform.vercel.app';
 export const PAGE = 48;
 
 export type AppAuth = 'oauth' | 'open' | 'own_app' | 'key' | 'chatgpt' | 'blocked';

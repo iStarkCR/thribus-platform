@@ -1,15 +1,15 @@
 /**
- * Menu de contexto de uma conversa (estilo Claude): renomear, fixar, cor,
- * mover pra pasta, duplicar, transcrição, arquivar e apagar.
+ * Menu de contexto de uma conversa (estilo Claude): abrir ao lado ou em outra
+ * janela, renomear, fixar, cor, mover pra pasta, duplicar, transcrição, arquivar e apagar.
  */
 import { useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Pencil, Pin, PinOff, Palette, FolderInput, Files, FileText, Archive, ArchiveRestore, Trash2, ChevronRight, Check } from 'lucide-react';
+import { Pencil, Pin, PinOff, Palette, FolderInput, Files, FileText, Archive, ArchiveRestore, Trash2, ChevronRight, Check, PanelRight, AppWindow } from 'lucide-react';
 import type { ChatSession, ChatFolder } from '@/services/chatSessions';
 
 export function SessionContextMenu({
   session, folders, colors, pos, onClose,
-  onRename, onTogglePin, onSetColor, onMove, onFork, onTranscript, onToggleArchive, onDelete,
+  onRename, onTogglePin, onSetColor, onMove, onFork, onTranscript, onToggleArchive, onDelete, onOpenBeside, onOpenWindow,
 }: {
   session: ChatSession;
   folders: ChatFolder[];
@@ -24,6 +24,8 @@ export function SessionContextMenu({
   onTranscript: () => void;
   onToggleArchive: () => void;
   onDelete: () => void;
+  onOpenBeside?: () => void;
+  onOpenWindow?: () => void;
 }) {
   const [sub, setSub] = useState<'color' | 'folder' | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -61,6 +63,9 @@ export function SessionContextMenu({
     <>
       <div className="fixed inset-0 z-[58]" onClick={onClose} />
       <div ref={menuRef} className="fixed z-[59] w-52 bg-surface-1 border border-default rounded-xl shadow-2xl py-1 text-[13px] overflow-y-auto" style={{ left: coords.left, top: coords.top, maxHeight: coords.maxH || undefined }}>
+        {onOpenBeside && <Row icon={<PanelRight size={14} />} label="Abrir ao lado" onClick={run(onOpenBeside)} />}
+        {onOpenWindow && <Row icon={<AppWindow size={14} />} label="Abrir em outra janela" onClick={run(onOpenWindow)} />}
+        {(onOpenBeside || onOpenWindow) && <div className="my-1 border-t border-default" />}
         <Row icon={<Pencil size={14} />} label="Renomear" onClick={run(onRename)} />
         <Row icon={session.pinnedAt ? <PinOff size={14} /> : <Pin size={14} />} label={session.pinnedAt ? 'Desafixar' : 'Fixar no topo'} onClick={run(onTogglePin)} />
 

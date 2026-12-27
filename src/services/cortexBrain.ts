@@ -14,7 +14,7 @@ export const cortexBrainConfigured = Boolean(supabase);
 
 // ─── Catálogo Cortex Brain (rebrand dos modelos reais) ──────────────────────
 // `model` é o alias do CLI (claude --model <alias>) — resolve sozinho pro modelo
-// atual. `effortable` = esforço (capacidade) faz efeito (só opus/fable).
+// atual. `effortable` = esforço (capacidade) faz efeito (todos menos o haiku).
 
 // 'opus'/'sonnet'/'haiku'/'fable' são ALIASES do CLI (resolvem pro modelo atual).
 // 'claude-opus-5' é um ID fixo (geração anterior do Opus) — seleção manual só.
@@ -49,7 +49,7 @@ export const CORTEX_BRAINS: CortexBrain[] = [
     model: 'opus',
     name: 'Cortex Brain Max',
     short: 'Max',
-    real: 'Claude Opus 5.5 · 1M',
+    real: 'Claude Opus 5.6 · 1M',
     tagline: 'Mais inteligente. Raciocínio profundo: relatórios, decisões, código difícil.',
     effortable: true,
     speed: 2,
@@ -61,7 +61,7 @@ export const CORTEX_BRAINS: CortexBrain[] = [
     name: 'Cortex Brain Opus 5',
     short: 'Opus 5',
     real: 'Claude Opus 5 · 1M',
-    tagline: 'Opus geração anterior. Premium, raciocínio forte — anterior ao 5.5.',
+    tagline: 'Opus geração anterior. Premium, raciocínio forte — anterior ao 5.6.',
     effortable: true,
     speed: 2,
     intel: 5,
@@ -71,9 +71,9 @@ export const CORTEX_BRAINS: CortexBrain[] = [
     model: 'sonnet',
     name: 'Cortex Brain Core',
     short: 'Core',
-    real: 'Claude Sonnet 5.5',
+    real: 'Claude Sonnet 5.6',
     tagline: 'Equilíbrio velocidade/qualidade. Padrão para a maioria das demandas.',
-    effortable: false,
+    effortable: true,
     speed: 4,
     intel: 4,
     cost: 3,
@@ -93,7 +93,7 @@ export const CORTEX_BRAINS: CortexBrain[] = [
     model: 'fable',
     name: 'Cortex Brain Fable',
     short: 'Fable',
-    real: 'Fable 5.1',
+    real: 'Fable 5.2',
     tagline: 'Criativo. Conteúdo, copy e brainstorming com mais imaginação.',
     effortable: true,
     speed: 3,

@@ -1,6 +1,6 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { HashRouter, Routes, Route, useNavigate } from 'react-router-dom';
-import { onDeepLink, onNotificationClick, checkForUpdates, installExternalLinkHandler } from '@/lib/native';
+import { onDeepLink, onMainRoute, onNotificationClick, checkForUpdates, installExternalLinkHandler, isMacApp, isMainWindow } from '@/lib/native';
 import { AppLayout } from '@/components/layout/AppLayout';
 import { DashboardPage } from '@/pages/DashboardPage';
 import { AgentsPage } from '@/pages/AgentsPage';
@@ -63,6 +63,11 @@ import { useAppStore } from '@/hooks/useAppStore';
 import { ConnectReturnPage } from '@/pages/ConnectReturnPage';
 import { CONNECT_PATH } from '@/services/connections';
 import { useSession } from '@/hooks/useSession';
+import { useArtifactPanel } from '@/hooks/useArtifactPanel';
+import { useTraySync } from '@/hooks/useTraySync';
+import { ArtifactPanel } from '@/components/chat/ArtifactPanel';
+import { QuickPage } from '@/pages/QuickPage';
+import { WindowPage } from '@/pages/WindowPage';
 import { useAccess } from '@/hooks/useRole';
 import { NAV_ITEMS } from '@/lib/nav';
 import { Navigate, useLocation, useParams } from 'react-router-dom';
@@ -112,12 +117,15 @@ export function App() {
         <Route path="/login" element={<LoginPage />} />
         {/* Página de pagamento pública (sem login) — checkout Thribus sobre Asaas */}
         <Route path="/pay/:id" element={<PayRoute />} />
+        {/* Janelas próprias, sem menu nem orbe */}
+        <Route path="/rapido" element={<QuickPage />} />
+        <Route path="/janela/:kind/:id" element={<WindowPage />} />
         <Route path="/*" element={
           <ProtectedShell />
         } />
       </Routes>
       <ToastContainer />
-      <CommandPalette />
+      <MainOnly />
       <GlobalConfirm />
       <GlobalPrompt />
       <ImageLightbox />
@@ -125,21 +133,49 @@ export function App() {
   );
 }
 
+const UPDATE_CHECK_MS = 6 * 60 * 60_000;
+
 // Ponte nativa (app Mac): deep link `thribus://…` e clique em notificação nativa
 // → navegam pra rota interna. Fica dentro do HashRouter pra ter `useNavigate`.
 // No site web os handlers são no-op (isTauri() === false), então é inerte.
 function NativeBridge() {
   const navigate = useNavigate();
+  // `navigate` muda a cada rota: como dependência, religaria tudo e buscaria atualização a cada navegação.
+  const go = useRef(navigate);
+  go.current = navigate;
   useEffect(() => {
-    void onDeepLink((route) => navigate(route));
-    void onNotificationClick((route) => navigate(route));
-    // Auto-updater: checa no launch; avisa via toast se baixar nova versão.
-    void checkForUpdates((msg) => useAppStore.getState().addToast(msg, 'green'));
     // Links <a target="_blank"> do chat/markdown não abrem o navegador sozinhos
     // dentro do WKWebView nativo — este handler intercepta e abre via plugin-opener.
-    return installExternalLinkHandler();
-  }, [navigate]);
+    const offLinks = installExternalLinkHandler();
+    if (!isMainWindow()) return offLinks;
+    void onDeepLink((route) => go.current(route));
+    void onNotificationClick((route) => go.current(route));
+    // Auto-updater: avisa via toast se baixar nova versão. O app do Mac passa dias aberto,
+    // então repete até instalar uma.
+    let updates = 0;
+    const update = async () => {
+      if (await checkForUpdates((msg) => useAppStore.getState().addToast(msg, 'green'))) window.clearInterval(updates);
+    };
+    void update();
+    if (isMacApp()) updates = window.setInterval(update, UPDATE_CHECK_MS);
+    const offRoute = onMainRoute((route) => go.current(route));
+    return () => { offLinks(); offRoute(); window.clearInterval(updates); };
+  }, []);
   return null;
+}
+
+/** Só na janela completa: paleta de comandos e artifact aberto fora do chat (demandas, escritório). */
+function MainOnly() {
+  const { pathname } = useLocation();
+  const { artifact, close } = useArtifactPanel();
+  useTraySync();
+  if (pathname === '/rapido' || pathname.startsWith('/janela/')) return null;
+  return (
+    <>
+      <CommandPalette />
+      {pathname !== '/talk' && <ArtifactPanel artifact={artifact} onClose={close} />}
+    </>
+  );
 }
 
 // Lê o :id da rota hash (#/pay/:id) e injeta no PayPage.

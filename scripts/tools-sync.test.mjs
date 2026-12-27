@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { claudeDeny, gptOff, openConnectors } from './tools-catalog.mjs';
+import { claudeDeny, gptOff, openConnectors, withGptApps } from './tools-catalog.mjs';
 import { makeToolSync, scanTools } from './tools-sync.mjs';
 
 const tool = (key, over = {}) => ({ key, controllable: true, enabled: true, access_restricted: false, access_agent_ids: [], access_sector_ids: [], ...over });
@@ -62,6 +62,13 @@ describe('bloqueio', () => {
     const gmail = tool('gptapp:c1', { access_restricted: true, access_agent_ids: ['argos'] });
     expect(gptOff([gmail], { id: 'argos' }).apps).toMatchObject({ _default: { enabled: false }, c1: { enabled: true } });
     expect(gptOff([gmail], turing).apps).not.toHaveProperty('c1');
+  });
+  it('GPT em só leitura fica sem nenhum app, nem os que a conta já traz; fora dela recebe os conectados', () => {
+    const base = gptOff([tool('gpt:imagem', { enabled: false }), tool('gptapp:c1')], turing);
+    const apps = { codex: { gmail: { url: 'http://x', default_tools_approval_mode: 'approve' } } };
+    expect(withGptApps(base, { noApps: true, apps })).toEqual({ features: { image_generation: false }, apps: { _default: { enabled: false } } });
+    expect(withGptApps(base, { apps })).toEqual({ ...base, mcp_servers: apps.codex });
+    expect(withGptApps(base, { apps: null })).toEqual(base);
   });
   it('conexão da plataforma só chega a quem pode', () => {
     const notion = tool('mcp:notion', { access_restricted: true, access_agent_ids: ['argos'] });

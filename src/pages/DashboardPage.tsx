@@ -13,6 +13,8 @@ import { resolveRange, previousPeriod, inRange, type RangeKey } from '@/lib/date
 import { DateRangeFilter } from '@/components/shared/DateRangeFilter';
 import { MarketingCarousel } from '@/components/shared/MarketingCarousel';
 import { CortexBrainShowcase } from '@/components/shared/CortexBrainShowcase';
+import { TodayCard } from '@/components/mac/TodayCard';
+import { isMacApp } from '@/lib/native';
 import type { Agent, Execution } from '@/types';
 
 export function DashboardPage() {
@@ -98,6 +100,8 @@ export function DashboardPage() {
       <div className="mb-4">
         <MarketingCarousel />
       </div>
+
+      {isMacApp() && <TodayCard />}
 
       {/* ─── Header com filtro temporal ─────────────────────────────────── */}
       <div className="flex items-center justify-between mb-4">

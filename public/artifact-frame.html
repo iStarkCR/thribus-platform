@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'">
+<title>Artifact</title>
+<!-- Moldura dos artifacts interativos (ArtifactFrame.tsx). A política acima continua valendo depois do document.write. -->
+<script>
+// Só trabalha dentro de um iframe com sandbox (origem "null"). Sem esta trava, qualquer site
+// abriria esta página e rodaria código na origem da plataforma, com a sessão do usuário.
+if (self.origin === 'null' && parent !== self) {
+  addEventListener('message', function onHtml(e) {
+    if (e.source !== parent || !e.data || typeof e.data.html !== 'string') return;
+    removeEventListener('message', onHtml);
+    document.open();
+    document.write(e.data.html);
+    document.close();
+  });
+  parent.postMessage({ artifact: 'ready' }, '*');
+}
+</script>
+</head>
+<body></body>
+</html>

@@ -164,6 +164,8 @@ export const canUse = (s, agent) => !s.access_restricted
 const runsOn = (s, engine) => s.enabled && s.engines.includes(engine);
 /** Desligadas pra todo mundo no Claude Code (settings.json). */
 export const offInClaude = (skills) => skills.filter((s) => SWITCHABLE.has(s.source) && !runsOn(s, 'claude')).map((s) => s.slug).sort();
+/** As que este colaborador pode chamar no Claude (menu `/` do chat). */
+export const claudeAllowed = (skills, agent) => skills.filter((s) => !s.source.startsWith('gpt') && !s.missing_since && runsOn(s, 'claude') && canUse(s, agent));
 /** Do Mac que este colaborador recebe no GPT. */
 export const gptAllowed = (skills, agent) => skills.filter((s) => EDITABLE.has(s.source) && runsOn(s, 'gpt') && canUse(s, agent));
 /** Do próprio GPT que ele não pode usar, pelo nome que o Codex conhece. */

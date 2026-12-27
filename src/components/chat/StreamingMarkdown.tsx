@@ -11,6 +11,7 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronRight } from 'lucide-react';
 import { Markdown, splitFinalMarker } from '@/components/shared/Markdown';
 import { useReasoningView } from '@/components/shared/ThinkingActivity';
+import type { ArtifactRef } from '@/hooks/useArtifactPanel';
 
 // Accordion do "raciocínio": recolhe a narração de processo (passos, "deixa eu
 // ver", typecheck…) e deixa só a resposta final à mostra. Obedece o seletor
@@ -91,7 +92,7 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({ text, streami
   text: string;
   streaming: boolean;
   onAction?: (t: string) => void;
-  onOpenArtifact?: (a: { title: string; type?: string; content: string }) => void;
+  onOpenArtifact?: (a: ArtifactRef) => void;
 }) {
   // Alvo: enquanto streama, esconde a cerca incompleta do fim.
   const target = useMemo(() => {
