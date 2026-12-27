@@ -367,24 +367,36 @@ export async function runCodex(prompt, opts = {}) {
   }
 }
 
-/** Apps do ChatGPT, com os que a conta já conectou, sem gastar cota. */
-export async function listCodexApps({ kill = (c) => c.kill('SIGKILL') } = {}) {
+async function withServer(kill, work) {
   if (codexUnavailable()) return null;
   const srv = openServer({});
-  try {
-    await srv.init();
-    const apps = [];
-    let cursor;
-    do {
-      const r = await srv.call('app/list', { limit: 1000, cursor });
-      apps.push(...r.data);
-      cursor = r.nextCursor;
-    } while (cursor);
-    return apps;
-  } finally {
-    kill(srv.child);
-  }
+  try { await srv.init(); return await work(srv.call); } finally { kill(srv.child); }
 }
+const KILL = (c) => c.kill('SIGKILL');
+const installedIds = async (call) => (await call('app/installed', { forceRefresh: true })).apps.map((a) => a.id);
+
+/** Ids dos apps que a conta ChatGPT já conectou, sem gastar cota. */
+export const connectedCodexApps = ({ kill = KILL } = {}) => withServer(kill, installedIds);
+
+/**
+ * Apps do ChatGPT. A lista dele deixa de fora os que são plugin (Figma, Slack, Notion):
+ * esses vêm pelo id (`pluginIds`).
+ */
+export const listCodexApps = ({ pluginIds = [], kill = KILL } = {}) => withServer(kill, async (call) => {
+  const apps = [];
+  let cursor;
+  do {
+    const r = await call('app/list', { limit: 1000, cursor });
+    apps.push(...r.data);
+    cursor = r.nextCursor;
+  } while (cursor);
+  for (let i = 0; i < pluginIds.length; i += 100) {
+    const r = await call('app/read', { appIds: pluginIds.slice(i, i + 100) });
+    apps.push(...r.apps.map((a) => ({ ...a, plugin: true, logoUrl: a.iconUrl })));
+  }
+  const connected = new Set(await installedIds(call));
+  return apps.map((a) => ({ ...a, isAccessible: connected.has(a.id) }));
+});
 
 /** Lê os limites do plano sem gastar cota. */
 export async function readCodexLimits({ kill = (c) => c.kill('SIGKILL') } = {}) {

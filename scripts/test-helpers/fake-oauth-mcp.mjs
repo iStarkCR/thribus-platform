@@ -2,7 +2,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 
-export async function fakeOauthMcp({ expiresIn = 3600, registration = true } = {}) {
+export async function fakeOauthMcp({ expiresIn = 3600, registration = true, onlyLocal = false, blocked = false, clientPage = false } = {}) {
   const seen = { registered: [], refreshes: 0, calls: [] };
   const codes = new Map();
   const tokens = new Set();
@@ -22,10 +22,10 @@ export async function fakeOauthMcp({ expiresIn = 3600, registration = true } = {
     if (url.pathname === '/.well-known/oauth-authorization-server') {
       return json(200, {
         issuer: base, authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token`, scopes_supported: ['ler', 'offline_access'],
-        token_endpoint_auth_methods_supported: ['none'], ...(registration && { registration_endpoint: `${base}/register` }),
+        token_endpoint_auth_methods_supported: ['none'], ...(registration && { registration_endpoint: `${base}/register` }), ...(clientPage && { client_id_metadata_document_supported: true }),
       });
     }
-    if (url.pathname === '/register') { const c = JSON.parse(body); seen.registered.push(c); return json(201, { ...c, client_id: 'cliente' }); }
+    if (url.pathname === '/register') { const c = JSON.parse(body); if (blocked) return json(403, {}); if (onlyLocal && !c.redirect_uris[0].startsWith('http://127.0.0.1')) return json(400, { error: 'invalid_redirect_uri' }); seen.registered.push(c); return json(201, { ...c, client_id: 'cliente' }); }
     if (url.pathname === '/authorize') {
       const q = url.searchParams; const code = randomUUID();
       codes.set(code, { challenge: q.get('code_challenge'), redirect: q.get('redirect_uri') });

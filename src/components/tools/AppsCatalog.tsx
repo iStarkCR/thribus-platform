@@ -84,7 +84,8 @@ export function AppsCatalog() {
 
       <div className="grid gap-2.5 grid-cols-1 sm:grid-cols-2 xl:grid-cols-3">
         {apps.map((a) => (
-          <AppCard key={a.id} app={a} connection={byApp.get(a.id)} onConnect={() => connect(a)} onRemove={remove} onChatgpt={() => { wentToChatgpt.current = true; }} />
+          <AppCard key={a.id} app={a} connection={byApp.get(a.id)} onConnect={() => connect(a)} onRemove={remove} onChatgpt={() => { wentToChatgpt.current = true; }}
+            onFindInGpt={() => set({ source: 'chatgpt', search: a.name, category: '', onlyConnected: false })} />
         ))}
       </div>
       {total === 0 && <p className="py-12 text-center text-[13.5px] text-creme-mute">Nenhum app com esse filtro.</p>}
@@ -93,8 +94,8 @@ export function AppsCatalog() {
   );
 }
 
-function AppCard({ app, connection: c, onConnect, onRemove, onChatgpt }: {
-  app: ConnectableApp; connection?: Connection; onConnect: () => void; onRemove: (c: Connection) => void; onChatgpt: () => void;
+function AppCard({ app, connection: c, onConnect, onRemove, onChatgpt, onFindInGpt }: {
+  app: ConnectableApp; connection?: Connection; onConnect: () => void; onRemove: (c: Connection) => void; onChatgpt: () => void; onFindInGpt: () => void;
 }) {
   const problem = c?.status === 'erro' ? c.error : null;
   return (
@@ -105,13 +106,13 @@ function AppCard({ app, connection: c, onConnect, onRemove, onChatgpt }: {
         <p className={clsx('text-[12px] line-clamp-2', problem ? 'text-semantic-amber' : 'text-creme-mute')}>{problem ? `Não conectou: ${problem}` : app.description}</p>
       </div>
       <div className="shrink-0 text-right">
-        <Action app={app} connection={c} onConnect={onConnect} onRemove={onRemove} onChatgpt={onChatgpt} />
+        <Action app={app} connection={c} onConnect={onConnect} onRemove={onRemove} onChatgpt={onChatgpt} onFindInGpt={onFindInGpt} />
       </div>
     </article>
   );
 }
 
-function Action({ app, connection: c, onConnect, onRemove, onChatgpt }: Parameters<typeof AppCard>[0]) {
+function Action({ app, connection: c, onConnect, onRemove, onChatgpt, onFindInGpt }: Parameters<typeof AppCard>[0]) {
   if (app.auth === 'chatgpt') {
     return app.connected ? <span className="text-[12px] font-semibold text-brand-bright">Conectado no GPT</span> : (
       <a href={app.linkUrl ?? undefined} target="_blank" rel="noreferrer" onClick={onChatgpt} className="btn btn-ghost" aria-label={`Conectar ${app.name} no ChatGPT`}>Conectar <ExternalLink size={12} /></a>
@@ -127,7 +128,14 @@ function Action({ app, connection: c, onConnect, onRemove, onChatgpt }: Paramete
   }
   if (c?.status === 'autorizar') return <button onClick={onConnect} className="btn btn-ghost" title="A autorização ficou pela metade">Abrir de novo</button>;
   if (isBusy(c)) return <span role="status" className="text-[12px] text-creme-mute">{c!.status === 'desconectar' ? 'Desconectando…' : 'Conectando…'}</span>;
-  if (app.auth === 'own_app') return <span className="block max-w-[96px] text-[12px] text-creme-faint" title="O serviço só aceita um aplicativo registrado no painel dele. Veja se há uma versão em 'Só no GPT'">Exige app registrado</span>;
+  if (app.auth === 'own_app' || app.auth === 'blocked') {
+    return (
+      <span className="block max-w-[120px] text-[12px] text-creme-faint">
+        {app.auth === 'blocked' ? 'Só conecta apps aprovados' : 'Exige app registrado'}
+        <button onClick={onFindInGpt} className="block ml-auto font-semibold text-brand-bright">Ver no GPT</button>
+      </span>
+    );
+  }
   if (app.auth === 'key') return <span className="block max-w-[96px] text-[12px] text-creme-faint" title="O serviço não tem autorização pelo navegador">Exige chave de acesso</span>;
   return <button onClick={onConnect} className="btn btn-ghost" aria-label={`Conectar ${app.name}`}><Plug size={12} /> {c?.status === 'erro' ? 'Tentar de novo' : 'Conectar'}</button>;
 }

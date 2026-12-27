@@ -20,6 +20,7 @@ const PASS_DOWN = ['content-type', 'mcp-session-id', 'mcp-protocol-version'];
 const KEY = /^[a-z0-9-]{1,60}$/;
 /** Pedido do painel pra reler os apps da conta ChatGPT (conectar lá não avisa ninguém). */
 const GPT_REFRESH = 'chatgpt';
+const LOCAL_RETURN = '/voltar';
 
 /** Conexões guardadas neste Mac, sem a credencial. */
 export function listConnections(dir) {
@@ -33,8 +34,17 @@ export function listConnections(dir) {
   });
 }
 
-/** `allowed(agentId)` → chaves liberadas; `owners` = de quem é a conversa que pode usar; `gptApps()` → lista do Codex. */
-export function makeConnections({ sb, dir, owners, allowed, gptApps, onChange = () => {}, log = console }) {
+/** Ids dos apps que os plugins baixados pelo app do ChatGPT usam. */
+export function localPluginApps(dir) {
+  let plugins = [];
+  try { plugins = readdirSync(dir); } catch { /* app do ChatGPT sem plugins */ }
+  return [...new Set(plugins.flatMap((p) => {
+    try { return Object.values(JSON.parse(readFileSync(join(dir, p, '.app.json'), 'utf8')).apps).map((a) => a.id).filter(Boolean); } catch { return []; }
+  }))];
+}
+
+/** `allowed(agentId)` → chaves liberadas; `owners` = de quem é a conversa que pode usar; `gptApps()` → lista do Codex; `gptConnected()` → ids já conectados. */
+export function makeConnections({ sb, dir, owners, allowed, gptApps, gptConnected, onChange = () => {}, log = console }) {
   const pending = new Map(); // chave → o que falta pra trocar o código (morre com a ponte)
   const runs = new Map(); // token da execução → colaborador
   const renewing = new Map();
@@ -63,7 +73,7 @@ export function makeConnections({ sb, dir, owners, allowed, gptApps, onChange = 
   const STEPS = {
     async pedido(row, app) {
       if (row.key === GPT_REFRESH) {
-        await syncGpt();
+        await markGpt();
         return db(sb.from('cortex_connections').delete().eq('key', row.key));
       }
       const found = await discover(app.server_url);
@@ -71,8 +81,13 @@ export function makeConnections({ sb, dir, owners, allowed, gptApps, onChange = 
       if (found.auth === 'own_app') throw new Error('este serviço só aceita um aplicativo registrado por você no painel dele');
       if (found.auth === 'key') throw new Error('este serviço pede uma chave de acesso, não tem autorização pelo navegador');
       if (found.auth === 'open') return connected(row, app, null);
-      const { url, state, pending: rest } = await begin(found, safeUrl(row.redirect_uri));
-      pending.set(row.key, rest);
+      const local = `http://127.0.0.1:${await listen()}${LOCAL_RETURN}`;
+      const { url, state, pending: rest } = await begin(found, safeUrl(row.redirect_uri), local).catch(async (e) => {
+        if (!e.blocked) throw e;
+        await db(sb.from('cortex_apps').update({ auth: 'blocked' }).eq('id', app.id));
+        throw new Error('este serviço só conecta programas de uma lista aprovada por ele, e a plataforma não está nela');
+      });
+      pending.set(row.key, { ...rest, state });
       await setRow(row.key, { status: 'autorizar', auth_url: url, state, error: null });
     },
     async codigo(row, app) {
@@ -118,6 +133,15 @@ export function makeConnections({ sb, dir, owners, allowed, gptApps, onChange = 
     const list = await gptApps();
     if (!list?.length) return;
     await saveApps(parseGptApps(list));
+    await onChange();
+  }
+  /** Só a situação: responde em segundos, a lista inteira leva minutos. */
+  async function markGpt() {
+    const ids = (await gptConnected()).map((id) => `gpt:${id}`);
+    const now = await db(sb.from('cortex_apps').select('id').eq('source', 'chatgpt').eq('connected', true).limit(1000));
+    const gone = now.map((a) => a.id).filter((id) => !ids.includes(id));
+    if (gone.length) await db(sb.from('cortex_apps').update({ connected: false }).in('id', gone));
+    if (ids.length) await db(sb.from('cortex_apps').update({ connected: true }).in('id', ids));
     await onChange();
   }
   async function syncClaude() {
@@ -174,7 +198,20 @@ export function makeConnections({ sb, dir, owners, allowed, gptApps, onChange = 
     throw new Error('o serviço recusou o acesso');
   }
 
+  /** Volta da autorização pelo próprio Mac: o `state` sorteado pela ponte é o que vale. */
+  async function localReturn(url, res) {
+    const state = url.searchParams.get('state');
+    const key = [...pending].find(([, p]) => state && p.state === state)?.[0];
+    const say = (text) => { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(`<!doctype html><title>Thribus Platform</title><p style="font:15px system-ui;padding:32px">${text}</p>`); };
+    if (!key) return say('Este pedido de conexão venceu. Volte à plataforma e conecte de novo.');
+    const code = url.searchParams.get('code');
+    await setRow(key, code ? { status: 'codigo', code, iss: url.searchParams.get('iss'), state: null, auth_url: null } : { status: 'erro', error: 'autorização cancelada', state: null, auth_url: null });
+    return say(code ? 'Autorizado. Pode fechar esta aba e voltar à plataforma.' : 'Não conectou: a autorização foi cancelada.');
+  }
+
   async function handle(req, res) {
+    const at = new URL(req.url, 'http://127.0.0.1');
+    if (req.method === 'GET' && at.pathname === LOCAL_RETURN) return localReturn(at, res);
     const run = runs.get(String(req.headers.authorization || '').replace(/^Bearer /, ''));
     const key = req.url.match(/^\/([a-z0-9-]{1,60})$/)?.[1];
     if (!run || !key) { res.writeHead(401).end(); return; }

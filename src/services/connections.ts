@@ -9,7 +9,7 @@ export const CONNECT_PATH = '/conectar';
 const SITE = 'https://thribus-platform.vercel.app';
 export const PAGE = 48;
 
-export type AppAuth = 'oauth' | 'open' | 'own_app' | 'key' | 'chatgpt';
+export type AppAuth = 'oauth' | 'open' | 'own_app' | 'key' | 'chatgpt' | 'blocked';
 export interface ConnectableApp {
   id: string; source: 'claude' | 'chatgpt'; connKey: string | null; name: string; description: string; author: string | null;
   category: string; iconUrl: string | null; linkUrl: string | null; auth: AppAuth | null; connected: boolean;

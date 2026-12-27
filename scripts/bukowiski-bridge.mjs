@@ -47,8 +47,9 @@ import {
   extractRememberBlocks,
 } from './cortex-memory.mjs';
 import { contextSize, overLimit, sessionLimit, shouldCompact, summaryCutoff } from './compaction.mjs';
-import { makeConnections } from './connections.mjs';
-import { runCodex, listCodexApps, readCodexLimits, codexHome, codexUnavailable, isGptModel } from './codex-engine.mjs';
+import { GPT_PLUGINS } from './apps-catalog.mjs';
+import { localPluginApps, makeConnections } from './connections.mjs';
+import { runCodex, connectedCodexApps, listCodexApps, readCodexLimits, codexHome, codexUnavailable, isGptModel } from './codex-engine.mjs';
 import { makeKeyLock } from './key-lock.mjs';
 import { endsAnswer, makeSteering, userLine } from './steering.mjs';
 import { canMove, demandText, resumeNote, runningNote } from './to-team.mjs';
@@ -2968,7 +2969,8 @@ const tools = makeToolSync({ sb, home: homedir(), bukowiskiDir: BUKOWISKI_CWD, f
 // Apps conectados abrem contas do Charles: só nas conversas dele, como o Freefall.
 const connections = makeConnections({
   sb, dir: CONNECTIONS_DIR, owners: FREEFALL_OWNER_IDS, allowed: (agentId) => tools.connectorsFor(agentId),
-  gptApps: () => listCodexApps({ kill: killTree }), onChange: () => tools.sync(),
+  gptApps: () => listCodexApps({ pluginIds: [...new Set([...localPluginApps(join(homedir(), '.codex/.tmp/plugins/plugins')), ...GPT_PLUGINS])], kill: killTree }),
+  gptConnected: async () => (await connectedCodexApps({ kill: killTree })) ?? [], onChange: () => tools.sync(),
 });
 /** O que o catálogo do painel tira deste colaborador no Claude. */
 const limitsFor = async (agentId) => ({ hiddenSkills: await skills.hiddenFor(agentId), deniedTools: await tools.deniedFor(agentId) });

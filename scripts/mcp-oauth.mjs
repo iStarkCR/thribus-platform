@@ -2,6 +2,9 @@
 import { createHash, randomBytes } from 'node:crypto';
 
 const TIMEOUT_MS = 12_000;
+/** Identidade pública da plataforma, pros serviços que a leem em vez de registrar (public/oauth-client.json). */
+const SITE = 'https://thribus-platform.vercel.app';
+export const CLIENT_PAGE = `${SITE}/oauth-client.json`;
 const b64 = (buf) => buf.toString('base64url');
 const isLocal = (u) => ['127.0.0.1', 'localhost'].includes(u.hostname);
 
@@ -47,14 +50,13 @@ export async function discover(serverUrl) {
     if (r.status >= 500) throw new Error(`o serviço respondeu ${r.status}`);
     return { auth: 'key' };
   }
-  if (!server.registration_endpoint) return { auth: 'own_app' };
+  if (!server.registration_endpoint && !server.client_id_metadata_document_supported) return { auth: 'own_app' };
   const scopes = challenge.match(/scope="([^"]+)"/)?.[1].split(' ') ?? resource?.scopes_supported ?? [];
   if (scopes.length && server.scopes_supported?.includes('offline_access') && !scopes.includes('offline_access')) scopes.push('offline_access');
   return { auth: 'oauth', server, resource: resource?.resource ?? url.href, scope: scopes.join(' ') };
 }
 
-/** Registra a plataforma no serviço e devolve o link de autorização + o que guardar até a volta. */
-export async function begin({ server, resource, scope }, redirectUri) {
+async function register({ server, scope }, redirectUri) {
   const methods = server.token_endpoint_auth_methods_supported;
   const method = !methods || methods.includes('none') ? 'none' : ['client_secret_post', 'client_secret_basic'].find((m) => methods.includes(m)) ?? 'none';
   const r = await request(server.registration_endpoint, {
@@ -65,20 +67,43 @@ export async function begin({ server, resource, scope }, redirectUri) {
     }),
   });
   const client = await r.json().catch(() => ({}));
-  if (!r.ok || !client.client_id) throw new Error(`o serviço não aceitou a plataforma: ${client.error_description || client.error || `HTTP ${r.status}`}`);
+  if (!r.ok || !client.client_id) {
+    throw Object.assign(new Error(`o serviço não aceitou a plataforma: ${client.error_description || client.error || `HTTP ${r.status}`}`), { blocked: r.status === 403 });
+  }
+  return { id: client.client_id, secret: client.client_secret, method: client.token_endpoint_auth_method ?? method };
+}
+
+/**
+ * Identifica a plataforma no serviço e devolve o link de autorização + o que guardar até a
+ * volta. `localUri`: volta pelo próprio Mac, pra quem não aceita voltar por um site.
+ */
+export async function begin(found, publicUri, localUri) {
+  const { server, resource, scope } = found;
+  const ways = [
+    ...(server.registration_endpoint ? [[publicUri, () => register(found, publicUri)]] : []),
+    ...(server.client_id_metadata_document_supported && publicUri === `${SITE}/conectar` ? [[publicUri, async () => ({ id: CLIENT_PAGE, method: 'none' })]] : []),
+    ...(server.registration_endpoint && localUri ? [[localUri, () => register(found, localUri)]] : []),
+  ];
+  let client;
+  let redirectUri;
+  let refused;
+  for (const [uri, identify] of ways) {
+    try { client = await identify(); redirectUri = uri; break; } catch (e) { refused = e; }
+  }
+  if (!client) throw refused ?? new Error('este serviço só conecta pela plataforma publicada');
 
   const verifier = b64(randomBytes(48));
   const state = b64(randomBytes(32));
   const url = new URL(safeUrl(server.authorization_endpoint));
   for (const [k, v] of Object.entries({
-    response_type: 'code', client_id: client.client_id, redirect_uri: redirectUri, state, resource, scope,
+    response_type: 'code', client_id: client.id, redirect_uri: redirectUri, state, resource, scope,
     code_challenge: b64(createHash('sha256').update(verifier).digest()), code_challenge_method: 'S256',
   })) if (v) url.searchParams.set(k, v);
   return {
     url: url.href, state,
     pending: {
       verifier, resource, redirectUri, issuer: server.issuer, tokenUrl: safeUrl(server.token_endpoint),
-      clientId: client.client_id, clientSecret: client.client_secret, method: client.token_endpoint_auth_method ?? method,
+      clientId: client.id, clientSecret: client.secret, method: client.method,
     },
   };
 }
@@ -98,7 +123,7 @@ async function token(c, params) {
 /** Código da volta → credencial pronta pra guardar. */
 export async function finish(pending, code, iss) {
   if (iss && pending.issuer && iss !== pending.issuer) throw new Error('a resposta veio de outro serviço');
-  const { verifier, redirectUri, ...client } = pending;
+  const { verifier, redirectUri, state: _, ...client } = pending;
   return { ...client, ...(await token(client, { grant_type: 'authorization_code', code, redirect_uri: redirectUri, code_verifier: verifier })) };
 }
 export const refresh = async (cred) => ({ ...cred, ...(await token(cred, { grant_type: 'refresh_token', refresh_token: cred.refreshToken })) });

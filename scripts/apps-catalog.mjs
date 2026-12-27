@@ -47,11 +47,34 @@ function objectAt(text, start) {
   return null;
 }
 
+/** Os conhecidos do ChatGPT, na ordem em que aparecem no painel. */
+const GPT_KNOWN = [
+  'Google Drive', 'Gmail', 'Google Calendar', 'GitHub', 'Figma', 'Slack', 'HubSpot', 'Notion', 'Canva', 'Supabase', 'Vercel', 'Dropbox', 'Docusign',
+  'Zoom', 'Linear', 'ClickUp', 'Asana', 'Box', 'Higgsfield', 'HeyGen', 'Runway', 'Descript', 'ElevenLabs', 'Metricool', 'Lovable', 'Firecrawl',
+];
+
+/** Conhecidos que não vêm na lista do ChatGPT nem entre os plugins que o app dele baixa. */
+export const GPT_PLUGINS = [
+  'asdk_app_69b31dc2110c8191b8b47dc98fe5a052', // Dropbox
+  'asdk_app_69fcc3b7582c81918df4ffae40cb7204', // Docusign
+  'asdk_app_69373a13116c819189d046aea1278836', // Zoom
+  'asdk_app_69616780bd208191b4fb44ba44f72b61', // Asana
+  'asdk_app_6a3293e129088191abf0875820e839da', // Higgsfield
+  'asdk_app_69418aad55e08191aa5e437b649ca2e4', // HeyGen
+  'asdk_app_6a05e3b201788191be12b590b43e6ce3', // Runway
+  'asdk_app_69f0dc45f6048191876c14c1016fe778', // Descript
+  'asdk_app_6a8d784b60cc81919aeafbfaeda5fbcf', // ElevenLabs
+  'asdk_app_69d73fc8aa5c8191bec1583760b130c7', // Metricool
+  'asdk_app_693a0a79ffe48191901173077edcf914', // Lovable
+  'asdk_app_6a314a73f8ac819195b0d55e36b9c609', // Firecrawl
+];
+
 /** Os da OpenAI (Gmail, Drive, GitHub…) se intercalam com os mais usados do Claude; o resto é o diretório aberto. */
 export const parseGptApps = (apps) => {
   // A lista repete apps entre páginas, e o banco recusa o lote com o mesmo id duas vezes.
   const valid = [...new Map(apps.filter((a) => a.id && a.name && https(a.installUrl)).map((a) => [a.id, a])).values()];
-  const official = valid.filter((a) => a.distributionChannel === 'DEFAULT_OAI_CATALOG');
+  const place = (a) => { const i = GPT_KNOWN.findIndex((n) => n.toLowerCase() === a.name.trim().toLowerCase()); return i < 0 ? GPT_KNOWN.length : i; };
+  const official = valid.filter((a) => a.plugin || a.distributionChannel === 'DEFAULT_OAI_CATALOG').sort((a, b) => place(a) - place(b));
   return [...official.map((a, i) => gptApp(a, i * 2)), ...valid.filter((a) => !official.includes(a)).map((a, i) => gptApp(a, 10_000 + i))];
 };
 function gptApp(a, rank) {

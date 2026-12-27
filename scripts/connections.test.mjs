@@ -12,7 +12,7 @@ let service; let db; let dir; let can; let errors; let conn;
 const row = () => db.cortex_connections.find((r) => r.key === 'falso');
 const ask = (extra) => db.cortex_connections.push({ key: 'falso', app_id: 'claude:falso', name: 'Falso', status: 'pedido', redirect_uri: BACK, ...extra });
 const make = () => makeConnections({
-  sb: fakeDb(db, { cortex_connections: 'key' }), dir, owners: new Set(['charles']), allowed: async () => can, gptApps: async () => [],
+  sb: fakeDb(db, { cortex_connections: 'key' }), dir, owners: new Set(['charles']), allowed: async () => can, gptApps: async () => [], gptConnected: async () => ['novo'],
   log: { log() {}, error: (m) => errors.push(m) },
 });
 async function start(opts) {
@@ -58,6 +58,29 @@ describe('conectar', () => {
     ask(); await conn.tick();
     expect(row()).toMatchObject({ status: 'erro', error: expect.stringContaining('aplicativo registrado') });
     expect(db.cortex_apps[0].auth).toBe('own_app');
+  });
+  it('serviço que só aceita voltar pelo computador conecta pelo endereço local', async () => {
+    service.close(); await start({ onlyLocal: true }); conn = make();
+    ask(); await conn.tick();
+    const page = await fetch(row().auth_url); // segue até a ponte, como o navegador
+    expect(await page.text()).toContain('Autorizado');
+    await conn.tick();
+    expect(row().status).toBe('conectado');
+    expect(await (await fetch(`${new URL(service.seen.registered[0].redirect_uris[0]).origin}/voltar?state=x&code=y`)).text()).toContain('venceu');
+  });
+  it('serviço com lista de aprovados fica marcado, sem botão que nunca funciona', async () => {
+    service.close(); await start({ blocked: true }); conn = make();
+    ask(); await conn.tick();
+    expect(row()).toMatchObject({ status: 'erro', error: expect.stringContaining('lista aprovada') });
+    expect(db.cortex_apps[0].auth).toBe('blocked');
+  });
+  it('sem registro, a plataforma se identifica pela página pública', async () => {
+    service.close(); await start({ registration: false, clientPage: true }); conn = make();
+    const page = JSON.parse(readFileSync('public/oauth-client.json', 'utf8'));
+    ask({ redirect_uri: page.redirect_uris[0] }); await conn.tick();
+    expect(new URL(row().auth_url).searchParams.get('client_id')).toBe(page.client_id);
+    await authorize(); await conn.tick();
+    expect(row().status).toBe('conectado');
   });
   it('resposta de outro serviço é recusada', async () => {
     ask(); await conn.tick(); await authorize();
@@ -110,6 +133,18 @@ describe('catálogo', () => {
   it('app do ChatGPT leva o link de conexão e a situação', () => {
     expect(parseGptApps([{ id: 'c1', name: 'Gmail', installUrl: 'https://chatgpt.com/apps/gmail/c1', isAccessible: true, distributionChannel: 'DEFAULT_OAI_CATALOG' }, { id: 'c2', name: 'Sem link' }]))
       .toMatchObject([{ id: 'gpt:c1', auth: 'chatgpt', connected: true, link_url: 'https://chatgpt.com/apps/gmail/c1', rank: 0 }]);
+  });
+  it('conectar no ChatGPT aparece no painel, e o que saiu de lá some', async () => {
+    db.cortex_apps.push({ id: 'gpt:novo', source: 'chatgpt', connected: false }, { id: 'gpt:velho', source: 'chatgpt', connected: true });
+    db.cortex_connections.push({ key: 'chatgpt', status: 'pedido' });
+    await conn.tick();
+    expect(db.cortex_apps.slice(1).map((a) => a.connected)).toEqual([true, false]);
+    expect(db.cortex_connections).toEqual([]);
+  });
+  it('plugin conhecido vem na frente e entre os oficiais', () => {
+    const link = 'https://chatgpt.com/apps/x';
+    const apps = parseGptApps([{ id: 'a', name: 'Aleatório', installUrl: link }, { id: 'b', name: 'Oficial', installUrl: link, distributionChannel: 'DEFAULT_OAI_CATALOG' }, { id: 'c', name: 'Figma', installUrl: link, plugin: true }]);
+    expect(apps.map((a) => [a.name, a.rank])).toEqual([['Figma', 0], ['Oficial', 2], ['Aleatório', 10_000]]);
   });
   it('app repetido na lista do ChatGPT entra uma vez só', () => {
     const app = { id: 'c1', name: 'Gmail', installUrl: 'https://chatgpt.com/apps/gmail/c1' };
