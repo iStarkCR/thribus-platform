@@ -13,7 +13,7 @@ const TOOL = {
     'Pergunta algo ao Charles NO MEIO da tarefa, com opções prontas, e espera a resposta sem encerrar o turno. ' +
     'Só pro ESSENCIAL: decisão que é dele e muda o que você faz a seguir (gastar ou mover dinheiro que ele não pediu, ' +
     'apagar algo sem volta, falar com cliente ou publicar algo que ele não pediu) ou informação que só ele tem. ' +
-    'NÃO use pra confirmar o que ele já pediu nem pra escolha com padrão óbvio: decida, siga e diga o que assumiu. ' +
+    'NÃO use pra confirmar o que ele já pediu (a não ser o item 5 de AUTONOMIA) nem pra escolha com padrão óbvio: decida, siga e diga o que assumiu. ' +
     'Antes de perguntar, faça tudo que não depende da resposta. Ele pode responder com texto livre, fora das opções.',
   inputSchema: {
     type: 'object',

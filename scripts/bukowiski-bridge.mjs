@@ -70,6 +70,7 @@ import { localFile, ownsKey, plainName, refusal, shownPath } from './local-files
 import { checkpoint, ensureWorktree, inside, prunePoints, summarize, sweepWorktrees } from './code-work.mjs';
 import { makePreviews } from './code-preview.mjs';
 import { makeCodeRequests } from './code-requests.mjs';
+import { DELEGATED_TAG, isDelegated, originalRequest } from './delegated.mjs';
 import { loadInternal } from './internal-access.mjs';
 import { runQueuedSearch } from './prospect-search.mjs';
 import { makeSkillSync } from './skills-sync.mjs';
@@ -814,10 +815,10 @@ const GUARD =
   '[{"label":"Jan","value":12000},{"label":"Fev","value":15000}]}. bar = comparar categorias, line = ' +
   'evolução no tempo, donut = composição (partes do todo). unit opcional (R$, %). Use 2–12 pontos; pode vir ' +
   'junto de uma tabela (gráfico pra ver, tabela pro detalhe).\n\n' +
-  'CONFIRMAR: só pra item ESSENCIAL (lista em AUTONOMIA) que o Charles não pediu. Faça todo o resto antes e feche ' +
+  'CONFIRMAR: só pra item ESSENCIAL (lista em AUTONOMIA). Faça todo o resto antes e feche ' +
   'com um bloco ```confirm JSON: {"action":"Apagar a base antiga de testes","detail":"3 tabelas, sem backup",' +
   '"danger":true}. O painel mostra botões Confirmar/Cancelar; essa parte só roda quando ele confirmar na mensagem ' +
-  'seguinte. danger:true pra ação destrutiva. Nunca use pra repetir de volta o que ele acabou de pedir.\n\n' +
+  'seguinte. danger:true pra ação destrutiva. Fora do item 5, não use pra repetir de volta o que ele acabou de pedir.\n\n' +
   'ARTEFATO: entrega longa ou visual vai num bloco ```artifact JSON, que vira um cartão e abre ao lado da conversa. ' +
   'Duas formas. (1) Documento longo pra LER (relatório, dossiê, plano de ação, análise extensa): ' +
   '{"title":"Relatório de recall — Dra Aloma","type":"relatório","content":"<markdown completo do documento>"}. ' +
@@ -852,7 +853,7 @@ const GUARD =
   '"project":"opcional"}]. A ponte cria cada uma na fila de demandas e o colaborador certo executa; o ' +
   'resultado de cada uma VOLTA AUTOMATICAMENTE nesta conversa quando terminar (e entra no seu contexto no ' +
   'turno seguinte). Se a tarefa tem item essencial que ele pediu, cite o pedido dele na description; se ele não ' +
-  'pediu, ponha "gate":true. Confirme em 1 frase o que despachou. NÃO use isso pra tarefa que você mesmo já resolveu na conversa.\n\n' +
+  'pediu, ou se é do item 5 e falta o OK, ponha "gate":true. Deploy, DNS e banco que ele pediu vão sem gate. Confirme em 1 frase o que despachou. NÃO use isso pra tarefa que você mesmo já resolveu na conversa.\n\n' +
   `ARQUIVOS: tudo que você gerar pro Charles (relatório, planilha, documento, HTML) vai em ${FILES_DIR}, ` +
   'com nome que diga o assunto, e numa subpasta quando for mais de um arquivo. É a mesma pasta pro Claude e pro ' +
   'GPT: se ele citar um arquivo feito pelo outro, procure ali. Exceções: seu diretório atual é um projeto (salve ' +
@@ -2536,27 +2537,10 @@ async function processDemand(d, teamIds = new Set()) {
   }
 }
 
-// Tarefa que um agente escreveu (```demands). Ela não é ordem do Charles: quem recebe vê também o
-// pedido original dele, que é o que autoriza gasto, envio, publicação ou exclusão.
-const DELEGATED_TAG = 'delegada';
-const isDelegated = (d) => Boolean(d.parent_id) || d.tags?.includes(DELEGATED_TAG) === true;
-async function originalRequest(d) {
-  const quote = (text) => `\n\nPEDIDO ORIGINAL do Charles (só ele autoriza item essencial):\n${String(text).trim().slice(0, 4000)}`;
-  if (d.origin_message_id) {
-    const { data: m } = await sb.from('collaborator_messages').select('role,content').eq('id', d.origin_message_id).maybeSingle();
-    if (m?.role === 'user' && m.content) {
-      const { reply, body } = parseReplyContent(m.content);
-      return quote(reply ? `[respondendo a: "${reply.text}"] ${body}` : body);
-    }
-  }
-  let root = d;
-  for (let hop = 0; root.parent_id && hop < 5; hop++) {
-    const { data: up } = await sb.from('team_demands').select('title,description,parent_id,tags').eq('id', root.parent_id).maybeSingle();
-    if (!up) break;
-    root = up;
-  }
-  if (root !== d && !isDelegated(root)) return quote([root.title, root.description].filter(Boolean).join('\n'));
-  return '\n\nO pedido original do Charles não está disponível: não faça item essencial por conta desta tarefa.';
+/** O que o Charles disse, em texto legível (com a citação que ele respondeu). */
+function plainMessage(content) {
+  const { reply, body } = parseReplyContent(content);
+  return reply ? `[respondendo a: "${reply.text}"] ${body}` : body;
 }
 
 async function processDemandInner(d, teamIds) {
@@ -2593,9 +2577,9 @@ async function processDemandInner(d, teamIds) {
 
   const delegated = isDelegated(d);
   const task =
-    `${delegated ? 'TAREFA passada pelo Bukowiski' : 'DEMANDA do Charles'}${d.project ? ` (projeto ${d.project})` : ''}: ${d.title}` +
+    `${delegated ? 'TAREFA passada pelo Bukowiski' : d.tags?.includes(ROUTINE_TAG) ? 'ROTINA agendada' : 'DEMANDA do Charles'}${d.project ? ` (projeto ${d.project})` : ''}: ${d.title}` +
     (d.description ? `\n\nContexto/detalhes:\n${d.description}` : '') +
-    (delegated ? await originalRequest(d) : '') +
+    (delegated ? await originalRequest(sb, d, plainMessage) : '') +
     orchestrateNote +
     `\n\nExecute a demanda de ponta a ponta. No final, devolva um resumo curto do que foi feito ` +
     `e, se sobrou algo essencial que só o Charles decide, diga claramente o que falta.` +
@@ -2856,7 +2840,7 @@ async function createSubDemands(parent, subs, teamIds) {
     let description = s.description ? String(s.description) : null;
     if (s.gate === true) {
       if (!tags.includes('gate')) tags.push('gate');
-      const aviso = '⚠️ GATE: tem item essencial que o Charles ainda não autorizou (dinheiro, exclusão sem volta, envio a cliente, publicação ou acesso). Faça todo o resto e deixe só essa parte pendente, dizendo o que falta ele decidir.';
+      const aviso = '⚠️ GATE: tem item essencial que o Charles ainda não autorizou (dinheiro, exclusão sem volta, envio a cliente, publicação, acesso ou o que sempre confirma na hora). Faça todo o resto e deixe só essa parte pendente, dizendo o que falta ele decidir.';
       description = description ? `${aviso}\n\n${description}` : aviso;
     }
     return {
@@ -3076,7 +3060,7 @@ async function processDemandReply(m, carry = null) {
 
   let thread = `DEMANDA (conversa em andamento com o Charles)${d.project ? ` · projeto ${d.project}` : ''}: ${d.title}`;
   if (d.description) thread += `\n\nTarefa original${isDelegated(d) ? ' (escrita pelo Bukowiski)' : ''}:\n${d.description}`;
-  if (isDelegated(d)) thread += await originalRequest(d);
+  if (isDelegated(d)) thread += await originalRequest(sb, d, plainMessage);
   if (d.result) thread += `\n\nVocê já entregou/respondeu antes:\n${artifactsForModel(d.result)}`;
   for (const msg of prior ?? []) {
     thread += `\n\n${msg.role === 'user' ? 'Charles' : 'Você'}: ${artifactsForModel(msg.content)}`;

@@ -21,7 +21,7 @@ LABEL="com.thribus.bukowiski-bridge"
 # A ponte importa os módulos de memória por caminho relativo — os três sobem juntos
 # (antes só a ponte era copiada e o memory.mjs de produção divergia do repo).
 # Idem o motor GPT (codex-engine) e a trava por pasta (key-lock).
-FILES=(bukowiski-bridge.mjs memory.mjs cortex-memory.mjs compaction.mjs codex-engine.mjs key-lock.mjs engine-swap.mjs steering.mjs claude-run.mjs session-cost.mjs run-progress.mjs artifacts.mjs local-files.mjs to-team.mjs chat-images.mjs gpt-relay.mjs mcp-relay.mjs ask-relay.mjs plan-gate.mjs turn-extras.mjs work-files.mjs code-work.mjs code-pr.mjs code-preview.mjs code-requests.mjs prospect-search.mjs skills-catalog.mjs skills-sync.mjs gpt-skills.mjs tools-catalog.mjs tools-sync.mjs connections.mjs mcp-oauth.mjs apps-catalog.mjs internal-access.mjs autonomia.md)
+FILES=(bukowiski-bridge.mjs memory.mjs cortex-memory.mjs compaction.mjs codex-engine.mjs key-lock.mjs engine-swap.mjs steering.mjs claude-run.mjs session-cost.mjs run-progress.mjs artifacts.mjs local-files.mjs to-team.mjs chat-images.mjs gpt-relay.mjs mcp-relay.mjs ask-relay.mjs plan-gate.mjs turn-extras.mjs work-files.mjs code-work.mjs code-pr.mjs code-preview.mjs code-requests.mjs prospect-search.mjs skills-catalog.mjs skills-sync.mjs gpt-skills.mjs tools-catalog.mjs tools-sync.mjs connections.mjs mcp-oauth.mjs apps-catalog.mjs internal-access.mjs delegated.mjs autonomia.md)
 
 # Roteador do modo Auto: TS compilado num .mjs. Ficou cinco meses parado numa cópia velha
 # porque nada o recompilava; agora sobe junto.

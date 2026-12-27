@@ -6,7 +6,7 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '@/hooks/useAppStore';
 import {
-  updateDemand, deleteDemand, retryDemand, listDemandMessages, sendDemandReply, subscribeDemandMessages,
+  DELEGATED_TAG, updateDemand, deleteDemand, retryDemand, listDemandMessages, sendDemandReply, subscribeDemandMessages,
   demandStartAt, isScheduledFuture, type Demand, type DemandMessage, type DemandStatus,
 } from '@/services/demands';
 import { formatElapsed, spanMs, useNow } from '@/lib/elapsed';
@@ -117,6 +117,8 @@ export function DemandDetailModal({
     const startChanged = demand.status === 'todo' && (eStartDate !== sp.date || eStartTime !== sp.time);
     const startIso = eStartDate ? brIso(eStartDate, eStartTime || '08:00') : new Date().toISOString();
     if (startChanged && !startIso) { addToast('Data de início inválida', 'red'); return; }
+    const rewritten = (eTitle.trim() || demand.title) !== demand.title || eDesc.trim() !== (demand.description ?? '').trim();
+    const tags = eTags.split(',').map((t) => t.trim()).filter(Boolean);
     await act(async () => {
       await updateDemand(demand.id, {
         title: eTitle.trim() || demand.title,
@@ -127,7 +129,7 @@ export function DemandDetailModal({
         // Sem hora escolhida = fim do dia. Fuso Brasil explícito (-03:00) — sem
         // isso o cálculo do agendamento vaza pro horário local do navegador.
         dueDate: dueIso,
-        tags: eTags.split(',').map((t) => t.trim()).filter(Boolean),
+        tags: rewritten ? tags.filter((t) => t !== DELEGATED_TAG) : tags, // reescrito pelo Charles: é ordem dele
         dependsOn: eDeps,
         // só mexe no início se a demanda ainda não rodou e o campo foi alterado
         ...(startChanged ? { scheduledAt: startIso } : {}),
