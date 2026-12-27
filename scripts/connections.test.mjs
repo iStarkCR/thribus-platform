@@ -111,6 +111,10 @@ describe('catálogo', () => {
     expect(parseGptApps([{ id: 'c1', name: 'Gmail', installUrl: 'https://chatgpt.com/apps/gmail/c1', isAccessible: true, distributionChannel: 'DEFAULT_OAI_CATALOG' }, { id: 'c2', name: 'Sem link' }]))
       .toMatchObject([{ id: 'gpt:c1', auth: 'chatgpt', connected: true, link_url: 'https://chatgpt.com/apps/gmail/c1', rank: 0 }]);
   });
+  it('app repetido na lista do ChatGPT entra uma vez só', () => {
+    const app = { id: 'c1', name: 'Gmail', installUrl: 'https://chatgpt.com/apps/gmail/c1' };
+    expect(parseGptApps([app, { ...app }])).toHaveLength(1);
+  });
   it('endereço inseguro não passa', () => {
     for (const u of ['http://x.com', 'javascript:alert(1)', 'file:///etc/passwd']) expect(() => safeUrl(u)).toThrow();
   });

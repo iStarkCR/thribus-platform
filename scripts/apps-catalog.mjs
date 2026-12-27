@@ -49,7 +49,8 @@ function objectAt(text, start) {
 
 /** Os da OpenAI (Gmail, Drive, GitHub…) se intercalam com os mais usados do Claude; o resto é o diretório aberto. */
 export const parseGptApps = (apps) => {
-  const valid = apps.filter((a) => a.id && a.name && https(a.installUrl));
+  // A lista repete apps entre páginas, e o banco recusa o lote com o mesmo id duas vezes.
+  const valid = [...new Map(apps.filter((a) => a.id && a.name && https(a.installUrl)).map((a) => [a.id, a])).values()];
   const official = valid.filter((a) => a.distributionChannel === 'DEFAULT_OAI_CATALOG');
   return [...official.map((a, i) => gptApp(a, i * 2)), ...valid.filter((a) => !official.includes(a)).map((a, i) => gptApp(a, 10_000 + i))];
 };
