@@ -21,15 +21,10 @@
  *   node scripts/cortex-router-replay.mjs --limit 1000
  */
 
-import { build } from 'esbuild';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.resolve(__dirname, '..');
-const SRC = path.join(ROOT, 'src');
+import { routerCode } from './build-router.mjs';
 
 // ─── Env ────────────────────────────────────────────────────────────────────
 // Lê ~/.thribus/bukowiski-bridge.env (linhas `export KEY=VALUE`) sem sobrescrever
@@ -70,29 +65,7 @@ const argLimit = (() => {
 
 // ─── Carrega route() do módulo TS via esbuild (stub no Supabase) ─────────────
 async function loadRouter() {
-  const stub = 'export const supabase = null; export const isSupabaseConfigured = false;';
-  const result = await build({
-    entryPoints: [path.join(SRC, 'services', 'cortex-router.ts')],
-    bundle: true,
-    write: false,
-    format: 'esm',
-    platform: 'node',
-    logLevel: 'silent',
-    plugins: [
-      {
-        name: 'thribus-aliases',
-        setup(b) {
-          // @/lib/supabase → stub (corta a dependência de import.meta.env do Vite).
-          b.onResolve({ filter: /^@\/lib\/supabase$/ }, () => ({ path: 'supabase-stub', namespace: 'stub' }));
-          b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: stub, loader: 'js' }));
-          // demais @/x → src/x
-          b.onResolve({ filter: /^@\// }, (a) => ({ path: path.join(SRC, a.path.slice(2)) }));
-        },
-      },
-    ],
-  });
-  const code = result.outputFiles[0].text;
-  const mod = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
+  const mod = await import('data:text/javascript;base64,' + Buffer.from(await routerCode()).toString('base64'));
   return mod.route;
 }
 
@@ -133,9 +106,9 @@ async function main() {
   const tierMeta = {
     trivial: 'haiku',
     médio: 'sonnet',
-    complexo: 'opus · high',
-    crítico: 'opus · xhigh',
-    máximo: 'opus · max',
+    complexo: 'sonnet · high',
+    crítico: 'opus · high',
+    máximo: 'opus · high/max',
   };
   const byTier = Object.fromEntries(tiers.map((t) => [t, 0]));
   const byModel = { haiku: 0, sonnet: 0, opus: 0 };

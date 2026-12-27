@@ -3,7 +3,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
-  EDITABLE, SLUG, defaultEngines, editSkill, findSecrets, gptAllowed, gptBlocked, gptNeeds, hiddenFor, isKey, maskSecrets, mergeOverrides, newSkill, offInClaude, originOf, parseSkill, sectorOf, sha, unmaskSecrets,
+  EDITABLE, SLUG, defaultEngines, editSkill, findSecrets, claudeAllowed, gptAllowed, gptBlocked, gptNeeds, hiddenFor, isKey, maskSecrets, mergeOverrides, newSkill, offInClaude, originOf, parseSkill, sectorOf, sha, unmaskSecrets,
 } from './skills-catalog.mjs';
 import { commandForGpt, hostSkillFiles, mirrorSkills, scanGptSkills } from './gpt-skills.mjs';
 
@@ -225,6 +225,11 @@ export function makeSkillSync({ sb, home, state = join(home, '.thribus/bridge'),
       if (!rows.some((r) => r.access_restricted)) return [];
       const [agent] = await save(sb.from('agents').select('id,sector_id').eq('id', agentId));
       return hiddenFor(rows, agent ?? { id: agentId });
+    },
+    async slugsFor(agentId) {
+      rows ??= await save(table().select(COLS).limit(2000));
+      const [agent] = rows.some((r) => r.access_restricted) ? await save(sb.from('agents').select('id,sector_id').eq('id', agentId)) : [];
+      return new Set(claudeAllowed(rows, agent ?? { id: agentId }).map((r) => r.slug));
     },
     /**
      * Prepara o GPT pra este colaborador: a cópia limpa das skills liberadas e o que

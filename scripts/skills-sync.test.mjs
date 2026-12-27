@@ -128,6 +128,9 @@ describe('sincronização de skills', () => {
     await sync.sync();
     expect(await sync.hiddenFor('a')).toEqual([]);
     expect(await sync.hiddenFor('b')).toEqual(['asaas-api']);
+    expect((await sync.slugsFor('a')).has('asaas-api')).toBe(true);
+    expect((await sync.slugsFor('b')).has('asaas-api')).toBe(false);
+    expect((await sync.slugsFor('b')).has('gsap-core')).toBe(true);
   });
 
   it('criada no painel vira arquivo; apagada sai do Mac e fica no backup', async () => {

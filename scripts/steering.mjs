@@ -22,6 +22,32 @@ export const userLine = (text, uuid = randomUUID()) =>
 export const endsAnswer = (evt) => evt.type === 'result' && evt.origin?.kind !== 'task-notification';
 
 /**
+ * Depois da resposta o claude segue vivo enquanto houver algo em segundo plano. Subagente a
+ * gente espera: o resultado dele vira continuação da resposta. Comando (servidor, monitor)
+ * não: até a 2.1.291 o próprio CLI matava em 5s, daí em diante ele espera sem limite e a
+ * conversa ficaria "executando" até alguém parar.
+ */
+export function makeTail({ end, graceMs = 5000 }) {
+  const agents = new Set();
+  let answered = false;
+  let idle = false;
+  let timer = null;
+  return {
+    event(evt) {
+      const { type, subtype } = evt;
+      if (type === 'system' && subtype === 'task_started' && /agent|workflow/.test(evt.task_type ?? '')) agents.add(evt.task_id);
+      else if (type === 'system' && subtype === 'task_notification') agents.delete(evt.task_id);
+      else if (type === 'result') { answered ||= endsAnswer(evt); idle = answered; }
+      else if ((type === 'system' && subtype === 'init') || ((type === 'assistant' || type === 'stream_event') && !evt.parent_tool_use_id)) idle = false;
+      else return;
+      clearTimeout(timer);
+      timer = idle && !agents.size ? setTimeout(end, graceMs) : null;
+    },
+    stop() { clearTimeout(timer); },
+  };
+}
+
+/**
  * prepare(msg, model) → texto pra entregar, ou null se não pode (cancelada, modelo trocado…).
  * onRead(msg, runMsgId) → chamado uma vez, quando o claude leu.
  */

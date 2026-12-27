@@ -120,21 +120,19 @@ export function classifyWhatsapp(text: string): Classification {
   return { tier: 'médio', model: 'sonnet', effort: null, reason: 'default' };
 }
 
-// ─── Perfil Painel — Fase 3: sonnet como cavalo de batalha ──────────────────
+// ─── Perfil Painel — Fase 4: sonnet no dia a dia, opus no pesado de verdade ──
 //
 // A Fase 2 (qualquer sinal pesado → Opus) queimava a janela de 5h: mensagens
 // cotidianas de trabalho ("analisa", "query", "debug") caíam TODAS em opus, e
-// opus virou 59% do consumo. A Fase 3 mantém o gate por SINAL (não por tamanho),
-// mas re-mapeia os tiers pra escalar o ESFORÇO do sonnet antes de trocar de modelo:
+// opus virou 59% do consumo. A Fase 3 segurou tudo no sonnet e o opus sumiu (0 em
+// dezembro/2026). A Fase 4 devolve ao opus só o denso; nas mensagens de dezembro dá ~17%
+// (com o complexo junto seriam 55%, por isso ele fica no sonnet):
 //   trivial  → haiku          len<=40 + só sinal leve, SEM sinal pesado
 //   médio    → sonnet · medium default (conversa/pergunta do dia a dia)
 //   complexo → sonnet · high   um sinal pesado, ou texto longo estruturado
-//   crítico  → sonnet · max    denso: 2+ sinais, bloco de código, ou pesado+longo
-//   máximo   → opus            SÓ dev pesado ou estratégico de verdade; esforço
-//                              escala medium→max com a densidade. Esforço xhigh/max
-//                              exige AUTORIZAÇÃO do Charles (a ponte pergunta antes).
-//   fable    → pedido EXPLÍCITO ("usa o fable", "modo ultra"); >medium também
-//              exige autorização.
+//   crítico  → opus · high     denso: 2+ sinais, bloco de código, ou pesado+longo
+//   máximo   → opus · high/max dev pesado ou estratégico denso; max só no extremo
+//   fable    → pedido EXPLÍCITO ("usa o fable", "modo ultra")
 // DESEMPATE: pesado vence leve. Tamanho não rebaixa pesado, só escala o esforço.
 
 /** Thresholds de comprimento do painel (chars do texto trimado). */
@@ -152,7 +150,7 @@ export const PAINEL_LENGTH = {
 } as const;
 
 /**
- * Sinais de conteúdo do painel. PESADOS empurram pra Opus; LEVES só liberam o
+ * Sinais de conteúdo do painel. PESADOS sobem o tier; LEVES só liberam o
  * trivial. Cada chave PESADA conta como UM "sinal" para a regra de 2+ sinais.
  */
 export const PAINEL_SIGNALS = {
@@ -185,11 +183,11 @@ export const PAINEL_SIGNALS = {
 const PAINEL_MULTIPART =
   /(^|\n)\s*(\d+[.)]|[-*•])\s|\b(e tamb[ée]m|al[ée]m disso|tamb[ée]m precis|depois (faz|disso)|por fim)\b/i;
 
-/** Keywords estratégicas — candidatas a opus (com densidade; senão sonnet·max). */
+/** Keywords estratégicas — sempre opus (crítico sozinhas, máximo com densidade). */
 const PAINEL_STRATEGIC = /\b(estrat[ée]gi|arquitet|roadmap|vis[ãa]o de (produto|neg[óo]cio)|posicionament|trade.?off)/i;
 
 /**
- * Dev pesado — o que justifica opus: construir/refatorar/migrar código de
+ * Dev pesado — tier máximo: construir/refatorar/migrar código de
  * verdade, não só mencionar um arquivo. Exige verbo de engenharia forte.
  */
 const PAINEL_DEV_HEAVY =
@@ -231,8 +229,7 @@ export function classifyPainel(text: string): Classification {
   // Densidade geral — escala o esforço dentro do modelo escolhido.
   const dense = len > L.dense || heavyCount >= 2 || hasCode;
 
-  // fable → só sob pedido explícito. Esforço acompanha a densidade; acima de
-  // medium a ponte pede autorização antes de rodar.
+  // fable → só sob pedido explícito. Esforço acompanha a densidade.
   if (PAINEL_FABLE.test(t)) {
     return {
       tier: 'máximo',
@@ -242,25 +239,23 @@ export function classifyPainel(text: string): Classification {
     };
   }
 
-  // máximo → opus: SÓ dev pesado ou estratégico denso. Estratégico solto
-  // ("qual a estratégia?") fica no sonnet·max — opus exige substância junto.
+  // máximo → opus: dev pesado ou estratégico denso.
   if (devHeavy || (strategic && (multipart || dense || len > L.maximo))) {
     const extreme = (strategic && devHeavy) || heavyCount >= 4 || (multipart && hasCode && len > L.maximo);
     return {
       tier: 'máximo',
       model: 'opus',
-      // medium é o piso do opus; xhigh/max só no extremo (e a ponte pede autorização).
-      effort: extreme ? 'max' : dense || strategic ? 'high' : 'medium',
+      effort: extreme ? 'max' : 'high',
       reason: devHeavy ? 'dev pesado' : 'estratégico denso',
     };
   }
 
-  // crítico → sonnet · max: denso (2+ sinais, código, pesado+longo) ou estratégico.
+  // crítico → opus · high: denso (2+ sinais, código, pesado+longo) ou estratégico.
   if ((hasHeavy && dense) || strategic || len > L.heavy) {
     return {
       tier: 'crítico',
-      model: 'sonnet',
-      effort: 'max',
+      model: 'opus',
+      effort: 'high',
       reason: strategic ? 'estratégico' : hasCode ? 'código' : heavyCount >= 2 ? 'múltiplos sinais' : 'pesado longo',
     };
   }

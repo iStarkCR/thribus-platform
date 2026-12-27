@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { route } from './cortex-router';
 import { classifyWhatsapp, classifyPainel } from './cortex-router.config';
+import type { CortexEffort, CortexModel } from './cortexBrain';
 
 // Helper: gera texto com N chars sem disparar nenhum sinal de tier (só 'a').
 const filler = (n: number) => 'a'.repeat(n);
@@ -143,7 +144,7 @@ describe('route — esforço efetivo', () => {
   });
 });
 
-describe('classifyPainel — Fase 3: sonnet cavalo de batalha', () => {
+describe('classifyPainel — Fase 4: sonnet no dia a dia, opus no pesado', () => {
   // ── trivial → haiku: curto + só sinal leve, sem nada pesado ──
   it('ack curto → haiku', () => {
     expect(classifyPainel('ok')).toEqual({ tier: 'trivial', model: 'haiku', effort: null, reason: 'ack/saudação' });
@@ -162,7 +163,7 @@ describe('classifyPainel — Fase 3: sonnet cavalo de batalha', () => {
     expect(classifyPainel('e o relatório do mês?').tier).toBe('médio');
   });
 
-  // ── um sinal pesado → sonnet · high (não mais opus) ──
+  // ── um sinal pesado → sonnet · high ──
   it('verbo de ação curto → sonnet complexo high', () => {
     const r = classifyPainel('refatora isso');
     expect(r.tier).toBe('complexo');
@@ -178,31 +179,32 @@ describe('classifyPainel — Fase 3: sonnet cavalo de batalha', () => {
     expect(classifyPainel('select * from clientes where ativo').model).toBe('sonnet');
   });
 
-  // ── denso (2+ sinais, código, pesado+longo) → sonnet · max ──
-  it('"audita o RLS do cortex" → sonnet max (múltiplos sinais)', () => {
+  // ── denso (2+ sinais, código, pesado+longo) → opus · high ──
+  it('"audita o RLS do cortex" → opus high (múltiplos sinais)', () => {
     const r = classifyPainel('audita o RLS do cortex');
     expect(r.tier).toBe('crítico');
-    expect(r.model).toBe('sonnet');
-    expect(r.effort).toBe('max');
+    expect(r.model).toBe('opus');
+    expect(r.effort).toBe('high');
   });
-  it('bloco de código sozinho → sonnet max', () => {
+  it('bloco de código sozinho → opus high', () => {
     const r = classifyPainel('olha esse erro:\n```ts\nconst x = 1\n```');
     expect(r.tier).toBe('crítico');
-    expect(r.model).toBe('sonnet');
-    expect(r.effort).toBe('max');
+    expect(r.model).toBe('opus');
+    expect(r.effort).toBe('high');
   });
-  it('estratégico solto ("qual a estratégia?") → sonnet max, NÃO opus', () => {
+  it('estratégico solto ("qual a estratégia?") → opus high', () => {
     const r = classifyPainel('qual a estratégia de produto pra 2026?');
     expect(r.tier).toBe('crítico');
-    expect(r.model).toBe('sonnet');
-    expect(r.effort).toBe('max');
+    expect(r.model).toBe('opus');
+    expect(r.effort).toBe('high');
   });
 
-  // ── máximo → opus: SÓ dev pesado ou estratégico denso ──
+  // ── máximo → opus: dev pesado ou estratégico denso ──
   it('dev pesado (implementa + multi-parte) → opus', () => {
     const r = classifyPainel('implementa a feature completa de export CSV\n1. schema\n2. migration\n3. testes');
     expect(r.tier).toBe('máximo');
     expect(r.model).toBe('opus');
+    expect(r.effort).toBe('high');
   });
   it('estratégico denso (arquitetura + multi-parte) → opus', () => {
     const r = classifyPainel('define a arquitetura do billing com trade-offs:\n1. opção A\n2. opção B');
@@ -222,7 +224,7 @@ describe('classifyPainel — Fase 3: sonnet cavalo de batalha', () => {
     expect(r.effort).toBe('medium');
   });
 
-  // ── tamanho puro escala DENTRO do sonnet ──
+  // ── tamanho puro ──
   it('longo-leve curto (<550) → sonnet médio', () => {
     expect(classifyPainel(filler(400)).tier).toBe('médio');
   });
@@ -231,10 +233,10 @@ describe('classifyPainel — Fase 3: sonnet cavalo de batalha', () => {
     expect(r.model).toBe('sonnet');
     expect(r.effort).toBe('high');
   });
-  it('longo-leve > 1100 → sonnet max', () => {
+  it('longo-leve > 1100 → opus high', () => {
     const r = classifyPainel(filler(1200));
-    expect(r.model).toBe('sonnet');
-    expect(r.effort).toBe('max');
+    expect(r.model).toBe('opus');
+    expect(r.effort).toBe('high');
   });
 
   // ── boundary: substantivos não disparam verbo por radical compartilhado ──
@@ -257,6 +259,21 @@ describe('route — perfil painel: refinamentos universais ainda valem', () => {
     const r = route({ text: 'ok', profile: 'painel', currentModel: 'opus' });
     expect(r.model).toBe('opus');
     expect(r.kept).toBe(true);
+  });
+  it('no mesmo modelo o esforço só sobe (trocar derruba o cache da conversa)', () => {
+    const at = (text: string, currentModel: CortexModel, currentEffort: CortexEffort) =>
+      route({ text, profile: 'painel', currentModel, currentEffort });
+    expect(at('refatora isso', 'sonnet', 'medium')).toMatchObject({ effort: 'high', stickyEffort: 'high' });
+    expect(at('e o relatório do mês?', 'sonnet', 'high')).toMatchObject({ effort: 'high', stickyEffort: 'high' });
+    expect(at('ok', 'opus', 'high')).toMatchObject({ model: 'opus', effort: 'high', kept: true });
+  });
+  it('subir de modelo usa o esforço da mensagem', () => {
+    const r = route({ text: 'audita o RLS do cortex', profile: 'painel', currentModel: 'sonnet', currentEffort: 'medium' });
+    expect(r).toMatchObject({ model: 'opus', effort: 'high', stickyModel: 'opus', stickyEffort: 'high' });
+  });
+  it('imagem em conversa trivial não fixa esforço', () => {
+    const r = route({ text: 'ok', hasImage: true, profile: 'painel' });
+    expect(r.stickyEffort).toBeNull();
   });
   it('classificação no próprio modelo → kept=false', () => {
     const r = route({ text: 'refatora isso', profile: 'painel' });

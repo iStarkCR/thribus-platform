@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { endsAnswer, makeSteering } from './steering.mjs';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { endsAnswer, makeSteering, makeTail } from './steering.mjs';
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const msg = (id, extra = {}) => ({ id, session_id: 's', content: id, ...extra });
@@ -76,5 +76,44 @@ describe('fim da resposta', () => {
     expect(endsAnswer({ type: 'result', num_turns: 2, total_cost_usd: 0.04, result: 'ok' })).toBe(true);
     expect(endsAnswer({ type: 'result', is_error: true, result: 'limite' })).toBe(true);
     expect(endsAnswer({ type: 'assistant' })).toBe(false);
+  });
+});
+
+describe('depois da resposta', () => {
+  const sys = (subtype, o = {}) => ({ type: 'system', subtype, ...o });
+  const answer = { type: 'result', result: 'ok' };
+  const followUp = { type: 'result', result: 'mais', origin: { kind: 'task-notification' } };
+  const setup = () => { vi.useFakeTimers(); const end = vi.fn(); return { end, tail: makeTail({ end, graceMs: 5000 }) }; };
+  const feed = (tail, ...evts) => evts.forEach((e) => tail.event(e));
+  afterEach(() => vi.useRealTimers());
+
+  it('comando que não termina não prende a conversa', () => {
+    const { end, tail } = setup();
+    feed(tail, sys('init'), sys('task_started', { task_id: 'b', task_type: 'local_bash' }), answer);
+    vi.advanceTimersByTime(4999);
+    expect(end).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(end).toHaveBeenCalledOnce();
+  });
+  it('espera o subagente e a continuação dele', () => {
+    const { end, tail } = setup();
+    feed(tail, sys('task_started', { task_id: 'a', task_type: 'local_agent' }), answer, { type: 'assistant', parent_tool_use_id: 't' });
+    vi.advanceTimersByTime(600_000);
+    expect(end).not.toHaveBeenCalled();
+    feed(tail, sys('task_notification', { task_id: 'a' }), sys('init'));
+    vi.advanceTimersByTime(60_000); // escrevendo a continuação
+    expect(end).not.toHaveBeenCalled();
+    feed(tail, followUp);
+    vi.advanceTimersByTime(5000);
+    expect(end).toHaveBeenCalledOnce();
+  });
+  it('antes da resposta nada encerra; processo que saiu desarma', () => {
+    const { end, tail } = setup();
+    feed(tail, followUp);
+    vi.advanceTimersByTime(60_000);
+    feed(tail, answer);
+    tail.stop();
+    vi.advanceTimersByTime(60_000);
+    expect(end).not.toHaveBeenCalled();
   });
 });
