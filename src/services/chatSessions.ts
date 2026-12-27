@@ -26,7 +26,8 @@ export interface ChatSession {
   workingDir: string | null;
   compactedAt: string | null;     // última compactação (caminho C)
   compactRequested: boolean;      // botão "Compactar" disparado, aguardando a ponte
-  source: string;                 // 'panel' (digitada) | 'claude_code' (espelho cc-mirror)
+  isolate: boolean;               // trabalha numa cópia própria do repositório
+  source: string;                 // 'panel' (digitada) | 'claude_code' (espelho cc-mirror) | 'side' (lateral, fora das listas)
 }
 
 const FOLDER_COLS = 'id,name,sort_order,parent_id,color';
@@ -34,17 +35,17 @@ const toFolder = (r: { id: string; name: string; sort_order: number; parent_id: 
   id: r.id, name: r.name, sortOrder: r.sort_order, parentId: r.parent_id, color: r.color,
 });
 
-const SESSION_COLS = 'id,agent_id,folder_id,title,updated_at,context_tokens,archived_at,color,pinned_at,working_dir,compacted_at,compact_requested,source';
+const SESSION_COLS = 'id,agent_id,folder_id,title,updated_at,context_tokens,archived_at,color,pinned_at,working_dir,compacted_at,compact_requested,source,isolate';
 interface SessionRow {
   id: string; agent_id: string; folder_id: string | null; title: string; updated_at: string;
   context_tokens: number | null; archived_at: string | null; color: string | null; pinned_at: string | null;
-  working_dir: string | null; compacted_at: string | null; compact_requested: boolean | null; source: string | null;
+  working_dir: string | null; compacted_at: string | null; compact_requested: boolean | null; source: string | null; isolate: boolean | null;
 }
 const toSession = (r: SessionRow): ChatSession => ({
   id: r.id, agentId: r.agent_id, folderId: r.folder_id, title: r.title, updatedAt: r.updated_at,
   contextTokens: r.context_tokens ?? 0, archivedAt: r.archived_at ?? null, color: r.color ?? null, pinnedAt: r.pinned_at ?? null,
   workingDir: r.working_dir ?? null, compactedAt: r.compacted_at ?? null, compactRequested: r.compact_requested ?? false,
-  source: r.source ?? 'panel',
+  source: r.source ?? 'panel', isolate: r.isolate ?? false,
 });
 
 export async function listFolders(agentId: string, userId: string): Promise<ChatFolder[]> {
@@ -98,9 +99,17 @@ export async function listSessions(agentId: string, userId: string): Promise<Cha
     .select(SESSION_COLS)
     .eq('agent_id', agentId)
     .eq('user_id', userId)
+    .neq('source', 'side')
     .order('updated_at', { ascending: false });
   if (error) throw error;
   return ((data ?? []) as SessionRow[]).map(toSession);
+}
+
+export async function getSession(id: string): Promise<ChatSession | null> {
+  if (!supabase) return null;
+  const { data, error } = await supabase.from('chat_sessions').select(SESSION_COLS).eq('id', id).maybeSingle();
+  if (error) throw error;
+  return data ? toSession(data as SessionRow) : null;
 }
 
 /** Conversas recentes do usuário (todos os colaboradores) — destino do retorno de uma demanda. */
@@ -111,6 +120,7 @@ export async function listRecentSessions(userId: string, limit = 25): Promise<Ch
     .select(SESSION_COLS)
     .eq('user_id', userId)
     .is('archived_at', null)
+    .neq('source', 'side')
     .order('updated_at', { ascending: false })
     .limit(limit);
   if (error) throw error;
@@ -120,7 +130,7 @@ export async function listRecentSessions(userId: string, limit = 25): Promise<Ch
 export async function createSession(
   agentId: string,
   userId: string,
-  opts: { folderId?: string | null; title?: string; workingDir?: string | null; modelOverride?: string | null; effortOverride?: string | null } = {},
+  opts: { folderId?: string | null; title?: string; workingDir?: string | null; isolate?: boolean; modelOverride?: string | null; effortOverride?: string | null } = {},
 ): Promise<ChatSession> {
   if (!supabase) throw new Error('Supabase não configurado');
   const { data, error } = await supabase
@@ -131,6 +141,7 @@ export async function createSession(
       folder_id: opts.folderId ?? null,
       title: opts.title ?? 'Nova conversa',
       working_dir: opts.workingDir ?? null,
+      isolate: Boolean(opts.workingDir && opts.isolate),
       model_override: opts.modelOverride ?? null,
       effort_override: opts.modelOverride ? opts.effortOverride ?? null : null,
     })
@@ -138,6 +149,35 @@ export async function createSession(
     .single();
   if (error) throw error;
   return toSession(data as SessionRow);
+}
+
+/** Conversa lateral: fora das listas; a ponte parte de uma cópia da sessão da principal. */
+export async function createSideSession(parent: ChatSession, userId: string): Promise<ChatSession> {
+  if (!supabase) throw new Error('Supabase não configurado');
+  const { data: own } = await supabase.from('chat_sessions').select('model_override,effort_override').eq('id', parent.id).maybeSingle();
+  const { data, error } = await supabase
+    .from('chat_sessions')
+    .insert({
+      agent_id: parent.agentId, user_id: userId, title: `Lateral de ${parent.title}`, working_dir: parent.workingDir,
+      source: 'side', side_of: parent.id,
+      model_override: own?.model_override ?? null, effort_override: own?.effort_override ?? null,
+    })
+    .select(SESSION_COLS)
+    .single();
+  if (error) throw error;
+  return toSession(data as SessionRow);
+}
+
+export async function findSideSession(parentId: string): Promise<ChatSession | null> {
+  if (!supabase) return null;
+  const { data, error } = await supabase
+    .from('chat_sessions')
+    .select(SESSION_COLS)
+    .eq('side_of', parentId)
+    .order('created_at', { ascending: false })
+    .limit(1);
+  if (error) throw error;
+  return data?.[0] ? toSession(data[0] as SessionRow) : null;
 }
 
 export async function renameSession(id: string, title: string): Promise<void> {
@@ -188,6 +228,19 @@ export async function setSessionWorkingDir(id: string, path: string | null): Pro
   if (error) throw error;
 }
 
+export async function setSessionIsolate(id: string, isolate: boolean): Promise<void> {
+  if (!supabase) return;
+  const { error } = await supabase.from('chat_sessions').update({ isolate }).eq('id', id);
+  if (error) throw error;
+}
+
+const ISOLATE_KEY = 'thribus.isolate';
+/** Última escolha de “cópia própria” vale pra próxima conversa. Nasce ligada. */
+export const isolatePreference = {
+  get: () => { try { return localStorage.getItem(ISOLATE_KEY) !== '0'; } catch { return true; } },
+  set: (on: boolean) => { try { localStorage.setItem(ISOLATE_KEY, on ? '1' : '0'); } catch { /* sem storage, vale só agora */ } },
+};
+
 // Compactar conversa (caminho C): seta a flag; a ponte gera o resumo, insere o
 // marcador (role='system'), grava a semente e zera a sessão do claude. O
 // histórico visual fica intacto. Ver bukowiski-bridge.mjs / [[chat-blocos-ricos]].
@@ -219,6 +272,13 @@ export async function addWorkFolder(label: string, path: string): Promise<WorkFo
     .single();
   if (error) throw error;
   return { id: data.id, label: data.label, path: data.path, sort: data.sort };
+}
+
+/** Pasta fora da lista curada entra nela: a ponte só roda em pasta cadastrada. */
+export async function ensureWorkFolder(path: string): Promise<WorkFolder> {
+  const clean = path.replace(/\/+$/, '');
+  const known = (await listWorkFolders()).find((f) => f.path === clean);
+  return known ?? addWorkFolder(clean.split('/').pop() || clean, clean);
 }
 
 // ─── Navegador de pastas (via bridge) ──────────────────────────────────────

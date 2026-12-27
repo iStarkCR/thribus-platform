@@ -9,7 +9,7 @@ import { Brain, Check } from 'lucide-react';
 import { useReasoningView, setReasoningView, type ReasoningView } from '@/components/shared/ThinkingActivity';
 
 const OPTIONS: Array<{ v: ReasoningView; label: string; hint: string }> = [
-  { v: 'normal', label: 'Normal', hint: 'Só a resposta — sem passos no chat.' },
+  { v: 'normal', label: 'Normal', hint: 'Só a resposta e, enquanto roda, a lista de tarefas.' },
   { v: 'pensando', label: 'Pensando', hint: 'Mostra o passo atual; expande quando você quiser.' },
   { v: 'detalhado', label: 'Detalhado', hint: 'Todos os passos abertos, ao vivo.' },
 ];
@@ -26,7 +26,7 @@ export function ReasoningViewBadge() {
         title="Como o raciocínio do time aparece no chat"
       >
         <Brain size={12} />
-        <span>raciocínio · {current.label}</span>
+        <span className="whitespace-nowrap">raciocínio · {current.label}</span>
       </button>
       {open && (
         <>

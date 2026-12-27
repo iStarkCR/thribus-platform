@@ -83,7 +83,7 @@ export function ConfirmDialog({
   return (
     <Shell title={title} onClose={onClose}>
       <div className="p-5">
-        <p className="text-[13.5px] text-creme-mute leading-relaxed">{message}</p>
+        <p className="text-[13.5px] text-creme-mute leading-relaxed whitespace-pre-line break-words">{message}</p>
         <div className="flex justify-end gap-2 mt-5">
           <button onClick={onClose} className="px-4 py-2 rounded-xl text-[13px] font-semibold text-creme-mute hover:bg-surface-hover transition-colors">Cancelar</button>
           <button

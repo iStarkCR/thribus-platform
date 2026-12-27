@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import { NeuralSphere } from '@/components/visual/NeuralSphere';
+import { onMainHidden, onQuickPinned } from '@/lib/native';
 import { useAppStore } from '@/hooks/useAppStore';
 import { useWakeWordListener, extractWakeCommand } from '@/hooks/useWakeWordListener';
 import { useOrbConversation } from '@/hooks/useOrbConversation';
@@ -66,11 +67,20 @@ export function FloatingOrb() {
   const voiceModeActive = useAppStore((s) => s.voiceModeActive);
   const sttBusy = useAppStore((s) => s.sttBusy);
   const { pathname } = useLocation();
+  const [quickVoice, setQuickVoice] = useState(false); // voz ligada na janela rápida do Mac: esta não pode escutar junto
 
   const [chatOpen, setChatOpen] = useState(false);
   // Só liga o realtime do orbe quando o chat de texto está aberto (o modo voz o
   // hook liga sozinho). Ocioso, o orbe não mantém canal Supabase.
   const conv = useOrbConversation(chatOpen);
+  const { stopVoice } = conv;
+  useEffect(() => onQuickPinned((pinned) => {
+    setQuickVoice(pinned);
+    // Com outra janela gravando, o WebKit deixa mudo o microfone desta.
+    if (pinned) stopVoice({ keepTask: true });
+  }), [stopVoice]);
+  // Fechar a principal só esconde: sem isto o microfone seguiria gravando sem nada na tela.
+  useEffect(() => onMainHidden(() => stopVoice({ keepTask: true })), [stopVoice]);
 
   const [pos, setPos] = useState<Pos>(loadPos);
   const [dragging, setDragging] = useState(false);
@@ -100,7 +110,7 @@ export function FloatingOrb() {
   }, []);
 
   useWakeWordListener({
-    enabled: orbEnabled && wakeWordEnabled && !conv.voiceActive && !chatOpen && !voiceModeActive && !sttBusy,
+    enabled: orbEnabled && wakeWordEnabled && !conv.voiceActive && !chatOpen && !voiceModeActive && !sttBusy && !quickVoice,
     onWake,
     onError: (err) => {
       if (err === 'mic-denied') useAppStore.getState().addToast('Palavra de ativação sem microfone: libere o mic pro site nas permissões do navegador.', 'red');

@@ -3,5 +3,15 @@
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
   "framework": "vite",
+  "headers": [
+    {
+      "source": "/artifact-frame.html",
+      "headers": [{ "key": "Content-Security-Policy", "value": "sandbox allow-scripts allow-forms" }]
+    },
+    {
+      "source": "/((?!artifact-frame\\.html).*)",
+      "headers": [{ "key": "Content-Security-Policy", "value": "frame-src 'self'" }]
+    }
+  ],
   "rewrites": [{ "source": "/(.*)", "destination": "/index.html" }]
 }

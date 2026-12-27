@@ -13,11 +13,12 @@ export type ChatStatus = 'pending' | 'processing' | 'done' | 'error' | 'cancelle
 export type ChatChannel = 'thribus' | 'telegram' | 'talki';
 
 export interface Attachment {
-  path: string;   // caminho no bucket chat-attachments
+  path: string;   // caminho no bucket chat-attachments (ou `local:…`, só uma chave, quando há `local`)
   name: string;
   mime: string;
   size: number;
   previewUrl?: string; // object URL local (miniatura instantânea no composer, antes do upload terminar)
+  local?: string; // caminho no Mac: o arquivo não subiu, a ponte lê direto dele
 }
 
 export interface ChatMessage {
@@ -42,7 +43,7 @@ export interface ChatMessage {
 
 /** Metadados de mensagens especiais (callback de demanda, pedido mandado pro quadro…). */
 export interface ChatMessageMeta {
-  type?: 'demand_callback' | 'sent_to_demands';
+  type?: 'demand_callback' | 'sent_to_demands' | 'files_restored' | 'pr_fix' | 'pr_update';
   demand_id?: string;
   status?: 'done' | 'error';
   title?: string;
@@ -56,6 +57,17 @@ export interface ChatMessageMeta {
   to_team?: 'requested' | 'unavailable' | 'moved';
   /** Sessão do claude que foi junto com a demanda (o chat segue numa cópia). */
   moved_session?: string;
+  /** Modo plano: no pedido, a ponte trava a edição; na resposta, o painel oferece executar. */
+  plan?: boolean;
+  /** Foto da pasta: antes desta mensagem ou, no aviso de retorno, antes de voltar. */
+  point?: string;
+  /** O que a resposta mudou nos arquivos. */
+  changes?: { from: string; to: string; files: number; add: number; del: number };
+  /** PR que gerou o pedido de correção ou o aviso. */
+  number?: number;
+  url?: string;
+  /** O que o usuário provavelmente vai querer dizer depois desta resposta. */
+  suggestion?: string;
   /** O plano do modelo escolhido estava sem limite e o outro motor respondeu. */
   swap?: EngineSwap;
 }
@@ -194,6 +206,7 @@ export async function sendMessage(
   content: string,
   attachments?: Attachment[],
   isVoice = false,
+  meta: ChatMessageMeta | null = null,
 ): Promise<ChatMessage> {
   if (!supabase) throw new Error('Supabase não configurado');
   const { data, error } = await supabase
@@ -202,6 +215,7 @@ export async function sendMessage(
       session_id: sessionId, agent_id: agentId, user_id: userId, role: 'user',
       content, status: 'pending', channel: 'thribus', is_voice: isVoice,
       attachments: attachments && attachments.length ? attachments : null,
+      ...(meta ? { meta } : {}),
     })
     .select('*')
     .single();

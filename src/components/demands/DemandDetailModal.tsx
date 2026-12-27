@@ -178,7 +178,7 @@ export function DemandDetailModal({
               )}
               {demand.status === 'todo' && demand.error && <div className="flex items-center gap-1.5 text-[12px] text-semantic-amber"><Timer size={12} className="shrink-0" /> {demand.error}</div>}
               {!editing && demand.result && <Bubble who={name} side="agent"><Markdown text={demand.result} onAction={send} /></Bubble>}
-              <MessageSteps refId={demand.id} className="-mt-1 ml-9" live={working} startedAt={demand.startedAt} durationMs={demand.durationMs || null} />
+              <MessageSteps refId={demand.id} className="-mt-1 ml-9" live={working || hasPending} startedAt={demand.startedAt} durationMs={demand.durationMs || null} />
               {!editing && messages.map((m) =>
                 m.status === 'error' ? (
                   <Bubble key={m.id} who={name} side="agent"><span className="text-semantic-red flex items-start gap-1.5"><AlertTriangle size={12} className="mt-0.5 shrink-0" /> {m.error || 'Falhou ao responder'}</span></Bubble>

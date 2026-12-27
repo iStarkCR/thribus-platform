@@ -178,12 +178,16 @@ export class VoiceController {
   async start(): Promise<void> {
     this.cancelled = false;
     try {
-      this.stream = await navigator.mediaDevices.getUserMedia({
+      const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
+      // `stop` veio enquanto o sistema pedia permissão: ninguém mais desligaria este microfone.
+      if (this.cancelled) { stream.getTracks().forEach((t) => t.stop()); return; }
+      this.stream = stream;
       const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.audioCtx = new Ctx();
       if (this.audioCtx.state === 'suspended') { try { await this.audioCtx.resume(); } catch { /* noop */ } }
+      if (this.cancelled) return;
       const source = this.audioCtx.createMediaStreamSource(this.stream);
       this.analyser = this.audioCtx.createAnalyser();
       this.analyser.fftSize = 1024;
@@ -209,10 +213,16 @@ export class VoiceController {
       this._setState('listening');
       this._monitorVAD();
     } catch (e) {
-      this.o.onError?.(e as Error);
+      const { name } = e as Error;
+      this.o.onError?.(name === 'NotAllowedError' ? new Error('O microfone está bloqueado. Libere nas permissões do Mac ou do navegador.')
+        : name === 'NotFoundError' ? new Error('Nenhum microfone encontrado.')
+        : e as Error);
       this.stop();
     }
   }
+
+  /** Falso quando o microfone foi negado: `start` avisa por onError e não lança. */
+  get active(): boolean { return this.stream !== null; }
 
   stop(): void {
     this.cancelled = true;

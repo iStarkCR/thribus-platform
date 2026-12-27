@@ -5,13 +5,19 @@
  * + "Abrir pasta…" pra adicionar um caminho avulso. null = default do colaborador.
  */
 import { useEffect, useState } from 'react';
-import { Folder, ChevronDown, Check, Plus } from 'lucide-react';
-import { listWorkFolders, addWorkFolder, type WorkFolder } from '@/services/chatSessions';
+import { Folder, ChevronDown, Check, GitBranch, Plus } from 'lucide-react';
+import { ensureWorkFolder, listWorkFolders, type WorkFolder } from '@/services/chatSessions';
+import { useAppStore } from '@/hooks/useAppStore';
 import { FolderBrowserModal } from '@/components/cortex/FolderBrowserModal';
 
 const baseName = (p: string) => p.replace(/\/+$/, '').split('/').pop() || p;
 
-export function WorkFolderBar({ workingDir, onChange }: { workingDir: string | null; onChange: (path: string | null) => void }) {
+export function WorkFolderBar({ workingDir, onChange, isolate, onIsolate, started }: {
+  workingDir: string | null; onChange: (path: string | null) => void;
+  isolate: boolean; onIsolate: (on: boolean) => void;
+  /** Já tem mensagem: a cópia não pode mais ser desligada, o trabalho está nela. */
+  started: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const [browsing, setBrowsing] = useState(false);
   const [folders, setFolders] = useState<WorkFolder[]>([]);
@@ -23,13 +29,13 @@ export function WorkFolderBar({ workingDir, onChange }: { workingDir: string | n
 
   // Pasta escolhida no navegador → garante na allowlist (cortex_work_folders) e aplica.
   const pickFolder = async (path: string) => {
-    const clean = path.replace(/\/+$/, '');
     try {
-      const existing = folders.find((f) => f.path === clean);
-      const wf = existing ?? await addWorkFolder(baseName(clean), clean);
-      setFolders((prev) => (existing ? prev : [...prev, wf]));
+      const wf = await ensureWorkFolder(path);
+      setFolders((prev) => (prev.some((f) => f.id === wf.id) ? prev : [...prev, wf]));
       onChange(wf.path);
-    } catch { /* RLS/duplicado — silencioso */ }
+    } catch (e) {
+      useAppStore.getState().addToast('Não consegui usar esta pasta: ' + (e as Error).message, 'red');
+    }
   };
 
   return (
@@ -41,6 +47,7 @@ export function WorkFolderBar({ workingDir, onChange }: { workingDir: string | n
       >
         <Folder size={13} className={current ? 'text-brand-bright' : 'text-creme-faint'} />
         <span className={`font-semibold ${current ? 'text-creme-dim' : 'text-creme-faint'}`}>{current ?? 'Pasta'}</span>
+        {current && isolate && <GitBranch size={12} className="text-brand-bright" aria-label="cópia só desta conversa" />}
         <ChevronDown size={12} className="text-creme-faint" />
       </button>
 
@@ -75,6 +82,23 @@ export function WorkFolderBar({ workingDir, onChange }: { workingDir: string | n
                 );
               })}
             </div>
+            {workingDir && (
+              <button
+                role="switch"
+                aria-checked={isolate}
+                disabled={isolate && started}
+                onClick={() => onIsolate(!isolate)}
+                className="mt-1 w-full border-t border-default px-2 pt-2 pb-1.5 flex items-start gap-2 text-left disabled:cursor-default"
+              >
+                <span className={`mt-0.5 w-4 h-4 shrink-0 rounded border flex items-center justify-center ${isolate ? 'border-brand bg-brand text-white' : 'border-default'}`}>{isolate && <Check size={11} strokeWidth={3} />}</span>
+                <span className="min-w-0">
+                  <span className="block text-[12.5px] font-semibold text-creme">Cópia só desta conversa</span>
+                  <span className="block text-[11.5px] leading-snug text-creme-faint">{isolate && started
+                    ? 'O trabalho desta conversa está na cópia. Ele chega ao projeto por PR.'
+                    : 'Se a pasta for um repositório git, trabalha numa branch própria a partir da principal. A sua pasta não muda.'}</span>
+                </span>
+              </button>
+            )}
             <div className="mt-1 pt-1.5 border-t border-default">
               <button onClick={() => { setOpen(false); setBrowsing(true); }} className="w-full text-left px-2 py-1.5 rounded-lg flex items-center gap-2 text-creme-mute hover:bg-surface-hover hover:text-creme transition-colors">
                 <Plus size={13} className="text-brand-bright" />
