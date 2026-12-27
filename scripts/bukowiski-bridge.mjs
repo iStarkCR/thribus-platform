@@ -130,8 +130,10 @@ function freefallMcpConfig(agentId, userId) {
 const GPT_OWNER_IDS = new Set(
   (process.env.BRIDGE_GPT_OWNER_IDS || process.env.BRIDGE_FREEFALL_OWNER_IDS || '').split(',').map((s) => s.trim()).filter(Boolean),
 );
-// Colaborador sem pasta escolhida: o Claude usa o cwd da ponte; o GPT edita a pasta em
-// que roda, então ganha uma neutra (nunca o código da própria ponte).
+// Pasta única dos arquivos gerados em conversa/demanda sem projeto escolhido: Claude e GPT
+// salvam e procuram no mesmo lugar. O GPT só escreve dentro do cwd, então roda nela.
+const FILES_DIR = process.env.BRIDGE_FILES_DIR || join(BUKOWISKI_CWD, 'output');
+// Tarefa do GPT que não gera arquivo (ajuda ao Claude, resumo): pasta neutra e vazia.
 const GPT_DEFAULT_CWD = join(homedir(), '.thribus/gpt-workspace');
 // Plano sem limite → o outro motor responde a mensagem (engine-swap.mjs).
 const ENGINE_SWAP = process.env.BRIDGE_ENGINE_SWAP !== '0';
@@ -689,6 +691,10 @@ const GUARD =
   '"project":"opcional"}]. A ponte cria cada uma na fila de demandas e o colaborador certo executa; o ' +
   'resultado de cada uma VOLTA AUTOMATICAMENTE nesta conversa quando terminar (e entra no seu contexto no ' +
   'turno seguinte). Confirme em 1 frase o que despachou. NÃO use isso pra tarefa que você mesmo já resolveu na conversa.\n\n' +
+  `ARQUIVOS: tudo que você gerar pro Charles (relatório, planilha, documento, HTML) vai em ${FILES_DIR}, ` +
+  'com nome que diga o assunto, e numa subpasta quando for mais de um arquivo. É a mesma pasta pro Claude e pro ' +
+  'GPT: se ele citar um arquivo feito pelo outro, procure ali. Exceções: seu diretório atual é um projeto (salve ' +
+  'nele) ou o Charles disse outro lugar. Nunca deixe a entrega em /tmp nem na pasta da ponte.\n\n' +
   'EFICIÊNCIA DE CONTEXTO (importante): a sessão é mantida entre turnos e TUDO que você lê fica na memória e ' +
   'pesa nos próximos turnos. Ao consultar banco/IXC/arquivos: NUNCA traga tabela inteira nem dump gigante pro ' +
   'contexto. Use queries com LIMIT e filtros, SELECT só das colunas necessárias, e prefira AGREGAR/CONTAR a ' +
@@ -1539,8 +1545,8 @@ async function processMessageInner(msg, startedAt, carry = null) {
   let cwd = await cwdForSession(msg.agent_id, sess?.working_dir);
   const lockDir = cwd && cwd === sess?.working_dir ? cwd : undefined;
   if (gpt && !cwd) {
-    mkdirSync(GPT_DEFAULT_CWD, { recursive: true });
-    cwd = GPT_DEFAULT_CWD;
+    mkdirSync(FILES_DIR, { recursive: true });
+    cwd = FILES_DIR;
   }
 
   const images = carry?.images ?? []; // geradas nesta mensagem, por qualquer um dos dois
@@ -2445,11 +2451,11 @@ async function runDemandEngine(d, prompt, opts) {
   const relay = !gpt && demandGptOk(d) && !codexUnavailable()
     ? await openRelay({ ...dest, agentId: d.agent_id, kind: 'demand', dir: opts.lockDir, onEvent: opts.onEvent, onImage: (i) => images.push(i) })
     : null;
-  if (gpt) mkdirSync(GPT_DEFAULT_CWD, { recursive: true });
+  if (gpt) mkdirSync(FILES_DIR, { recursive: true });
   try {
     const r = await runEngine(gpt ? 'gpt' : 'claude', prompt, {
       ...opts,
-      cwd: opts.cwd || (gpt ? GPT_DEFAULT_CWD : undefined),
+      cwd: opts.cwd || (gpt ? FILES_DIR : undefined),
       mcpConfig: [opts.mcpConfig, relay?.mcpConfig].filter(Boolean),
       gptHelp: Boolean(relay),
       onImage: (src) => saving.push(imageStore.save(src, dest).then((i) => images.push(i))),
