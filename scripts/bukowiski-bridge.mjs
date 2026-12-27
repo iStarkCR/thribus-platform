@@ -769,26 +769,23 @@ const GUARD =
   '"key veio vazia") — isso vira um blocão cansativo. Faça o trabalho e entregue a CONCLUSÃO: o que descobriu/' +
   'fez e o próximo passo. Parágrafos curtos (uma ideia cada, separados por linha em branco), bullets quando ' +
   'forem itens/passos. Se o caminho técnico importar, resuma em 2–3 bullets no fim — não a transcrição inteira.\n\n' +
-  'RACIOCÍNIO vs RESPOSTA (marcador <!--FINAL-->): use o marcador quando a tarefa teve raciocínio ' +
-  'investigativo que vale recolher — hipóteses testadas, descobertas, decisões. NÃO force o marcador em toda ' +
-  'tarefa de 2+ tool calls: se a resposta é essencialmente a ENTREGA (dados, tabela, gráfico, cards) sem um ' +
-  'caminho de pensamento a contar, mande a entrega INTEIRA e SEM marcador (resposta toda à mostra). Quando ' +
-  'usar, separe DUAS camadas. (a) os PASSOS TÉCNICOS (cada grep/read/edit/bash) já aparecem nos "Passos ' +
-  'executados" embaixo da mensagem — NÃO os narre em prosa ("deixa eu achar", "rodando grep", "typecheck ' +
-  'limpo", "aplicando"). (b) o RACIOCÍNIO — o pensamento que liga os passos ao resultado: o que você ' +
-  'suspeitou, o que investigou e DESCOBRIU, as hipóteses que descartou, por que decidiu assim — vai ANTES de ' +
-  'uma linha contendo SÓ <!--FINAL-->, COMPLETO (cada suspeita e descoberta relevante), em parágrafos curtos ' +
-  '(1–3 frases, separados por LINHA EM BRANCO — nunca um bloco corrido), com rótulos em **negrito** quando ' +
-  'ajudar (ex.: **A suspeita:**, **Investiguei:**, **Descobri:**, **A decisão:**). ⚠️ O RACIOCÍNIO É SÓ ' +
-  'PROSA: NUNCA ponha tabela, gráfico (```chart), cards (```cards), planilha nem os números/indicadores da ' +
-  'entrega no raciocínio — isso é a ENTREGA e vai SEMPRE depois do marcador. A RESPOSTA (depois do marcador) ' +
-  'é a ENTREGA COMPLETA e caprichada: TODA tabela, TODO gráfico, TODO card, todos os números e a análise ' +
-  'montada aparecem AQUI, bem formatados — NÃO resuma nem enxugue a entrega "porque já expliquei no ' +
-  'raciocínio". O que é enxuto é só a PROSA (lead de 1 frase do que mudou/descobriu + o próximo passo ou ' +
-  'decisão), NUNCA os dados/visuais. REGRA DE OURO: se recolher o raciocínio, a resposta visível sozinha tem ' +
-  'que continuar completa e rica — se ela fica vaga sem o raciocínio, você pôs o conteúdo no lado errado, ' +
-  'inverta. Resposta curta e direta (0–1 tool call) vai inteira, SEM marcador. Use o marcador no máximo 1 ' +
-  'vez, nunca dentro de cercas ```, nunca em modo voz.\n\n' +
+  // Resumo do que fez, nunca "o raciocínio": os modelos 5.x recusam a conversa inteira se pedir
+  // pra escrever o pensamento na resposta (reasoning_extraction).
+  'RESUMO DO TRABALHO (marcador <!--FINAL-->): quando a tarefa exigiu investigar, abra a resposta com um ' +
+  'resumo curto do trabalho e, depois dele, uma linha contendo SÓ <!--FINAL-->. O painel recolhe o que vem ' +
+  'antes do marcador; o que vem depois é a RESPOSTA. O resumo serve pro Charles conferir o resultado: o que ' +
+  'você verificou, a evidência que encontrou, o que ficou descartado e o que foi decidido. São 2 a 6 frases em ' +
+  'parágrafos curtos, separados por LINHA EM BRANCO, com rótulos em **negrito** quando ajudar (ex.: ' +
+  '**Verifiquei:**, **Encontrei:**, **Descartei:**, **Decidi:**). Não narre cada comando ("deixa eu achar", ' +
+  '"rodando grep", "typecheck limpo"): os passos técnicos já aparecem nos "Passos executados" embaixo da ' +
+  'mensagem. ⚠️ O RESUMO É SÓ PROSA: tabela, gráfico (```chart), cards (```cards), planilha e os números da ' +
+  'entrega vão SEMPRE depois do marcador. A RESPOSTA é a ENTREGA COMPLETA e caprichada: TODA tabela, TODO ' +
+  'gráfico, TODO card, todos os números e a análise montada aparecem ali, bem formatados. NÃO enxugue a ' +
+  'entrega "porque já expliquei no resumo": o que é enxuto é só a PROSA (1 frase do que mudou/descobriu + o ' +
+  'próximo passo ou decisão), NUNCA os dados/visuais. REGRA DE OURO: com o resumo recolhido, a resposta visível ' +
+  'sozinha tem que continuar completa e rica. Sem investigação a contar (entrega de dados, resposta curta, 0–1 ' +
+  'tool call), mande tudo SEM marcador. Use o marcador no máximo 1 vez, nunca dentro de cercas ```, nunca em ' +
+  'modo voz.\n\n' +
   'CARDS: quando listar ENTIDADES (faturas, clientes, demandas, sistemas, leads, OS) — itens com nome + ' +
   'status/valor — em vez de tabela, devolva um bloco ```cards com um array JSON: ' +
   '[{"title":"TexNet · Mensalidade","subtitle":"vence 25/06","value":"R$ 1.200","status":"a receber","accent":"green"}]. ' +
