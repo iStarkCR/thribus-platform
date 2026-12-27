@@ -51,7 +51,7 @@ export function codexEnv(base = process.env) {
   return env;
 }
 
-export function permissionConfig(readPaths = [], readOnly = false) {
+export function permissionConfig(readPaths = [], readOnly = false, skills = []) {
   const filesystem = {
     ':minimal': 'read',
     '/opt/homebrew': 'read',
@@ -73,6 +73,7 @@ export function permissionConfig(readPaths = [], readOnly = false) {
     default_permissions: 'thribus',
     permissions: { thribus: { filesystem, network: { enabled: false } } },
     project_doc_fallback_filenames: ['CLAUDE.md'],
+    skills: { config: skills }, // liga/desliga por skill só nesta execução
   };
 }
 
@@ -283,7 +284,7 @@ function openServer({ cwd, onNotify, onActivity }) {
 
 /**
  * Roda um turno. opts: { model, effort, cwd, resumeSessionId, instructions, images,
- * readPaths, readOnly, timeoutMs, idleMs, onText, onEvent, onImage, onSession, onSpawn, kill }.
+ * readPaths, readOnly, skillsConfig, toolsConfig, timeoutMs, idleMs, onText, onEvent, onImage, onSession, onSpawn, kill }.
  */
 export async function runCodex(prompt, opts = {}) {
   const why = codexUnavailable();
@@ -333,7 +334,10 @@ export async function runCodex(prompt, opts = {}) {
       approvalPolicy: 'never',
       developerInstructions: opts.instructions,
       // A imagem gerada nasce no CODEX_HOME; sem leitura ali o GPT não a copia pra pasta.
-      config: permissionConfig([join(codexHome(), 'generated_images'), ...(opts.readPaths || [])], opts.readOnly),
+      // As skills também moram lá: a cópia limpa das do Mac (gpt-skills.mjs) e as do próprio GPT.
+      config: { ...permissionConfig([
+        ...['generated_images', 'skills', 'plugins/cache'].map((d) => join(codexHome(), d)), ...(opts.readPaths || []),
+      ], opts.readOnly, opts.skillsConfig), ...opts.toolsConfig },
     };
     // Na retomada o uso acumulado da thread chega ANTES da resposta do resume.
     if (opts.resumeSessionId) threadId = opts.resumeSessionId;

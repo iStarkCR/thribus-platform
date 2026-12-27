@@ -245,7 +245,8 @@ export interface Tool {
   description: string;
   endpoint: string;
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
-  scope: string;        // client name or "global"
+  scope: string;        // client name or "global" — o worker entrega a ferramenta por ele
+  category?: string;
   active: boolean;
   parameters?: ToolParameter[];
   authType?: ToolAuthType;

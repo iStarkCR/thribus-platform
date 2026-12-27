@@ -140,6 +140,7 @@ interface ToolRow {
   endpoint: string;
   method: Tool['method'];
   scope: string;
+  category?: string | null;
   active: boolean;
   auth_type: Tool['authType'] | null;
   auth_credentials: ToolAuthCredentialsDb | null;
@@ -185,6 +186,7 @@ function rowToTool(r: ToolRow): Tool {
     endpoint: r.endpoint,
     method: r.method,
     scope: r.scope,
+    category: r.category ?? undefined,
     active: r.active,
     authType: r.auth_type ?? undefined,
     authCredentials: authCredsDbToApp(r.auth_credentials),
@@ -602,6 +604,7 @@ export const toolsApi = {
         endpoint: payload.endpoint,
         method: payload.method,
         scope: payload.scope,
+        category: payload.category ?? null,
         active: payload.active,
         auth_type: payload.authType ?? null,
         auth_credentials: authCredsAppToDb(payload.authCredentials),
@@ -629,6 +632,7 @@ export const toolsApi = {
     if (payload.endpoint !== undefined) update.endpoint = payload.endpoint;
     if (payload.method !== undefined) update.method = payload.method;
     if (payload.scope !== undefined) update.scope = payload.scope;
+    if (payload.category !== undefined) update.category = payload.category || null;
     if (payload.active !== undefined) update.active = payload.active;
     if (payload.authType !== undefined) update.auth_type = payload.authType ?? null;
     if (payload.authCredentials !== undefined) {

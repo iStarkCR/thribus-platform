@@ -21,7 +21,7 @@ LABEL="com.thribus.bukowiski-bridge"
 # A ponte importa os módulos de memória por caminho relativo — os três sobem juntos
 # (antes só a ponte era copiada e o memory.mjs de produção divergia do repo).
 # Idem o motor GPT (codex-engine) e a trava por pasta (key-lock).
-FILES=(bukowiski-bridge.mjs memory.mjs cortex-memory.mjs compaction.mjs codex-engine.mjs key-lock.mjs engine-swap.mjs steering.mjs to-team.mjs chat-images.mjs gpt-relay.mjs prospect-search.mjs)
+FILES=(bukowiski-bridge.mjs memory.mjs cortex-memory.mjs compaction.mjs codex-engine.mjs key-lock.mjs engine-swap.mjs steering.mjs to-team.mjs chat-images.mjs gpt-relay.mjs prospect-search.mjs skills-catalog.mjs skills-sync.mjs gpt-skills.mjs tools-catalog.mjs tools-sync.mjs)
 
 echo "🔎 Validando sintaxe do repo…"
 for f in "${FILES[@]}"; do
@@ -51,6 +51,11 @@ code=$(curl -s -o /dev/null -w '%{http_code}' "$SUPA_URL/rest/v1/chat_sessions?s
 # Captação: a ponte consulta prospect_searches a cada 3s.
 code=$(curl -s -o /dev/null -w '%{http_code}' "$SUPA_URL/rest/v1/prospect_searches?select=id&limit=1" -H "apikey: $SUPA_KEY" -H "Authorization: Bearer $SUPA_KEY")
 [ "$code" = "200" ] || { echo "❌ sem a tabela prospect_searches (HTTP $code). Aplique supabase/migrations/20261223_prospects.sql antes. Produção intacta."; exit 1; }
+# Skills: sem as colunas do catálogo a ponte não sabe quem pode usar cada uma e a conversa falha.
+code=$(curl -s -o /dev/null -w '%{http_code}' "$SUPA_URL/rest/v1/cortex_skills?select=access_restricted,file_hash,engines&limit=1" -H "apikey: $SUPA_KEY" -H "Authorization: Bearer $SUPA_KEY")
+[ "$code" = "200" ] || { echo "❌ cortex_skills sem o catálogo (HTTP $code). Aplique supabase/migrations/20261226_cortex_skills_catalog.sql antes. Produção intacta."; exit 1; }
+code=$(curl -s -o /dev/null -w '%{http_code}' "$SUPA_URL/rest/v1/cortex_tools?select=access_restricted&limit=1" -H "apikey: $SUPA_KEY" -H "Authorization: Bearer $SUPA_KEY")
+[ "$code" = "200" ] || { echo "❌ sem a tabela cortex_tools (HTTP $code). Aplique supabase/migrations/20261226_cortex_tools_catalog.sql antes. Produção intacta."; exit 1; }
 echo "✅ schema ok"
 [ -f "${BRIDGE_CODEX_HOME:-$HOME/.thribus/codex}/auth.json" ] || echo "⚠️  GPT sem login na ponte — o chat do Claude segue normal; o GPT avisa até o login ser feito."
 

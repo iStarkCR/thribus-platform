@@ -315,16 +315,14 @@ export function CortexBrainPage() {
       </section>
 
       {/* ── Skills ───────────────────────────────────────────────────────── */}
-      <a href="#/cortex-skills" className="block rounded-xl border border-default bg-surface-1 p-5 hover:border-hover transition-colors">
+      <a href="#/skills?tab=bukowiski" className="block rounded-xl border border-default bg-surface-1 p-5 hover:border-hover transition-colors">
         <div className="flex items-center gap-2">
           <Sparkles size={16} className="text-brand-bright" />
-          <h2 className="text-[15px] font-bold text-creme">Skills do Claude</h2>
+          <h2 className="text-[15px] font-bold text-creme">Skills do Bukowiski e do Claude</h2>
           <span className="ml-auto text-[12px] text-brand-bright">abrir →</span>
         </div>
         <p className="mt-2 text-[12.5px] text-creme-mute leading-snug max-w-2xl">
-          Cadastre skills pelo painel e ligue "alimentar o Claude": a ponte instala em{' '}
-          <span className="font-mono">~/.claude/skills</span> e o Bukowiski passa a usar. Suas skills reais já
-          aparecem lá (espelho).
+          Edite, revise, ligue ou desligue cada skill do Mac e escolha quais colaboradores podem usar.
         </p>
       </a>
     </div>

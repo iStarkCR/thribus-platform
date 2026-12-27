@@ -47,7 +47,7 @@ import {
   extractRememberBlocks,
 } from './cortex-memory.mjs';
 import { contextSize, overLimit, sessionLimit, shouldCompact, summaryCutoff } from './compaction.mjs';
-import { runCodex, readCodexLimits, codexUnavailable, isGptModel } from './codex-engine.mjs';
+import { runCodex, readCodexLimits, codexHome, codexUnavailable, isGptModel } from './codex-engine.mjs';
 import { makeKeyLock } from './key-lock.mjs';
 import { endsAnswer, makeSteering, userLine } from './steering.mjs';
 import { canMove, demandText, resumeNote, runningNote } from './to-team.mjs';
@@ -58,9 +58,11 @@ import {
 import { imageLines, localizeImages, makeImageStore, withImages } from './chat-images.mjs';
 import { GPT_TOOL, makeGptRelay } from './gpt-relay.mjs';
 import { runQueuedSearch } from './prospect-search.mjs';
+import { makeSkillSync } from './skills-sync.mjs';
+import { makeToolSync } from './tools-sync.mjs';
 import { spawn, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFileSync, mkdirSync, writeFileSync, readdirSync, existsSync, rmSync } from 'node:fs';
+import { readFileSync, mkdirSync, writeFileSync, readdirSync, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -704,8 +706,9 @@ const GUARD =
 // Complemento do GUARD quando quem responde é o GPT (acesso menor que o do Claude).
 const GPT_NOTE =
   '\n\nAMBIENTE (GPT) — vale acima do que foi dito antes sobre acesso e skills: nesta conversa você roda no ' +
-  'GPT e alcança só a pasta de trabalho (ler e editar) e as ferramentas locais. Sem rede no shell, skills, ' +
-  'banco, VPS ou outros projetos. O Claude trabalha na mesma pasta: não desfaça mudanças que você não fez. ' +
+  'GPT e alcança só a pasta de trabalho (ler e editar), as ferramentas locais e as skills da sua lista (só leitura). ' +
+  'Sem rede no shell, credenciais, banco, VPS ou outros projetos: o passo da skill que ' +
+  'precisar disso vai pro Claude, como abaixo. [segredo:…] é um valor que você não recebe. O Claude trabalha na mesma pasta: não desfaça mudanças que você não fez. ' +
   'Se o pedido depender do que você não alcança, faça a parte possível e escreva o que falta num bloco ```claude ' +
   '(cerca numa linha sozinha, um pedido completo dentro): vira um botão que passa pro Claude, e só roda se o ' +
   'Charles clicar. O que vai nesse bloco não leva ```confirm: seu ```confirm só serve pro que VOCÊ consegue executar. NUNCA invente resultado de sistema que você não consultou. Imagem: gere com a sua ferramenta ' +
@@ -952,6 +955,13 @@ function runClaude(prompt, opts = {}) {
       '--model', model,
       '--permission-mode', 'bypassPermissions',
     ];
+    // Skill e ferramenta que este colaborador não pode usar somem pra ele, só nesta execução.
+    const { hiddenSkills = [], deniedTools = [] } = opts.limits ?? {};
+    if (hiddenSkills.length || deniedTools.length) {
+      args.push('--settings', JSON.stringify({
+        skillOverrides: Object.fromEntries(hiddenSkills.map((n) => [n, 'off'])), permissions: { deny: deniedTools },
+      }));
+    }
     if (opts.effort && effortApplies(model)) args.push('--effort', cliEffort(opts.effort));
     if (opts.maxBudgetUsd && Number(opts.maxBudgetUsd) > 0) {
       args.push('--max-budget-usd', String(opts.maxBudgetUsd));
@@ -1035,6 +1045,7 @@ function runClaude(prompt, opts = {}) {
       try { evt = JSON.parse(s); } catch { return; }
       // id da sessão do claude sai no 1º evento (init): avisa JÁ — se a ponte cair
       // no meio, a re-execução retoma ESTA sessão (com o que já foi feito).
+      if (evt.type === 'system' && evt.subtype === 'init') { skills.seen(evt.skills); tools.seen(evt.tools); }
       if (!sessionAnnounced && evt.session_id && opts.onSession) {
         sessionAnnounced = true;
         try { opts.onSession(evt.session_id); } catch { /* noop */ }
@@ -1143,15 +1154,26 @@ function whenFree(key, mode, waiting, opts, fn) {
 // com Claude; GPT entra sozinho, pra um não sobrescrever o que o outro está editando.
 function runEngine(engine, prompt, opts) {
   if (engine !== 'gpt') {
-    return whenFree(opts.lockDir, 'shared', `o GPT está usando ${opts.lockDir}`, opts, () => runClaude(prompt, opts));
+    return whenFree(opts.lockDir, 'shared', `o GPT está usando ${opts.lockDir}`, opts, async () =>
+      runClaude(prompt, { ...opts, limits: await limitsFor(opts.agentId) }));
   }
   return whenFree(opts.lockDir, 'exclusive', `o Claude está usando ${opts.lockDir}`, opts, () =>
     runGpt(prompt, { ...opts, instructions: GUARD + GPT_NOTE }));
 }
 function runGpt(prompt, opts) {
-  return whenFree(GPT_KEY, 'exclusive', 'o GPT está ocupado', opts, () =>
-    runCodex(prompt, {
+  return whenFree(GPT_KEY, 'exclusive', 'o GPT está ocupado', opts, async () => {
+    const { config, files } = await skills.gptFor(opts.agentId);
+    const toolsConfig = await tools.gptFor(opts.agentId);
+    if (opts.isCancelled?.()) throw new Error('cancelado');
+    const used = new Set();
+    return runCodex(prompt, {
       ...opts,
+      skillsConfig: config,
+      toolsConfig,
+      onEvent: (e) => {
+        if (e.kind === 'tool') for (const [file, slug] of files) if (!used.has(slug) && e.input?.includes(file)) { used.add(slug); skills.usedInGpt(slug); }
+        opts.onEvent?.(e);
+      },
       timeoutMs: opts.timeoutMs || TIMEOUT_MS,
       idleMs: opts.idleMs || IDLE_TIMEOUT_MS,
       readPaths: [ATTACH_DIR],
@@ -1167,7 +1189,8 @@ function runGpt(prompt, opts) {
         await saveGptLimits().catch(() => {}); // o erro não traz o horário de renovação; a leitura traz
       }
       throw e;
-    }).finally(() => { gptLimitsAt = 0; }));
+    }).finally(() => { gptLimitsAt = 0; });
+  });
 }
 
 // Claude pedindo ajuda ao GPT no meio do turno. Não pega o lock da pasta: quem pede já o tem
@@ -1192,7 +1215,7 @@ const gptRelay = makeGptRelay({
     mkdirSync(GPT_DEFAULT_CWD, { recursive: true });
     try {
       const r = await runGpt(task, {
-        model: GPT_HELP_MODEL, effort: 'medium', instructions: GPT_HELPER, readOnly: true, cwd: ctx.dir || GPT_DEFAULT_CWD,
+        model: GPT_HELP_MODEL, effort: 'medium', instructions: GPT_HELPER, readOnly: true, agentId: ctx.agentId, cwd: ctx.dir || GPT_DEFAULT_CWD,
         images: images.filter((f) => /\.(png|jpe?g|webp|gif)$/i.test(f) && existsSync(f)),
         onEvent: (e) => ctx.onEvent({ ...e, toolUseId: `${call}:${e.toolUseId}`, fromBridge: true }),
         onImage: (src) => saving.push(imageStore.save(src, ctx)),
@@ -1556,7 +1579,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
     ? await openRelay({ ...imageDest, agentId: msg.agent_id, kind: 'chat', dir: lockDir, onEvent, onImage: (i) => images.push(i) })
     : null;
   const opts = {
-    model: runModel, effort: runEffort, ...voice, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent, cwd, lockDir,
+    model: runModel, effort: runEffort, ...voice, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent, cwd, lockDir, agentId: msg.agent_id,
     mcpConfig: [freefallMcpConfig(msg.agent_id, msg.user_id), relay?.mcpConfig].filter(Boolean),
     gptHelp: Boolean(relay),
     onImage: (src) => saving.push(imageStore.save(src, imageDest).then((i) => images.push(i))),
@@ -1969,6 +1992,7 @@ async function compactSession(sessionId, agent) {
       const r = await runClaude(COMPACT_PROMPT, {
         resumeSessionId: sess.claude_session_id, fork: Boolean(await movedDemand(sess.id, sess.claude_session_id)),
         model: BRAIN.model, effort: BRAIN.effort, maxBudgetUsd: BRAIN.maxBudgetUsd, cwd,
+        limits: await limitsFor(sess.agent_id), // mesma lista da conversa, senão o cache é regravado
       });
       summary = (r.text || '').trim();
       usage = r.usage;
@@ -2423,7 +2447,7 @@ function demandPlan(d) {
 function demandRunOpts(d, onEvent, cwd, { model, effort } = demandPlan(d)) {
   const timeoutMs = Number(d.max_minutes) > 0 ? Number(d.max_minutes) * 60_000 : DEMAND_TIMEOUT_MS;
   return {
-    timeoutMs, model, effort, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent, cwd, lockDir: cwd,
+    timeoutMs, model, effort, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent, cwd, lockDir: cwd, agentId: d.agent_id,
     mcpConfig: freefallMcpConfig(d.agent_id, d.user_id),
   };
 }
@@ -2923,77 +2947,30 @@ async function tickRoutines(teamIds) {
   }
 }
 
-// ─── Skills (cadastradas pelo painel ↔ ~/.claude/skills) ────────────────────
-const SKILLS_DIR = join(homedir(), '.claude/skills');
-const SKILLS_MANIFEST = join(homedir(), '.thribus/bridge/managed-skills.json');
-let skillsImported = false;
-let skillsSyncedAt = 0;
-
-function readManifest() {
-  try { return JSON.parse(readFileSync(SKILLS_MANIFEST, 'utf8')); } catch { return []; }
-}
-function writeManifest(list) {
-  try { mkdirSync(join(homedir(), '.thribus/bridge'), { recursive: true }); writeFileSync(SKILLS_MANIFEST, JSON.stringify(list, null, 2)); } catch { /* ok */ }
-}
-function parseFrontmatter(md) {
-  const m = md.match(/^---\s*\n([\s\S]*?)\n---\s*\n?([\s\S]*)$/);
-  if (!m) return { name: '', description: '', body: md.trim() };
-  const fm = m[1];
-  const get = (k) => (fm.match(new RegExp(`^${k}:\\s*(.+)$`, 'm'))?.[1] || '').trim().replace(/^["']|["']$/g, '');
-  return { name: get('name'), description: get('description'), body: (m[2] || '').trim() };
-}
-function buildSkillMd(s) {
-  const desc = String(s.description || '').replace(/\s*\n\s*/g, ' ').trim();
-  return `---\nname: ${s.slug}\ndescription: ${desc}\n---\n\n${s.body || ''}\n`;
-}
-
-// Importa as skills REAIS pro painel (espelho managed=false) — 1x no boot.
-async function importSkills() {
-  if (skillsImported) return;
-  skillsImported = true;
-  let dirs = [];
-  try { dirs = readdirSync(SKILLS_DIR, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name); } catch { return; }
-  let n = 0;
-  for (const slug of dirs) {
-    const file = join(SKILLS_DIR, slug, 'SKILL.md');
-    if (!existsSync(file)) continue;
-    try {
-      const { name, description, body } = parseFrontmatter(readFileSync(file, 'utf8'));
-      const { data: ex } = await sb.from('cortex_skills').select('managed').eq('slug', slug).maybeSingle();
-      if (ex?.managed) continue; // não sobrescreve uma skill do painel
-      await sb.from('cortex_skills').upsert(
-        { slug, name: name || slug, description: description || null, body, managed: false, enabled: true, user_id: null },
-        { onConflict: 'slug' },
-      );
-      n++;
-    } catch (e) { console.error('[skill import]', slug, e.message); }
-  }
-  console.log(`[skills] ${n} skills reais espelhadas no painel`);
-}
-
-// Materializa as skills do painel (managed+enabled) em ~/.claude/skills e remove
-// (SÓ do manifesto — nunca toca nas reais) as desligadas/apagadas.
-async function materializeSkills() {
-  if (Date.now() - skillsSyncedAt < 15_000) return;
-  skillsSyncedAt = Date.now();
-  const { data, error } = await sb.from('cortex_skills').select('slug,description,body,enabled').eq('managed', true);
-  if (error) return;
-  const manifest = readManifest();
-  const desired = (data || []).filter((s) => s.enabled);
-  const desiredSlugs = new Set(desired.map((s) => s.slug));
-  for (const s of desired) {
-    try {
-      const dir = join(SKILLS_DIR, s.slug);
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, 'SKILL.md'), buildSkillMd(s));
-    } catch (e) { console.error('[skill write]', s.slug, e.message); }
-  }
-  for (const slug of manifest) {
-    if (desiredSlugs.has(slug)) continue;
-    try { const dir = join(SKILLS_DIR, slug); if (existsSync(dir)) rmSync(dir, { recursive: true, force: true }); } catch { /* ok */ }
-  }
-  const next = [...desiredSlugs].sort();
-  if (JSON.stringify(next) !== JSON.stringify([...manifest].sort())) writeManifest(next);
+// ─── Skills (catálogo do painel ↔ arquivos do Mac) ───────────────────────────
+const skills = makeSkillSync({
+  sb,
+  home: homedir(),
+  codexHome: codexHome(),
+  sectorWorkspaceOf: async () => {
+    const { data } = await sb.from('agents').select('workspace_id').eq('id', BUKOWISKI_ID).single();
+    return data?.workspace_id;
+  },
+});
+let _skillsBusy = false;
+const tools = makeToolSync({ sb, home: homedir(), bukowiskiDir: BUKOWISKI_CWD, freefall: FREEFALL_MCP_CONFIG });
+/** O que o catálogo do painel tira deste colaborador no Claude. */
+const limitsFor = async (agentId) => ({ hiddenSkills: await skills.hiddenFor(agentId), deniedTools: await tools.deniedFor(agentId) });
+function startCatalogSync() {
+  const run = async () => {
+    if (_skillsBusy || shuttingDown) return;
+    _skillsBusy = true;
+    try { await skills.sync(); } catch (e) { console.error('[skills]', e?.message || e); }
+    try { await tools.sync(); } catch (e) { console.error('[tools]', e?.message || e); }
+    finally { _skillsBusy = false; }
+  };
+  run();
+  setInterval(run, 15_000);
 }
 
 console.log(
@@ -3092,8 +3069,6 @@ async function loop() {
       await loadBrainConfig();        // modelo/esforço/teto vindos do painel (cache 15s)
       await fetchUsageLimits();       // limites do plano (5h + semana) → painel (cache 2min)
       fetchGptLimits();               // idem do plano ChatGPT (em segundo plano, 5min)
-      await importSkills();           // espelha as skills reais no painel (1x)
-      await materializeSkills();      // skills do painel → ~/.claude/skills (cache 15s)
       // chat: poller próprio e rápido (startChatPoller) — não espera este ciclo.
       await tickCompaction(teamIds);  // compacta conversas (botão ou teto) → semente
       // memória: intervalo próprio (startMemorySync) — o túnel SSH lento/caído
@@ -3353,6 +3328,7 @@ try { lastTeamIds = await loadTeamIds(); } catch { /* o loop tenta de novo */ }
 startChatPoller();
 startMemorySync();
 startProspectSearches();
+startCatalogSync();
 loop().catch((e) => {
   console.error('fatal:', e);
   process.exit(1);

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 import { Modal } from '@/components/shared/Modal';
 import { useAppStore } from '@/hooks/useAppStore';
+import { httpCategory, TOOL_CATEGORIES } from '@/lib/toolCatalog';
 import type { Tool, ToolAuthCredentials, ToolAuthType, ToolParameter } from '@/types';
 
 interface Props {
@@ -41,6 +42,7 @@ export function ToolModal({ tool, onClose }: Props) {
   const [endpoint, setEndpoint] = useState(tool?.endpoint ?? '');
   const [method, setMethod] = useState<HttpMethod>(tool?.method ?? 'POST');
   const [scope, setScope] = useState(tool?.scope ?? 'global');
+  const [category, setCategory] = useState(tool ? httpCategory(tool) : '');
   const [active, setActive] = useState(tool?.active ?? true);
   const [parameters, setParameters] = useState<ToolParameter[]>(tool?.parameters ?? []);
   const [authMode, setAuthMode] = useState<AuthMode>(tool?.authType ?? 'none');
@@ -133,6 +135,7 @@ export function ToolModal({ tool, onClose }: Props) {
         endpoint: endpoint.trim(),
         method,
         scope: scope.trim() || 'global',
+        category: category.trim() || undefined,
         active,
         parameters: parameters.length ? parameters : undefined,
         authType: authMode === 'none' ? undefined : authMode,
@@ -268,9 +271,17 @@ export function ToolModal({ tool, onClose }: Props) {
           </div>
         </div>
 
+        <div className="grid grid-cols-2 gap-3">
+        <div>
+          <label htmlFor="tool-category" className="text-[12.5px] font-bold uppercase tracking-wider text-creme-mute mb-1 block">
+            Categoria
+          </label>
+          <input id="tool-category" className="input" value={category} onChange={(e) => setCategory(e.target.value)} list="tool-categories" placeholder="Escolha ou digite uma nova" />
+          <datalist id="tool-categories">{TOOL_CATEGORIES.map((c) => <option key={c} value={c} />)}</datalist>
+        </div>
         <div>
           <label className="text-[12.5px] font-bold uppercase tracking-wider text-creme-mute mb-1 block">
-            Escopo
+            Cliente que recebe
           </label>
           <input
             className="input font-mono"
@@ -287,6 +298,7 @@ export function ToolModal({ tool, onClose }: Props) {
           <p className="text-[12.5px] text-creme-faint mt-1">
             Use <span className="font-mono">global</span> para disponibilizar a todos, ou um cliente para restringir.
           </p>
+        </div>
         </div>
 
         {/* Parâmetros */}

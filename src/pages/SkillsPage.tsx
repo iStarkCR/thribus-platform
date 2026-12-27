@@ -1,15 +1,80 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   Sparkles, Bot, Wrench, Layers, Search, ChevronDown,
   CheckCircle2, Circle, Trash2, Power, FileText, Tag,
-  Plus, Pencil, GitFork, Globe, Lock, Users, Flame,
+  Plus, Pencil, GitFork, Globe, Lock, Users, Flame, Brain, MessageCircle,
 } from 'lucide-react';
 import { useAppStore } from '@/hooks/useAppStore';
 import type { Skill } from '@/types';
 import { SkillFormModal } from '@/components/skills/SkillFormModal';
+import { SkillCatalog } from '@/components/skills/SkillCatalog';
+import { useSkillCatalog } from '@/hooks/useSkillCatalog';
+import { useAccess } from '@/hooks/useRole';
 
-type Tab = 'marketplace' | 'private';
+type MarketTab = 'marketplace' | 'private';
+type Tab = MarketTab | 'bukowiski' | 'claude' | 'chatgpt';
+const TABS: Tab[] = ['bukowiski', 'claude', 'chatgpt', 'marketplace', 'private'];
 type SortBy = 'popular' | 'recent' | 'name';
+
+/**
+ * Skills — duas famílias na mesma tela:
+ *  - Bukowiski / Claude / ChatGPT: skills do Mac que o time interno usa (só super-admin).
+ *  - Marketplace / privadas: skills dos agentes de cliente, instaladas por agente.
+ */
+export function SkillsPage() {
+  const { isAdmin, loading } = useAccess();
+  const catalog = useSkillCatalog(isAdmin && !loading);
+  const skills = useAppStore((s) => s.skills);
+  const activeWorkspaceId = useAppStore((s) => s.workspaces)[0]?.id;
+  const [params, setParams] = useSearchParams();
+  const [creating, setCreating] = useState(false);
+
+  const asked = params.get('tab') as Tab | null;
+  const visible = isAdmin ? TABS : TABS.slice(3);
+  const tab = asked && visible.includes(asked) ? asked : visible[0];
+  const [dirty, setDirty] = useState(false);
+  async function leave() {
+    if (dirty && !(await useAppStore.getState().askConfirm({ title: 'Descartar edição', message: 'O que você mudou nesta skill ainda não foi salvo.', confirmLabel: 'Descartar' }))) return false;
+    setDirty(false);
+    return true;
+  }
+  const setTab = async (t: Tab) => { if (await leave()) setParams({ tab: t }, { replace: true }); };
+
+  const tabs = (
+    <>
+      {isAdmin && (
+        <>
+          <TabButton active={tab === 'bukowiski'} onClick={() => setTab('bukowiski')} icon={<Bot size={13} />} label="Bukowiski"
+            count={catalog.skills.filter((s) => s.origin === 'bukowiski').length} />
+          <TabButton active={tab === 'claude'} onClick={() => setTab('claude')} icon={<Brain size={13} />} label="Claude"
+            count={catalog.skills.filter((s) => s.origin === 'claude').length} />
+          <TabButton active={tab === 'chatgpt'} onClick={() => setTab('chatgpt')} icon={<MessageCircle size={13} />} label="ChatGPT"
+            count={catalog.skills.filter((s) => s.origin === 'chatgpt').length} />
+          <span className="w-px h-5 bg-default mx-1" />
+        </>
+      )}
+      <TabButton active={tab === 'marketplace'} onClick={() => setTab('marketplace')} icon={<Globe size={13} />} label="Marketplace"
+        count={skills.filter((s) => s.isPublic).length} />
+      <TabButton active={tab === 'private'} onClick={() => setTab('private')} icon={<Lock size={13} />} label="Minhas privadas"
+        count={skills.filter((s) => !s.isPublic && s.workspaceId === activeWorkspaceId).length} />
+    </>
+  );
+
+  if (tab === 'marketplace' || tab === 'private') return <MarketplaceSkills tab={tab} setTab={setTab} tabs={tabs} />;
+  return (
+    <>
+      <div className="flex items-center justify-between mb-3">
+        <div className="flex items-center gap-2 text-[15px] font-bold text-creme"><Sparkles size={16} className="text-creme-mute" /> Skills</div>
+        <button onClick={() => setCreating(true)} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-brand-dim border border-brand text-creme hover:bg-brand transition-all">
+          <Plus size={13} /> Nova Skill
+        </button>
+      </div>
+      <div className="flex items-center gap-1 mb-3 border-b border-default">{tabs}</div>
+      <SkillCatalog origin={tab} data={catalog} creating={creating} onCloseCreate={() => setCreating(false)} onOrigin={setTab} setDirty={setDirty} leave={leave} />
+    </>
+  );
+}
 
 /**
  * Skills (M3) — catálogo + instalação por agente.
@@ -21,7 +86,7 @@ type SortBy = 'popular' | 'recent' | 'name';
  * Comporta-se gracefully se a migration 008 não foi aplicada — `skills`
  * fica vazio e mostramos empty state explicando o que fazer.
  */
-export function SkillsPage() {
+function MarketplaceSkills({ tab, setTab, tabs }: { tab: MarketTab; setTab: (t: MarketTab) => void; tabs: ReactNode }) {
   const skills = useAppStore((s) => s.skills);
   const agents = useAppStore((s) => s.agents);
   const agentSkills = useAppStore((s) => s.agentSkills);
@@ -33,7 +98,6 @@ export function SkillsPage() {
   const [search, setSearch] = useState('');
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
   const [selectedAgentId, setSelectedAgentId] = useState<string>(agents[0]?.id ?? '');
-  const [tab, setTab] = useState<Tab>('marketplace');
   const [sortBy, setSortBy] = useState<SortBy>('popular');
   const [sectorFilter, setSectorFilter] = useState<string>('');
   const forkSkill = useAppStore((s) => s.forkSkill);
@@ -106,13 +170,6 @@ export function SkillsPage() {
     return Array.from(set).sort();
   }, [skills]);
 
-  // Stats das tabs
-  const marketplaceCount = useMemo(() => skills.filter((s) => s.isPublic).length, [skills]);
-  const privateCount = useMemo(
-    () => skills.filter((s) => !s.isPublic && s.workspaceId === activeWorkspaceId).length,
-    [skills, activeWorkspaceId],
-  );
-
   const handleFork = async () => {
     if (!selectedSkill || !activeWorkspaceId) return;
     const forked = await forkSkill(selectedSkill.id, activeWorkspaceId);
@@ -170,6 +227,7 @@ export function SkillsPage() {
             <Plus size={13} /> Nova Skill
           </button>
         </div>
+        <div className="flex items-center gap-1 mb-4 border-b border-default">{tabs}</div>
 
         <div className="bg-surface-2 border border-default rounded-[10px] p-8 text-center">
           <div className="w-14 h-14 mx-auto mb-3 rounded-full bg-brand/10 flex items-center justify-center">
@@ -238,20 +296,7 @@ export function SkillsPage() {
 
       {/* ─── Tabs marketplace / privadas ──────────────────────────────────── */}
       <div className="flex items-center gap-1 mb-4 border-b border-default">
-        <TabButton
-          active={tab === 'marketplace'}
-          onClick={() => setTab('marketplace')}
-          icon={<Globe size={13} />}
-          label="Marketplace"
-          count={marketplaceCount}
-        />
-        <TabButton
-          active={tab === 'private'}
-          onClick={() => setTab('private')}
-          icon={<Lock size={13} />}
-          label="Minhas privadas"
-          count={privateCount}
-        />
+        {tabs}
 
         <div className="ml-auto flex items-center gap-2 pb-1.5">
           {/* Filtro por setor */}
