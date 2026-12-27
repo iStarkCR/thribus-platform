@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Pencil, X } from 'lucide-react';
+import { ToolLogo } from '@/components/tools/ToolLogo';
 import { WhoCanUse } from '@/components/shared/WhoCanUse';
 import { idleLabel, type AccessAgent } from '@/lib/skillCatalog';
 import { httpAgents, isTracked, KIND_LABEL, ORIGIN_LABEL, TOOL_CATEGORIES, toolLocked, totalUse, type CatalogTool, type ToolAgent, type ToolUser } from '@/lib/toolCatalog';
@@ -34,11 +35,14 @@ export function ToolPanel({ tool, users, usageReady, nameOf, agents, team, patch
   return (
     <aside aria-label={`Detalhes de ${tool.name}`} className="fixed inset-x-0 bottom-0 z-40 max-h-[80vh] lg:static lg:max-h-none lg:h-full bg-surface-2 border border-default rounded-[10px] flex flex-col overflow-y-auto">
       <div className="p-4 border-b border-default">
-        <div className="flex items-start gap-2">
-          <h3 className="text-[14px] font-bold text-creme break-words min-w-0">{tool.name}</h3>
+        <div className="flex items-start gap-2.5">
+          <ToolLogo tool={tool} />
+          <div className="min-w-0">
+            <h3 className="text-[14px] font-bold text-creme break-words">{tool.name}</h3>
+            <p className="text-[12px] text-creme-faint mt-0.5">{ORIGIN_LABEL[tool.origin]} · {KIND_LABEL[tool.kind]}</p>
+          </div>
           <button onClick={onClose} aria-label="Fechar detalhes" className="ml-auto text-creme-faint hover:text-creme p-0.5"><X size={14} /></button>
         </div>
-        <p className="text-[12px] text-creme-faint mt-0.5">{ORIGIN_LABEL[tool.origin]} · {KIND_LABEL[tool.kind]}</p>
         <p className="text-[12.5px] text-creme-mute leading-relaxed mt-2">{tool.description}</p>
         {tool.missingSince && <p className="text-[12px] text-semantic-amber mt-2">Não está mais no Mac desde {new Date(tool.missingSince).toLocaleDateString('pt-BR')}.</p>}
         {tool.essential && <p className="text-[12px] text-creme-faint mt-2">Essencial: sem ela o colaborador para de fazer o básico.</p>}

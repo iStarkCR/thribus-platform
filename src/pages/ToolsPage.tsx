@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { clsx } from 'clsx';
 import { ChevronRight, Lock, Plus, Search, Wrench } from 'lucide-react';
+import { ToolLogo } from '@/components/tools/ToolLogo';
 import { ToolModal } from '@/components/tools/ToolModal';
 import { ToolPanel } from '@/components/tools/ToolPanel';
 import { useAppStore } from '@/hooks/useAppStore';
@@ -144,11 +145,16 @@ function Card({ tool: t, users, usageReady, nameOf, selected, onOpen, onToggle }
   return (
     <div className={clsx('relative bg-surface-2 border rounded-[10px] transition-all', selected ? 'border-brand/50' : 'border-default hover:border-hover', !t.enabled && 'opacity-60')}>
       <button onClick={onOpen} aria-pressed={selected} className="w-full h-full text-left p-3.5 flex flex-col">
-        <span className="flex items-center gap-1.5 pr-10 w-full">
-          <span className={clsx('text-[13px] font-bold text-creme truncate', t.http && 'font-mono text-xs')}>{t.name}</span>
-          {t.accessRestricted && <Lock size={11} className="text-semantic-amber shrink-0" aria-label="Acesso restrito" />}
+        <span className="flex items-center gap-2.5 pr-10 w-full">
+          <ToolLogo tool={t} />
+          <span className="min-w-0">
+            <span className="flex items-center gap-1.5">
+              <span className={clsx('text-[13px] font-bold text-creme truncate', t.http && 'font-mono text-xs')}>{t.name}</span>
+              {t.accessRestricted && <Lock size={11} className="text-semantic-amber shrink-0" aria-label="Acesso restrito" />}
+            </span>
+            <span className="block text-[11px] text-creme-faint mt-0.5 truncate">{ORIGIN_LABEL[t.origin]} · {KIND_LABEL[t.kind]}{t.missingSince && ' · fora do Mac'}</span>
+          </span>
         </span>
-        <span className="text-[11px] text-creme-faint mt-0.5">{ORIGIN_LABEL[t.origin]} · {KIND_LABEL[t.kind]}{t.missingSince && ' · fora do Mac'}</span>
         <span className="text-[12.5px] text-creme-mute leading-relaxed mt-1.5 line-clamp-2">{t.description}</span>
         <span className="mt-auto pt-2.5 text-[12px] w-full">
           {!isTracked(t) ? <span className="text-creme-faint">Uso não registrado</span>
