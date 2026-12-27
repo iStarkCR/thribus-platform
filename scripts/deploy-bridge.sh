@@ -21,7 +21,7 @@ LABEL="com.thribus.bukowiski-bridge"
 # A ponte importa os módulos de memória por caminho relativo — os três sobem juntos
 # (antes só a ponte era copiada e o memory.mjs de produção divergia do repo).
 # Idem o motor GPT (codex-engine) e a trava por pasta (key-lock).
-FILES=(bukowiski-bridge.mjs memory.mjs cortex-memory.mjs compaction.mjs codex-engine.mjs key-lock.mjs engine-swap.mjs steering.mjs claude-run.mjs session-cost.mjs run-progress.mjs artifacts.mjs local-files.mjs to-team.mjs chat-images.mjs gpt-relay.mjs mcp-relay.mjs ask-relay.mjs plan-gate.mjs turn-extras.mjs work-files.mjs code-work.mjs code-pr.mjs code-preview.mjs code-requests.mjs prospect-search.mjs skills-catalog.mjs skills-sync.mjs gpt-skills.mjs tools-catalog.mjs tools-sync.mjs connections.mjs mcp-oauth.mjs apps-catalog.mjs)
+FILES=(bukowiski-bridge.mjs memory.mjs cortex-memory.mjs compaction.mjs codex-engine.mjs key-lock.mjs engine-swap.mjs steering.mjs claude-run.mjs session-cost.mjs run-progress.mjs artifacts.mjs local-files.mjs to-team.mjs chat-images.mjs gpt-relay.mjs mcp-relay.mjs ask-relay.mjs plan-gate.mjs turn-extras.mjs work-files.mjs code-work.mjs code-pr.mjs code-preview.mjs code-requests.mjs prospect-search.mjs skills-catalog.mjs skills-sync.mjs gpt-skills.mjs tools-catalog.mjs tools-sync.mjs connections.mjs mcp-oauth.mjs apps-catalog.mjs internal-access.mjs autonomia.md)
 
 # Roteador do modo Auto: TS compilado num .mjs. Ficou cinco meses parado numa cópia velha
 # porque nada o recompilava; agora sobe junto.
@@ -32,10 +32,12 @@ node "$REPO_DIR/build-router.mjs" "$BUILD_DIR/$ROUTER" || { echo "❌ não compi
 src_of() { if [ "$1" = "$ROUTER" ]; then echo "$BUILD_DIR/$1"; else echo "$REPO_DIR/$1"; fi; }
 FILES+=("$ROUTER")
 
+check() { [[ "$1" == *.md ]] && { [ -s "$1" ]; return; }; node --check "$1"; }
+
 echo "🔎 Validando sintaxe do repo…"
 for f in "${FILES[@]}"; do
   [ -f "$(src_of "$f")" ] || { echo "❌ não encontrado no repo: $f"; exit 1; }
-  node --check "$(src_of "$f")" || { echo "❌ sintaxe inválida em $f — abortado (produção intacta)"; exit 1; }
+  check "$(src_of "$f")" || { echo "❌ sintaxe inválida em $f — abortado (produção intacta)"; exit 1; }
 done
 
 # A ponte depende das colunas da migration 20261210_demands_schedule_callback_timing
@@ -113,7 +115,7 @@ done
 
 for f in "${FILES[@]}"; do cp "$(src_of "$f")" "$PROD_DIR/$f"; done
 for f in "${FILES[@]}"; do
-  node --check "$PROD_DIR/$f" || { echo "❌ check pós-cópia falhou em $f — restaure os backups .bak-$TS!"; exit 1; }
+  check "$PROD_DIR/$f" || { echo "❌ check pós-cópia falhou em $f — restaure os backups .bak-$TS!"; exit 1; }
 done
 
 echo "♻️  Reiniciando $LABEL…"

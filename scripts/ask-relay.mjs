@@ -47,7 +47,7 @@ const TOOL = {
 export const ASK_TOOL = `mcp__charles__${TOOL.name}`;
 
 export const ASK_NOTE =
-  '\n\nPERGUNTA NO MEIO DA TAREFA: se falta uma decisão ou confirmação do Charles pra continuar, use a ferramenta ' +
+  '\n\nPERGUNTA NO MEIO DA TAREFA: se falta algo essencial (veja AUTONOMIA) que só o Charles decide, use a ferramenta ' +
   `${ASK_TOOL} em vez de encerrar o turno com um bloco \`\`\`confirm ou com a pergunta no texto: ele responde e você ` +
   'segue na mesma execução. O bloco ```confirm fica pra quando a tarefa já acabou e a confirmação é sobre um próximo passo.';
 

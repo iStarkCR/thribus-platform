@@ -11,7 +11,7 @@ const KEEP_MS = 5 * 60_000;
 const ago = (ms) => new Date(Date.now() - ms).toISOString();
 const COLS = 'id,agent_id,user_id,working_dir,isolate,side_of,pr_watch';
 
-export function makeCodeRequests({ sb, isTeam, dirOf, previews, previewOn = true }) {
+export function makeCodeRequests({ sb, isTeam, owners, dirOf, previews, previewOn = true }) {
   async function assertQuiet(session) {
     const { data } = await sb.from('collaborator_messages').select('session_id').in('status', ['pending', 'processing']).eq('role', 'user');
     const ids = [...new Set((data ?? []).map((m) => m.session_id).filter(Boolean))];
@@ -78,7 +78,7 @@ export function makeCodeRequests({ sb, isTeam, dirOf, previews, previewOn = true
     polling = true;
     try {
       const { data: reqs, error } = await sb.from('code_requests').select('id,user_id,session_id,op,args')
-        .eq('status', 'pending').gt('created_at', ago(FRESH_MS)).order('created_at', { ascending: true }).limit(10);
+        .eq('status', 'pending').in('user_id', owners()).gt('created_at', ago(FRESH_MS)).order('created_at', { ascending: true }).limit(10);
       if (error) throw error;
       for (const req of reqs ?? []) {
         const { data: mine } = await sb.from('code_requests').update({ status: 'running' }).eq('id', req.id).eq('status', 'pending').select('id');
@@ -127,7 +127,7 @@ export function makeCodeRequests({ sb, isTeam, dirOf, previews, previewOn = true
     if (following) return;
     following = true;
     try {
-      const { data } = await sb.from('chat_sessions').select(COLS).eq('pr_watch->>on', 'true').is('archived_at', null).limit(20);
+      const { data } = await sb.from('chat_sessions').select(COLS).eq('pr_watch->>on', 'true').in('user_id', owners()).is('archived_at', null).limit(20);
       for (const s of data ?? []) {
         if (isTeam(s.agent_id)) await followPr(s).catch((e) => console.error(`[pr] conversa ${s.id}:`, e.message));
       }
