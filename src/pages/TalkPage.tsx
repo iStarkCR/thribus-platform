@@ -33,7 +33,7 @@ import { DemandCard, TeamAsk } from '@/components/chat/TeamHandoff';
 import { AttachmentChips } from '@/components/chat/AttachmentChips';
 import { MessageAttachments } from '@/components/chat/MessageAttachments';
 import { ReplyQuote } from '@/components/chat/ReplyQuote';
-import { createDemand } from '@/services/demands';
+import { createDemand, DELEGATED_TAG } from '@/services/demands';
 import { listStatusComponents, platformConfigured } from '@/services/platform';
 import { RoutineModal } from '@/components/routines/RoutineModal';
 import { SessionUsageModal } from '@/components/chat/SessionUsageModal';
@@ -1237,10 +1237,10 @@ export function TalkPage() {
     }
   }
   function regenerate(mi: number) { const u = [...messages.slice(0, mi)].reverse().find((x) => x.role === 'user'); if (u) send(parseReply(u.content).body); }
-  async function msgToDemand(text: string) {
+  async function msgToDemand(text: string, fromAgent = false) {
     if (!userId || !agent) return;
     try {
-      await createDemand(userId, { title: demandTitle(plainImages(text)), description: demandDescription(text, { messages, agentName: agent.name }), agentId: agent.id, callbackSessionId: activeId });
+      await createDemand(userId, { title: demandTitle(plainImages(text)), description: demandDescription(text, { messages, agentName: agent.name }), agentId: agent.id, callbackSessionId: activeId, tags: fromAgent ? [DELEGATED_TAG] : [] });
       useAppStore.getState().addToast(activeId ? 'Jogado nas Demandas — o resultado volta nesta conversa' : 'Jogado nas Demandas', 'green');
     } catch (e) { useAppStore.getState().addToast('Falha: ' + (e as Error).message, 'red'); }
   }
@@ -1249,7 +1249,7 @@ export function TalkPage() {
   function handleStepAct(action: StepAction, ev: RunEvent) {
     const body = (ev.result ?? ev.input ?? '').trim();
     if (!body) return;
-    if (action === 'demand') { msgToDemand(body); return; }
+    if (action === 'demand') { msgToDemand(body, true); return; }
     const prompts: Record<Exclude<StepAction, 'demand'>, string> = {
       explica: `Sobre este resultado de um passo que você executou:\n\n${body}\n\nExplica isso pra mim em PT-BR, claro e direto.`,
       edai: `Sobre este resultado:\n\n${body}\n\nE daí? O que isso significa na prática e o que eu faço agora?`,
@@ -2318,7 +2318,7 @@ export function TalkPage() {
                             { icon: Copy, label: 'Copiar', on: () => copyMsg(m.content), gold: false },
                             { icon: Volume2, label: 'Ouvir', on: () => speakReply(m.content), gold: true },
                             ...(m.meta?.type === 'demand_callback' ? [] : [{ icon: RefreshCw, label: 'Refazer', on: () => regenerate(mi), gold: false }]),
-                            { icon: ListChecks, label: 'Virar demanda', on: () => msgToDemand(m.content), gold: false },
+                            { icon: ListChecks, label: 'Virar demanda', on: () => msgToDemand(m.content, true), gold: false },
                             ...(isMacApp() ? [
                               { icon: NotebookPen, label: 'Salvar nas Notas', on: () => saveNote(m.content), gold: false },
                               { icon: BellPlus, label: 'Criar lembrete', on: () => createOnMac('reminder', m.content), gold: false },

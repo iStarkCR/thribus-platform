@@ -70,6 +70,8 @@ import { localFile, ownsKey, plainName, refusal, shownPath } from './local-files
 import { checkpoint, ensureWorktree, inside, prunePoints, summarize, sweepWorktrees } from './code-work.mjs';
 import { makePreviews } from './code-preview.mjs';
 import { makeCodeRequests } from './code-requests.mjs';
+import { DELEGATED_TAG, isDelegated, originalRequest } from './delegated.mjs';
+import { loadInternal } from './internal-access.mjs';
 import { runQueuedSearch } from './prospect-search.mjs';
 import { makeSkillSync } from './skills-sync.mjs';
 import { withGptApps } from './tools-catalog.mjs';
@@ -100,15 +102,16 @@ const VOICE_CONTEXT_RESET = Number(process.env.BRIDGE_VOICE_CONTEXT_RESET || 600
 const voiceSessions = new Map(); // chat_session_id → { claudeId, ctx }
 const voiceBacklog = new Map(); // chat_session_id → [{ q, a }] que a sessão principal ainda não viu
 let brainLoadedAt = 0;
+let lastUserIds = []; // contas internas: só o que elas pedem roda neste Mac
 let lastTeamIds = new Set(); // último time interno carregado (pra despacho de demandas no chat)
 // Quem recebe --effort (o haiku fica no padrão dele). Cobre tanto o alias ('opus')
 // quanto IDs fixos ('claude-opus-4-7').
 const effortApplies = (m) => /opus|sonnet|fable|^gpt-/.test(m);
 // O CLI só conhece 5 níveis; o painel tem 6 (o topo "ultra"/Ultracode) → vira max.
 const cliEffort = (e) => (e === 'ultra' ? 'max' : e);
-// A ponte atende SÓ o time interno da Thribus (esses rodam pelo CLI do Mac, com
-// acesso total). Agentes de cliente são respondidos pela API (worker) — a ponte
-// os ignora pra que um cliente nunca execute nada na sua máquina.
+// A ponte atende SÓ o time interno da Thribus, a pedido de conta interna (esses rodam pelo
+// CLI do Mac, com acesso total). Agentes de cliente são respondidos pela API (worker) — a
+// ponte os ignora pra que um cliente nunca execute nada na sua máquina (internal-access.mjs).
 const TEAM_CLIENT = process.env.BRIDGE_TEAM_CLIENT || 'Thribus Tech (Interno)';
 const POLL_MS = Number(process.env.BRIDGE_POLL_MS || 3000);
 // Chat tem poller próprio e rápido (independe do loop pesado: memória, rotinas,
@@ -454,11 +457,13 @@ const isolationNote = ({ copy }) =>
 
 const previews = makePreviews({ kill: killTree });
 const codeRequests = makeCodeRequests({
-  sb, previews, previewOn: process.env.BRIDGE_PREVIEW !== '0', isTeam: (id) => lastTeamIds.has(id), dirOf: (s) => sessionDir(s.id, s),
+  sb, previews, previewOn: process.env.BRIDGE_PREVIEW !== '0', isTeam: (id) => lastTeamIds.has(id), owners: () => lastUserIds,
+  dirOf: (s) => sessionDir(s.id, s),
 });
 
 async function sweepCopies() {
-  const { data, error } = await sb.from('chat_sessions').select('id,updated_at,archived_at').eq('isolate', true);
+  if (!lastUserIds.length) return; // sem as contas, toda cópia pareceria abandonada
+  const { data, error } = await sb.from('chat_sessions').select('id,updated_at,archived_at').eq('isolate', true).in('user_id', lastUserIds);
   if (error) return;
   const byTag = new Map((data ?? []).map((s) => [s.id.replace(/-/g, '').slice(0, 8), s]));
   const week = Date.now() - 7 * 86_400_000;
@@ -483,7 +488,7 @@ async function tickWorkFiles() {
   _filesBusy = true;
   try {
     const { data: reqs } = await sb.from('work_file_requests').select('id,agent_id,folder')
-      .eq('status', 'pending').order('created_at', { ascending: true }).limit(5);
+      .eq('status', 'pending').in('user_id', lastUserIds).order('created_at', { ascending: true }).limit(5);
     for (const req of reqs || []) {
       let patch;
       try {
@@ -515,13 +520,14 @@ function fsAllowed(p) {
 }
 let _fsBusy = false;
 async function tickFsBrowse() {
-  if (_fsBusy) return;
+  if (_fsBusy || !lastUserIds.length) return;
   _fsBusy = true;
   try {
     const { data: reqs } = await sb
       .from('fs_browse_requests')
       .select('id,path')
       .eq('status', 'pending')
+      .in('user_id', lastUserIds)
       .order('created_at', { ascending: true })
       .limit(5);
     for (const req of reqs || []) {
@@ -755,12 +761,13 @@ function looksLikePromise(text) {
 }
 
 const BUKOWISKI_ID = 'bukowiski-thribus';
-// Time interno: acesso total às skills, segue os próprios gates da persona.
+// Quando agir e quando perguntar: um texto só, que a persona e o CLAUDE.md do Bukowiski também apontam.
+const AUTONOMY = readFileSync(join(import.meta.dirname, 'autonomia.md'), 'utf8').trim();
+// Time interno: acesso total às skills.
 const GUARD =
   'Você responde via chat assíncrono do painel Thribus. Você TEM acesso total às suas skills e pode ' +
-  'executar ações. Siga os gates da sua própria persona (confirme com o Charles antes de gastar dinheiro, ' +
-  'mexer em produção/deploy, alterar DNS, deletar dados ou enviar a externos). Ao final, devolva ao Charles ' +
-  'o texto da resposta: o que foi feito e o que precisa da decisão dele.\n\n' +
+  'executar ações. Ao final, devolva ao Charles o texto da resposta: o que foi feito e o que precisa da ' +
+  `decisão dele.\n\n${AUTONOMY}\n\n` +
   'FORMATAÇÃO: responda em markdown. SEMPRE que devolver dados, números, métricas, listas de itens ou ' +
   'comparações, use TABELAS markdown (| Coluna | Coluna |\\n| --- | --- |\\n| valor | valor |). Use listas ' +
   'pra passos, **negrito** pra destaques e ## títulos pra seções. O painel renderiza tabelas e markdown ' +
@@ -808,11 +815,10 @@ const GUARD =
   '[{"label":"Jan","value":12000},{"label":"Fev","value":15000}]}. bar = comparar categorias, line = ' +
   'evolução no tempo, donut = composição (partes do todo). unit opcional (R$, %). Use 2–12 pontos; pode vir ' +
   'junto de uma tabela (gráfico pra ver, tabela pro detalhe).\n\n' +
-  'CONFIRMAR: antes de QUALQUER ação que mexa em dinheiro, produção/deploy, DNS, exclusão de dados ou envio ' +
-  'a externos — NÃO execute direto. Descreva e peça confirmação com um bloco ```confirm JSON: ' +
-  '{"action":"Criar cobrança PIX de R$ 1.200 pro TexNet","detail":"vencimento 25/06","danger":false}. ' +
-  'O painel mostra botões Confirmar/Cancelar; só execute quando o Charles confirmar na mensagem seguinte. ' +
-  'Use danger:true pra ações destrutivas (deletar, derrubar serviço).\n\n' +
+  'CONFIRMAR: só pra item ESSENCIAL (lista em AUTONOMIA). Faça todo o resto antes e feche ' +
+  'com um bloco ```confirm JSON: {"action":"Apagar a base antiga de testes","detail":"3 tabelas, sem backup",' +
+  '"danger":true}. O painel mostra botões Confirmar/Cancelar; essa parte só roda quando ele confirmar na mensagem ' +
+  'seguinte. danger:true pra ação destrutiva. Fora do item 5, não use pra repetir de volta o que ele acabou de pedir.\n\n' +
   'ARTEFATO: entrega longa ou visual vai num bloco ```artifact JSON, que vira um cartão e abre ao lado da conversa. ' +
   'Duas formas. (1) Documento longo pra LER (relatório, dossiê, plano de ação, análise extensa): ' +
   '{"title":"Relatório de recall — Dra Aloma","type":"relatório","content":"<markdown completo do documento>"}. ' +
@@ -824,8 +830,7 @@ const GUARD =
   'Quando for RELATÓRIO, estruture no PADRÃO THRIBUS (título, resumo executivo, seções, conclusão + próximos ' +
   'passos) — use a skill thribus-report-standard como referência. Se o Charles pedir pra PUBLICAR NO HUB ' +
   '(há um botão "Publicar no Hub" no painel do artefato), gere o HTML branded com thribus-report-standard e ' +
-  'publique com a skill thribus-hub-publish, devolvendo o LINK de compartilhamento — confirme antes (```confirm), ' +
-  'é entrega externa.\n\n' +
+  'publique com a skill thribus-hub-publish, devolvendo o LINK de compartilhamento: o pedido dele já autoriza.\n\n' +
   'REVISÃO DE CÓDIGO: os achados vão num bloco ```review JSON, do mais grave pro menos: ' +
   '{"summary":"1 frase","findings":[{"severity":"critical|important|minor","file":"caminho/relativo.ts","line":42,' +
   '"title":"o defeito em 1 linha","detail":"quando acontece e o efeito","fix":"correção sugerida"}]}. Só achado que você ' +
@@ -847,7 +852,8 @@ const GUARD =
   'bloco ```demands com array JSON: [{"title":"…","description":"…","agent":"<id ou nome do colaborador>",' +
   '"project":"opcional"}]. A ponte cria cada uma na fila de demandas e o colaborador certo executa; o ' +
   'resultado de cada uma VOLTA AUTOMATICAMENTE nesta conversa quando terminar (e entra no seu contexto no ' +
-  'turno seguinte). Confirme em 1 frase o que despachou. NÃO use isso pra tarefa que você mesmo já resolveu na conversa.\n\n' +
+  'turno seguinte). Se a tarefa tem item essencial que ele pediu, cite o pedido dele na description; se ele não ' +
+  'pediu, ou se é do item 5 e falta o OK, ponha "gate":true. Deploy, DNS e banco que ele pediu vão sem gate. Confirme em 1 frase o que despachou. NÃO use isso pra tarefa que você mesmo já resolveu na conversa.\n\n' +
   `ARQUIVOS: tudo que você gerar pro Charles (relatório, planilha, documento, HTML) vai em ${FILES_DIR}, ` +
   'com nome que diga o assunto, e numa subpasta quando for mais de um arquivo. É a mesma pasta pro Claude e pro ' +
   'GPT: se ele citar um arquivo feito pelo outro, procure ali. Exceções: seu diretório atual é um projeto (salve ' +
@@ -2160,9 +2166,9 @@ async function processMessageInner(msg, startedAt, carry = null) {
 }
 
 async function loadTeamIds() {
-  const { data, error } = await sb.from('agents').select('id').eq('client', TEAM_CLIENT);
-  if (error) throw new Error(`loadTeamIds: ${error.message}`);
-  return new Set((data ?? []).map((a) => a.id));
+  const internal = await loadInternal(sb, { bossId: BUKOWISKI_ID, teamClient: TEAM_CLIENT });
+  lastUserIds = internal.userIds;
+  return internal.teamIds;
 }
 
 async function tick(teamIds) {
@@ -2171,6 +2177,8 @@ async function tick(teamIds) {
     .select('*')
     .eq('status', 'pending')
     .eq('role', 'user')
+    .in('agent_id', [...teamIds]) // antes do limit: fila de outro time não segura a nossa
+    .in('user_id', lastUserIds)
     .order('created_at', { ascending: true })
     .limit(5);
   if (error) {
@@ -2178,8 +2186,6 @@ async function tick(teamIds) {
     return;
   }
   for (const msg of pending ?? []) {
-    // Agente de cliente → respondido pela API (worker), não pela ponte do Mac.
-    if (!teamIds.has(msg.agent_id)) continue;
     // Claim atômico + dispara na raia da conversa: conversas diferentes em paralelo,
     // a mesma conversa serial. O loop NÃO espera aqui (não-bloqueante).
     // started_at fica nulo até a execução começar de fato (processMessageInner).
@@ -2366,6 +2372,8 @@ async function tickCompaction(teamIds) {
     .from('chat_sessions')
     .select('id,agent_id,user_id,claude_session_id,codex_thread_id,working_dir,context_tokens,compact_requested,source,context_limit_override')
     .or(`compact_requested.eq.true,and(context_tokens.gt.${MIN_CONTEXT_LIMIT},source.eq.panel,updated_at.gt.${activeSince})`)
+    .in('agent_id', [...teamIds])
+    .in('user_id', lastUserIds)
     .order('context_tokens', { ascending: false })
     .limit(20);
   if (error) { console.error('[compact poll erro]', error.message); return; }
@@ -2373,7 +2381,6 @@ async function tickCompaction(teamIds) {
     .filter((r) => shouldCompact(r, teamLimit) && (r.compact_requested || !compactPaused(r.id)))
     .slice(0, 3);
   for (const sess of due) {
-    if (!teamIds.has(sess.agent_id)) continue;
     if (_compacting.has(sess.id)) continue; // já em andamento → não re-enfileira
     _compacting.add(sess.id);
     const { data: agent } = await sb.from('agents').select('id,name,sector,system_prompt').eq('id', sess.agent_id).single();
@@ -2434,8 +2441,8 @@ async function notifyDemandCallback(d, status, text) {
   const lost = cut ? imageLines(text).filter((l) => !shown.includes(l)) : [];
   const content = `${icon} **${head}:** ${d.title}\n\n${shown}${cut ? '\n\n_(resposta completa no quadro de demandas)_' : ''}${lost.map((l) => `\n\n${l}`).join('')}`;
   return runOnLane(`chat:${sessionId}`, async () => {
-    const { data: sess } = await sb.from('chat_sessions').select('agent_id').eq('id', sessionId).maybeSingle();
-    if (!sess) { // conversa apagada — nada a entregar
+    const { data: sess } = await sb.from('chat_sessions').select('agent_id,user_id').eq('id', sessionId).maybeSingle();
+    if (sess?.user_id !== d.user_id) { // conversa apagada ou de outra conta — nada a entregar
       await sb.from('team_demands').update({ callback_sent_at: new Date().toISOString() }).eq('id', d.id);
       return;
     }
@@ -2530,6 +2537,12 @@ async function processDemand(d, teamIds = new Set()) {
   }
 }
 
+/** O que o Charles disse, em texto legível (com a citação que ele respondeu). */
+function plainMessage(content) {
+  const { reply, body } = parseReplyContent(content);
+  return reply ? `[respondendo a: "${reply.text}"] ${body}` : body;
+}
+
 async function processDemandInner(d, teamIds) {
   const startedAt = Date.now();
   const plan = demandPlan(d);
@@ -2562,32 +2575,14 @@ async function processDemandInner(d, teamIds) {
       `Colaboradores disponíveis:\n${roster || '(nenhum além de você)'}`;
   }
 
-  // Demanda-filho (resposta do Charles a uma demanda anterior): puxa o contexto
-  // do pai (título + o que o agente entregou/perguntou) pra continuar coerente.
-  let parentCtx = '';
-  if (d.parent_id) {
-    const { data: parent } = await sb
-      .from('team_demands')
-      .select('title,result')
-      .eq('id', d.parent_id)
-      .maybeSingle();
-    if (parent) {
-      parentCtx =
-        `\n\nCONTEXTO — esta é a resposta/decisão do Charles a uma demanda anterior sua.\n` +
-        `Demanda anterior: ${parent.title}\n` +
-        (parent.result ? `O que você entregou/perguntou antes:\n${artifactsForModel(parent.result)}\n` : '') +
-        `Agora o Charles respondeu abaixo. Execute o que ele decidiu, usando esse contexto.`;
-    }
-  }
-
-  const detailLabel = d.parent_id ? 'Resposta/decisão do Charles' : 'Contexto/detalhes';
+  const delegated = isDelegated(d);
   const task =
-    `DEMANDA do Charles${d.project ? ` (projeto ${d.project})` : ''}: ${d.title}` +
-    parentCtx +
-    (d.description ? `\n\n${detailLabel}:\n${d.description}` : '') +
+    `${delegated ? 'TAREFA passada pelo Bukowiski' : d.tags?.includes(ROUTINE_TAG) ? 'ROTINA agendada' : 'DEMANDA do Charles'}${d.project ? ` (projeto ${d.project})` : ''}: ${d.title}` +
+    (d.description ? `\n\nContexto/detalhes:\n${d.description}` : '') +
+    (delegated ? await originalRequest(sb, d, plainMessage) : '') +
     orchestrateNote +
     `\n\nExecute a demanda de ponta a ponta. No final, devolva um resumo curto do que foi feito ` +
-    `e, se algo precisa da decisão do Charles (gastar dinheiro, mexer em produção, etc.), diga claramente o que falta.` +
+    `e, se sobrou algo essencial que só o Charles decide, diga claramente o que falta.` +
     (ORCHESTRATE && d.callback_session_id
       ? `\n\nEsta demanda é parte de um processo maior: o resultado volta pra conversa de origem e é consolidado lá. ` +
         `Entregue o RESULTADO completo primeiro (o entregável, tabelas, números, IDs, paths, links), sem narrar o ` +
@@ -2750,7 +2745,7 @@ async function runDemandEngine(d, prompt, opts) {
 
 /** O que esta demanda já executou desde que começou (avisos da ponte e passos de subagente não contam). */
 async function demandSteps(d) {
-  let q = sb.from('run_events').select('label,detail').eq('ref_id', d.id).eq('kind', 'tool').is('parent_tool_use_id', null).not('label', 'in', '("Troca","Na fila")');
+  let q = sb.from('run_events').select('label,detail').eq('ref_id', d.id).eq('user_id', d.user_id).eq('kind', 'tool').is('parent_tool_use_id', null).not('label', 'in', '("Troca","Na fila")');
   if (d.started_at) q = q.gte('created_at', d.started_at);
   const { data } = await q.order('seq', { ascending: true });
   return data ?? [];
@@ -2841,11 +2836,11 @@ async function createSubDemands(parent, subs, teamIds) {
   };
 
   const buildRow = (s, depsUuids) => {
-    const tags = Array.isArray(s.tags) ? s.tags.map(String) : [];
+    const tags = [...new Set([...(Array.isArray(s.tags) ? s.tags.map(String) : []), DELEGATED_TAG])];
     let description = s.description ? String(s.description) : null;
     if (s.gate === true) {
       if (!tags.includes('gate')) tags.push('gate');
-      const aviso = '⚠️ GATE: requer OK explícito do Charles antes de QUALQUER ação de produção/deploy/SQL/gasto/DNS/exclusão. Pare e peça confirmação.';
+      const aviso = '⚠️ GATE: tem item essencial que o Charles ainda não autorizou (dinheiro, exclusão sem volta, envio a cliente, publicação, acesso ou o que sempre confirma na hora). Faça todo o resto e deixe só essa parte pendente, dizendo o que falta ele decidir.';
       description = description ? `${aviso}\n\n${description}` : aviso;
     }
     return {
@@ -2986,6 +2981,8 @@ async function tickDemands(teamIds) {
     .from('team_demands')
     .select('*')
     .eq('status', 'todo')
+    .in('agent_id', [...teamIds])
+    .in('user_id', lastUserIds)
     // scheduled_at = INÍCIO da execução: só entra na fila quando chegar a hora.
     // Compat: demanda sem scheduled_at (cliente antigo) segue a regra antiga — o
     // due_date era o agendamento; sem nenhuma data = roda já.
@@ -2999,7 +2996,6 @@ async function tickDemands(teamIds) {
   }
   const blocked = [];
   for (const d of queue ?? []) {
-    if (!teamIds.has(d.agent_id)) continue;   // só o time interno executa pela ponte
     const dep = await depsState(d);
     if (!dep.ready) {
       if (dep.failedDep) {
@@ -3063,7 +3059,8 @@ async function processDemandReply(m, carry = null) {
     .order('created_at', { ascending: true });
 
   let thread = `DEMANDA (conversa em andamento com o Charles)${d.project ? ` · projeto ${d.project}` : ''}: ${d.title}`;
-  if (d.description) thread += `\n\nTarefa original:\n${d.description}`;
+  if (d.description) thread += `\n\nTarefa original${isDelegated(d) ? ' (escrita pelo Bukowiski)' : ''}:\n${d.description}`;
+  if (isDelegated(d)) thread += await originalRequest(sb, d, plainMessage);
   if (d.result) thread += `\n\nVocê já entregou/respondeu antes:\n${artifactsForModel(d.result)}`;
   for (const msg of prior ?? []) {
     thread += `\n\n${msg.role === 'user' ? 'Charles' : 'Você'}: ${artifactsForModel(msg.content)}`;
@@ -3120,9 +3117,12 @@ async function processDemandReply(m, carry = null) {
 async function tickDemandReplies(teamIds) {
   const { data: pend, error } = await sb
     .from('demand_messages')
-    .select('id,demand_id,content')
+    .select('id,demand_id,content,team_demands!inner(agent_id,user_id)')
     .eq('status', 'pending')
     .eq('role', 'user')
+    .in('user_id', lastUserIds)
+    .in('team_demands.agent_id', [...teamIds])
+    .in('team_demands.user_id', lastUserIds)
     .order('created_at', { ascending: true })
     .limit(1);
   if (error) {
@@ -3130,9 +3130,6 @@ async function tickDemandReplies(teamIds) {
     return;
   }
   for (const m of pend ?? []) {
-    // só processa se a demanda é de um agente do time interno
-    const { data: d } = await sb.from('team_demands').select('agent_id').eq('id', m.demand_id).single();
-    if (!d || !teamIds.has(d.agent_id)) continue;
     // Claim atômico + raia da demanda (mesma raia da demanda-mãe — não roda a
     // demanda e sua resposta em paralelo, pois compartilham contexto).
     if (!(await claimRow('demand_messages', m.id, 'pending', 'processing'))) continue;
@@ -3179,12 +3176,13 @@ async function tickRoutines(teamIds) {
     .from('team_routines')
     .select('*')
     .eq('active', true)
+    .in('agent_id', [...teamIds])
+    .in('user_id', lastUserIds)
     .lte('next_run_at', nowIso)
     .order('next_run_at', { ascending: true })
     .limit(5);
   if (error) { console.error('[rotinas poll erro]', error.message); return; }
   for (const rt of due ?? []) {
-    if (!teamIds.has(rt.agent_id)) continue;
     try {
       await sb.from('team_demands').insert({
         user_id: rt.user_id, agent_id: rt.agent_id,
@@ -3474,10 +3472,20 @@ process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 //     que foi feito até a queda, porque o session id é gravado no início).
 //   • msg do usuário velha, ou de voz → 'error' com motivo (painel mostra Reenviar).
 //   • resposta do ASSISTENTE pela metade → fecha como 'done' com aviso no fim.
+//
+// Só o que é de conta interna: a linha de outro ambiente não volta pra fila nem entrega
+// "retorno de demanda" numa conversa daqui.
+for (let attempt = 1; attempt <= 10 && !lastTeamIds.size; attempt++) {
+  try { lastTeamIds = await loadTeamIds(); } catch (e) {
+    console.error(`[boot] ${e.message} (tentativa ${attempt}/10)`);
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+}
+const bootTeam = [...lastTeamIds];
 try {
   const { data: orphans } = await sb.from('collaborator_messages')
     .select('id,role,content,session_id,created_at,started_at,is_voice,meta')
-    .eq('status', 'processing');
+    .eq('status', 'processing').in('agent_id', bootTeam).in('user_id', lastUserIds);
   let requeued = 0, failed = 0, closed = 0, waiting = 0;
   const resumed = new Set(); // conversas cuja msg volta pra fila (texto do aviso parcial)
   for (const m of (orphans ?? []).filter((x) => x.role !== 'assistant')) {
@@ -3538,7 +3546,7 @@ try {
   const since = new Date(Date.now() - 48 * 3600_000).toISOString();
   const { data: lost } = await sb.from('team_demands').select('*')
     .not('callback_session_id', 'is', null).is('callback_sent_at', null)
-    .in('status', ['done', 'error']).gte('finished_at', since);
+    .in('status', ['done', 'error']).in('agent_id', bootTeam).in('user_id', lastUserIds).gte('finished_at', since);
   for (const d of lost ?? []) {
     notifyDemandCallback(d, d.status, d.status === 'done' ? d.result : [d.error, d.result].filter(Boolean).join('\n\n'));
   }
@@ -3551,8 +3559,8 @@ try {
 // viraria loop infinito. started_at nulo = só esperava a raia → volta sem contar.
 try {
   const { data: reThread } = await sb.from('demand_messages')
-    .select('id,demand_id,started_at,interrupts')
-    .eq('status', 'processing');
+    .select('id,demand_id,started_at,interrupts,team_demands!inner(agent_id)')
+    .eq('status', 'processing').in('user_id', lastUserIds).in('team_demands.agent_id', bootTeam);
   let back = 0, dead = 0;
   for (const m of reThread ?? []) {
     if (!m.started_at) {
@@ -3584,7 +3592,7 @@ try {
 // o thread — fica como está; a resposta re-enfileirada acima a finaliza. (Não usar
 // `result` como sinal: "Rodar de novo" mantém o result antigo.)
 try {
-  const { data: doing } = await sb.from('team_demands').select('id').eq('status', 'doing');
+  const { data: doing } = await sb.from('team_demands').select('id').eq('status', 'doing').in('agent_id', bootTeam).in('user_id', lastUserIds);
   if (doing?.length) {
     const { data: pendReplies } = await sb.from('demand_messages').select('demand_id')
       .eq('role', 'user').eq('status', 'pending').in('demand_id', doing.map((x) => x.id));
@@ -3596,7 +3604,7 @@ try {
 } catch (e) { console.error('[boot] reclaim de demandas órfãs falhou:', e.message); }
 
 // Pergunta aberta era de uma execução que morreu; a mensagem re-enfileirada pergunta de novo se precisar.
-await sb.from('chat_questions').update({ status: 'expired' }).eq('status', 'pending');
+await sb.from('chat_questions').update({ status: 'expired' }).eq('status', 'pending').in('user_id', lastUserIds);
 
 // Pesquisa da Captação interrompida recomeça: gravar a mesma empresa de novo só completa dados.
 await sb.from('prospect_searches').update({ status: 'pending' }).eq('status', 'running');
@@ -3610,7 +3618,6 @@ await refreshIndex();
       `índice: ${st.facts} fatos, ${st.withVector} com embedding · fila: ${st.queued}`,
   );
 }
-try { lastTeamIds = await loadTeamIds(); } catch { /* o loop tenta de novo */ }
 startChatPoller();
 startMemorySync();
 startProspectSearches();

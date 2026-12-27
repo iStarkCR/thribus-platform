@@ -114,6 +114,9 @@ export async function stopDemand(id: string): Promise<void> {
   if (error) throw error;
 }
 
+// Texto escrito por agente: a ponte não trata como ordem do Charles (scripts/delegated.mjs).
+export const DELEGATED_TAG = 'delegada';
+
 export async function createDemand(
   userId: string,
   input: {
