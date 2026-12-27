@@ -48,7 +48,8 @@ export function scanGptSkills({ codexHome, appHome }) {
     const cache = join(root, 'plugins/cache');
     for (const market of list(cache)) {
       for (const plugin of list(join(cache, market))) {
-        const versions = list(join(cache, market, plugin)).map((v) => join(cache, market, plugin, v));
+        // Ao lado das versões há um .json de controle, mais novo que elas.
+        const versions = list(join(cache, market, plugin)).map((v) => join(cache, market, plugin, v)).filter((v) => list(join(v, 'skills')).length);
         const latest = versions.sort((a, b) => mtime(b) - mtime(a))[0];
         if (latest) add(join(latest, 'skills'), plugin);
       }

@@ -60,6 +60,7 @@ beforeEach(async () => {
   put('.thribus/codex/skills/.system/imagegen/SKILL.md', '---\nname: imagegen\ndescription: Imagem\n---\n\nx\n');
   put('.codex/skills/.system/imagegen/SKILL.md', '---\nname: imagegen\ndescription: Imagem\n---\n\nx\n');
   put('.codex/plugins/cache/openai/pdf/1.0/skills/pdf/SKILL.md', '---\nname: pdf\ndescription: PDF\n---\n\nx\n');
+  put('.codex/plugins/cache/openai/pdf/.codex-remote-plugin-install.json', '{}'); // mais novo que a versão
   sync = makeSkillSync({ sb: fakeDb(tables), home, sectorWorkspaceOf: async () => 'w', log: { log() {}, error: (...a) => errors.push(a) } });
   await sync.sync();
 });
