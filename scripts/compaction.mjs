@@ -3,6 +3,10 @@
  *
  * Teto = o da própria conversa (slider do chat) ou o padrão do time (/cortex-brain).
  */
+/** Janela ocupada no último passo, a partir do `usage` de uma mensagem do claude. */
+export const contextSize = (u) =>
+  (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.output_tokens || 0);
+
 export const sessionLimit = (sess, teamLimit) => sess?.context_limit_override || teamLimit;
 export const overLimit = (sess, teamLimit) => (sess?.context_tokens || 0) > sessionLimit(sess, teamLimit);
 

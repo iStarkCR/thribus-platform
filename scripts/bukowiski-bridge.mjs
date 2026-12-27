@@ -46,7 +46,7 @@ import {
   configureMemory, refreshIndex, flushQueue, memoryStats, seedBlock, relevantBlock, saveFacts, deactivateFact,
   extractRememberBlocks,
 } from './cortex-memory.mjs';
-import { overLimit, sessionLimit, shouldCompact, summaryCutoff } from './compaction.mjs';
+import { contextSize, overLimit, sessionLimit, shouldCompact, summaryCutoff } from './compaction.mjs';
 import { runCodex, readCodexLimits, codexUnavailable, isGptModel } from './codex-engine.mjs';
 import { makeKeyLock } from './key-lock.mjs';
 import { endsAnswer, makeSteering, userLine } from './steering.mjs';
@@ -1045,7 +1045,10 @@ function runClaude(prompt, opts = {}) {
         return;
       }
       if (evt.type === 'assistant' && evt.message) {
-        if (evt.message.usage) lastAssistantUsage = evt.message.usage;
+        if (evt.message.usage) {
+          lastAssistantUsage = evt.message.usage;
+          if (!evt.parent_tool_use_id) opts.onContext?.(contextSize(evt.message.usage)); // subagente tem janela própria
+        }
       }
       if (evt.type === 'assistant' && evt.message && Array.isArray(evt.message.content)) {
         for (const b of evt.message.content) {
@@ -1104,9 +1107,7 @@ function runClaude(prompt, opts = {}) {
           reject(e);
         } else {
           const lu = lastAssistantUsage;
-          const contextTokens = lu
-            ? (lu.input_tokens || 0) + (lu.cache_creation_input_tokens || 0) + (lu.cache_read_input_tokens || 0) + (lu.output_tokens || 0)
-            : null;
+          const contextTokens = lu ? contextSize(lu) : null;
           resolve({ text: result.text || streamedText, usage: result.usage, sessionId: result.sessionId, contextTokens, usedTools });
         }
         return;
@@ -1561,6 +1562,8 @@ async function processMessageInner(msg, startedAt, carry = null) {
   // Grava o id da sessão do claude ASSIM QUE ela nasce (não só no fim): se a ponte
   // cair no meio, a mensagem re-enfileirada retoma esta sessão com o trabalho feito.
   let liveSession = null; // sessão em que ESTA execução está rodando
+  let liveContext = null; // janela do claude no último passo desta execução
+  if (!gpt) opts.onContext = (tokens) => { liveContext = tokens; };
   opts.cap = { ms: TIMEOUT_MS };
   // A sessão desta conversa ficou com uma tarefa que foi pro time: o chat segue numa cópia.
   const moved = !gpt && !msg.is_voice ? await movedDemand(msg.session_id, resumeId) : null;
@@ -1842,6 +1845,11 @@ async function processMessageInner(msg, startedAt, carry = null) {
       }
       const other = GPT_OWNER_IDS.has(msg.user_id) && swapModel(runModel);
       e.message = limitMessage(engine, planLimits.out(runModel), other && planLimits.out(other));
+    }
+    // Execução que não chegou ao fim também gastou contexto. Sem gravar aqui, o contador
+    // ficava no valor antigo e a conversa nunca compactava (25/12/2026: 753k reais, 183k no painel).
+    if (liveContext && liveSession && !msg.is_voice && msg.session_id) {
+      await sb.from('chat_sessions').update({ context_tokens: liveContext }).eq('id', msg.session_id).then(() => {}, () => {});
     }
     // Timeout: não some em silêncio. Mantém o que já foi escrito e diz o que houve
     // + como seguir (reenviar ou mandar pro quadro, que roda sem teto de chat).
