@@ -33,6 +33,9 @@ const INLINE = new RegExp(
     '|(^|[^\\wÀ-ÿ*\\\\])(\\*(?!(?:\\*\\*)?[\\s.,;:)\\]/])((?:\\*\\*[^*\\n]+\\*\\*|[^*\\n])*(?:\\*\\*[^*\\n]+\\*\\*|[^*\\s]))\\*)(?![\\wÀ-ÿ*])',
   'g',
 );
+// Link pra arquivo do Mac ([x.md](pasta/x.md:12)), comum nas respostas do Claude Code. O
+// painel web não abre arquivo local: mostra o nome, com o caminho no title.
+const LOCAL_LINK = /\[([^[\]\n]+)\]\((?!(?:https?|mailto|tel|anexo|data|javascript):)([^()\n]+(?:\([^()\n]*\)[^()\n]*)*)\)/gi;
 const linkCls = 'text-brand-bright underline underline-offset-2 hover:text-brand break-words';
 
 // Previews: imagem (thumbnail) e PDF (chip). Só http(s) — arquivo local não tem URL.
@@ -51,14 +54,41 @@ function PdfChip({ url }: { url: string }) {
   );
 }
 
+function LocalFile({ label, path }: { label: string; path: string }) {
+  return (
+    <span title={path} className="inline-flex items-baseline gap-1 font-mono text-[0.88em] bg-surface-3 text-brand-bright px-1.5 py-0.5 rounded-md break-all">
+      <FileText size={12} className="shrink-0 self-center" />{label}
+    </span>
+  );
+}
+
+// Código inline fica de fora: `[a](b)` entre crases é exemplo, não link.
 function renderInline(text: string): ReactNode[] {
+  if (!text.includes('](')) return renderSpans(text);
+  const files: { label: string; path: string }[] = [];
+  const marked = text.split(/(`[^`]*`)/).map((part, k) => (k % 2 ? part : part.replace(LOCAL_LINK, (_, label: string, path: string) => {
+    files.push({ label: label.replace(/[`*]/g, ''), path: decodePath(path) });
+    return `\uE000${files.length - 1}\uE001`;
+  }))).join('');
+  return files.length ? renderSpans(marked, files) : renderSpans(text);
+}
+const decodePath = (p: string) => { try { return decodeURIComponent(p); } catch { return p; } };
+
+function renderSpans(text: string, files: { label: string; path: string }[] = []): ReactNode[] {
   const out: ReactNode[] = [];
+  const pushText = (t: string) => {
+    if (!files.length) { out.push(t); return; }
+    t.split(/\uE000(\d+)\uE001/).forEach((part, k) => {
+      if (k % 2) out.push(<LocalFile key={`f${part}`} {...files[Number(part)]} />);
+      else if (part) out.push(part);
+    });
+  };
   let last = 0;
   let key = 0;
   let m: RegExpExecArray | null;
   INLINE.lastIndex = 0;
   while ((m = INLINE.exec(text)) !== null) {
-    if (m.index > last) out.push(text.slice(last, m.index));
+    if (m.index > last) pushText(text.slice(last, m.index));
     if (m[1]) {
       if (isPdfUrl(m[3])) out.push(<PdfChip key={key++} url={m[3]} />);
       else out.push(<a key={key++} href={m[3]} target="_blank" rel="noopener noreferrer" className={linkCls}>{m[2]}</a>);
@@ -71,7 +101,9 @@ function renderInline(text: string): ReactNode[] {
       else out.push(<a key={key++} href={url} target="_blank" rel="noopener noreferrer" className={linkCls}>{url}</a>);
       if (trail) out.push(trail);
     } else if (m[5]) {
-      out.push(<strong key={key++} className="font-semibold text-creme">{m[6]}</strong>);
+      const resume = INLINE.lastIndex;
+      out.push(<strong key={key++} className="font-semibold text-creme">{renderSpans(m[6], files)}</strong>);
+      INLINE.lastIndex = resume;
     } else if (m[7]) {
       const code = m[8];
       // URL dentro de crases → link clicável (mantém o visual mono). Resolve o
@@ -87,12 +119,12 @@ function renderInline(text: string): ReactNode[] {
       // Recursivo pra link/negrito/código dentro do itálico; INLINE é global, então
       // o cursor precisa voltar pra onde estava.
       const resume = INLINE.lastIndex;
-      out.push(<em key={key++} className="italic">{renderInline(m[11] ?? m[14])}</em>);
+      out.push(<em key={key++} className="italic">{renderSpans(m[11] ?? m[14], files)}</em>);
       INLINE.lastIndex = resume;
     }
     last = INLINE.lastIndex;
   }
-  if (last < text.length) out.push(text.slice(last));
+  if (last < text.length) pushText(text.slice(last));
   return out;
 }
 
@@ -107,7 +139,7 @@ function splitRow(line: string): string[] {
 
 const isUl = (l: string) => /^\s*[-*]\s+/.test(l);
 const isOl = (l: string) => /^\s*\d+\.\s+/.test(l);
-const isHeading = (l: string) => /^#{1,4}\s+/.test(l);
+const isHeading = (l: string) => /^#{1,6}\s+/.test(l);
 // Só `-` e `*`: linha de `____` costuma ser campo de assinatura em contrato.
 const isHr = (l: string) => /^\s*([-*])(?:\s*\1){2,}\s*$/.test(l);
 const isQuote = (l: string) => /^\s*>\s?/.test(l);
@@ -443,6 +475,65 @@ function ConfirmCard({ data, onAction }: { data: ConfirmData; onAction?: (t: str
   );
 }
 
+const isItem = (l: string) => (isUl(l) || isOl(l)) && !isHr(l);
+const indentOf = (l: string) => (/^\s*/.exec(l)?.[0] ?? '').replace(/\t/g, '    ').length;
+interface ListItem { text: string; children: ListData[] }
+interface ListData { ordered: boolean; start: number; items: ListItem[]; end: number }
+
+function readList(lines: string[], from: number): ListData {
+  const base = indentOf(lines[from]);
+  const ordered = isOl(lines[from]);
+  const list: ListData = { ordered, start: ordered ? parseInt(lines[from], 10) : 1, items: [], end: from };
+  let i = from;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (line.trim() === '') {
+      // Linha em branco só continua a lista se o próximo conteúdo ainda for dela.
+      let j = i;
+      while (j < lines.length && lines[j].trim() === '') j++;
+      const next = lines[j];
+      if (next === undefined || !isItem(next) || indentOf(next) < base) break;
+      if (indentOf(next) < base + 2 && isOl(next) !== ordered) break;
+      i = j;
+      continue;
+    }
+    const indent = indentOf(line);
+    if (isItem(line)) {
+      if (indent < base) break;
+      const parent = list.items[list.items.length - 1];
+      if (parent && indent >= base + 2) {
+        const child = readList(lines, i);
+        parent.children.push(child);
+        i = child.end;
+        continue;
+      }
+      if (isOl(line) !== ordered) break;
+      list.items.push({ text: line.replace(ordered ? /^\s*\d+\.\s+/ : /^\s*[-*]\s+/, ''), children: [] });
+      i++;
+      continue;
+    }
+    // Texto recuado logo abaixo do item continua o item; tabela e código viram bloco próprio.
+    const parent = list.items[list.items.length - 1];
+    if (indent < base + 2 || parent.children.length || isFence(line) || isTableRow(line) || isHr(line) || isQuote(line)) break;
+    parent.text += `\n${line.trim()}`;
+    i++;
+  }
+  list.end = i;
+  return list;
+}
+
+function List({ list }: { list: ListData }) {
+  const items = list.items.map((it, k) => (
+    <li key={k}>
+      <span className="whitespace-pre-wrap">{renderInline(it.text)}</span>
+      {it.children.map((c, n) => <List key={n} list={c} />)}
+    </li>
+  ));
+  return list.ordered
+    ? <ol start={list.start} className="list-decimal ml-5 my-1 space-y-0.5">{items}</ol>
+    : <ul className="list-disc ml-4 my-1 space-y-0.5">{items}</ul>;
+}
+
 function MarkdownImpl({ text, className, onAction, onOpenArtifact }: { text: string; className?: string; onAction?: (t: string) => void; onOpenArtifact?: (a: { title: string; type?: string; content: string }) => void }) {
   const lines = unescapeProseWhitespace(text.replace(FINAL_MARKER_G, '')).replace(/\r/g, '').split('\n');
   const blocks: ReactNode[] = [];
@@ -582,7 +673,7 @@ function MarkdownImpl({ text, className, onAction, onOpenArtifact }: { text: str
     }
 
     // ── título ───────────────────────────────────────────────────────────
-    const h = line.match(/^(#{1,4})\s+(.*)$/);
+    const h = line.match(/^(#{1,6})\s+(.*)$/);
     if (h) {
       const cls = h[1].length <= 2
         ? 'text-[1.05em] font-bold text-creme mt-2.5 mb-1 first:mt-0'
@@ -599,25 +690,11 @@ function MarkdownImpl({ text, className, onAction, onOpenArtifact }: { text: str
       continue;
     }
 
-    // ── lista não ordenada ───────────────────────────────────────────────
-    if (isUl(line)) {
-      const items: ReactNode[] = [];
-      while (i < lines.length && isUl(lines[i]) && !isHr(lines[i])) {
-        items.push(<li key={i}>{renderInline(lines[i].replace(/^\s*[-*]\s+/, ''))}</li>);
-        i++;
-      }
-      blocks.push(<ul key={key++} className="list-disc ml-4 my-1 space-y-0.5">{items}</ul>);
-      continue;
-    }
-
-    // ── lista ordenada ───────────────────────────────────────────────────
-    if (isOl(line)) {
-      const items: ReactNode[] = [];
-      while (i < lines.length && isOl(lines[i])) {
-        items.push(<li key={i}>{renderInline(lines[i].replace(/^\s*\d+\.\s+/, ''))}</li>);
-        i++;
-      }
-      blocks.push(<ol key={key++} className="list-decimal ml-5 my-1 space-y-0.5">{items}</ol>);
+    // ── lista (com sub-itens, linhas de continuação e linha em branco entre itens) ──
+    if (isItem(line)) {
+      const list = readList(lines, i);
+      blocks.push(<List key={key++} list={list} />);
+      i = list.end;
       continue;
     }
 

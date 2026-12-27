@@ -128,3 +128,61 @@ describe('Markdown — imagem gerada pelo GPT', () => {
     expect(render(`${img}\n\n${img}`).match(/Carregando imagem/g)).toHaveLength(2);
   });
 });
+
+describe('Markdown — link pra arquivo local', () => {
+  it.each([
+    ['[a.md](a.md)', 'a.md', 'a.md'],
+    ['[Bar.tsx:42](app/Bar.tsx:42)', 'app/Bar.tsx:42', 'Bar.tsx:42'],
+    ['- **[a.md](docs/a.md)**: o plano', 'docs/a.md', 'a.md'],
+    ['[x](/Users/c/THRIBUS TECH - SISTEMAS/x.md)', '/Users/c/THRIBUS TECH - SISTEMAS/x.md', 'x'],
+    ['*veja [x](pasta%20nova/x.md)*', 'pasta nova/x.md', 'x'],
+  ])('%j', (text, path, label) => {
+    const html = render(text);
+    expect(html).toContain(`title="${path}"`);
+    expect(html).toContain(`${label}</span>`);
+    expect(html).not.toContain('](');
+    expect(html).not.toContain('**');
+  });
+
+  it('link web segue clicável, e exemplo em código fica como está', () => {
+    expect(render('**[site](https://a.com)**')).toMatch(/<strong[^>]*><a href="https:\/\/a\.com"/);
+    expect(render('use `[a](b.md)` assim')).toContain('[a](b.md)');
+    expect(render('[m](mailto:a@b.c)')).not.toContain('title=');
+  });
+
+  it('entrada hostil não trava', () => {
+    const t0 = performance.now();
+    for (const s of ['[a](', '[a](b(', '[', '](', '[a](b (c) ']) render(s.repeat(5000));
+    expect(performance.now() - t0).toBeLessThan(2000);
+  });
+});
+
+describe('Markdown — listas', () => {
+  it('sub-item fica dentro do item, e a numeração segue', () => {
+    const html = render('1. um\n   - a\n   - b\n2. dois');
+    expect(html.match(/<ol/g)).toHaveLength(1);
+    expect(html).toMatch(/um<\/span><ul[^>]*><li>.*?a<\/span><\/li>.*?b<\/span><\/li><\/ul><\/li>/);
+  });
+
+  it('linha em branco entre itens não reinicia a contagem', () => {
+    const html = render('1. um\n\n2. dois\n\n3. três\n\nfim');
+    expect(html.match(/<ol/g)).toHaveLength(1);
+    expect(html.match(/<li/g)).toHaveLength(3);
+    expect(html).toMatch(/<p[^>]*>fim/);
+  });
+
+  it('lista interrompida por código continua do número certo', () => {
+    expect(render('1. um\n```\nx\n```\n2. dois')).toContain('<ol start="2"');
+  });
+
+  it('continuação recuada fica no item; texto sem recuo vira parágrafo', () => {
+    const html = render('- a\n  segue\nfora');
+    expect(html).toContain('a\nsegue</span>');
+    expect(html).toMatch(/<p[^>]*>fora/);
+  });
+
+  it('recuo, tipo trocado e item solto não perdem texto nem travam', () => {
+    const html = render('  - a\n- b\n1. c\n\n\n- d\n      - e\n  - f\n\n| x |');
+    for (const t of ['a', 'b', 'c', 'd', 'e', 'f']) expect(html).toContain(`>${t}</span>`);
+  });
+});
