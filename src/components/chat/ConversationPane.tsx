@@ -7,6 +7,7 @@ import { AlertTriangle, AppWindow, ArrowDown, ArrowLeftToLine, ArrowRight, FileD
 import { ArtifactPanel } from '@/components/chat/ArtifactPanel';
 import { AskCard } from '@/components/chat/AskCard';
 import { AttachmentChips } from '@/components/chat/AttachmentChips';
+import { LostRuns } from '@/components/chat/CommandBlock';
 import { PaneMessage, type Outgoing } from '@/components/chat/PaneMessage';
 import { ReplyQuote } from '@/components/chat/ReplyQuote';
 import { CodeError } from '@/components/code/CodeStates';
@@ -272,6 +273,7 @@ export function ConversationPane({ session, userId, agentName, onClose, onOpenMa
                     onAdjustPlan={onAdjustPlan}
                   />
                 ))}
+                {messages && messages.length > 0 && <LostRuns scope={session.id} onAction={onText} />}
                 {waiting && !question && (stale ? (
                   <div role="status" className="flex items-start gap-2.5 rounded-xl border border-semantic-amber/30 bg-semantic-amber/10 px-3.5 py-3 text-[13px] text-creme-dim">
                     <AlertTriangle size={15} className="mt-0.5 shrink-0 text-semantic-amber" />

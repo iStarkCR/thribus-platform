@@ -14,8 +14,10 @@ import { AlertTriangle, AppWindow, ChevronRight, FileText, FolderOpen, Check, Lo
 import { CodeViewer } from '@/components/shared/CodeViewer';
 import { Chart } from '@/components/shared/Chart';
 import { GeneratedImage } from '@/components/shared/GeneratedImage';
+import { CommandBlock } from '@/components/chat/CommandBlock';
 import { ReviewCard } from '@/components/code/ReviewCard';
 import { toReview } from '@/lib/review';
+import { singleCommand } from '@/lib/shellCommand';
 import { LocalPathContext, isPathCode, isPathLink } from '@/components/shared/LocalPathContext';
 import { useAppStore } from '@/hooks/useAppStore';
 import { useArtifactPanel, type ArtifactRef } from '@/hooks/useArtifactPanel';
@@ -597,6 +599,7 @@ function List({ list }: { list: ListData }) {
 function MarkdownImpl({ text, className, onAction, onOpenArtifact }: { text: string; className?: string; onAction?: (t: string) => void; onOpenArtifact?: (a: ArtifactRef) => void }) {
   const lines = unescapeProseWhitespace(text.replace(FINAL_MARKER_G, '')).replace(/\r/g, '').split('\n');
   const blocks: ReactNode[] = [];
+  const commands: string[] = [];
   let i = 0;
   let key = 0;
 
@@ -635,6 +638,13 @@ function MarkdownImpl({ text, className, onAction, onOpenArtifact }: { text: str
             const artifact = toArtifact(data);
             if (artifact) { blocks.push(<ArtifactChip key={key++} data={artifact} onOpen={onOpenArtifact} />); i = j + 1; continue; }
           }
+        }
+        const command = singleCommand(lang, body);
+        if (command) {
+          blocks.push(<CommandBlock key={key++} command={command} text={body} nth={commands.filter((c) => c === command).length} onAction={onAction} />);
+          commands.push(command);
+          i = j + 1;
+          continue;
         }
         blocks.push(
           <div key={key++} className="my-2">
