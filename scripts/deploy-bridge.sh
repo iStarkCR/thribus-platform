@@ -21,7 +21,7 @@ LABEL="com.thribus.bukowiski-bridge"
 # A ponte importa os módulos de memória por caminho relativo — os três sobem juntos
 # (antes só a ponte era copiada e o memory.mjs de produção divergia do repo).
 # Idem o motor GPT (codex-engine) e a trava por pasta (key-lock).
-FILES=(bukowiski-bridge.mjs memory.mjs cortex-memory.mjs compaction.mjs codex-engine.mjs key-lock.mjs engine-swap.mjs steering.mjs claude-run.mjs session-cost.mjs run-progress.mjs artifacts.mjs local-files.mjs to-team.mjs chat-images.mjs gpt-relay.mjs mcp-relay.mjs ask-relay.mjs plan-gate.mjs turn-extras.mjs work-files.mjs code-work.mjs code-pr.mjs code-preview.mjs code-requests.mjs prospect-search.mjs skills-catalog.mjs skills-sync.mjs gpt-skills.mjs tools-catalog.mjs tools-sync.mjs connections.mjs mcp-oauth.mjs apps-catalog.mjs internal-access.mjs delegated.mjs autonomia.md)
+FILES=(bukowiski-bridge.mjs memory.mjs cortex-memory.mjs compaction.mjs codex-engine.mjs key-lock.mjs engine-swap.mjs steering.mjs claude-run.mjs session-cost.mjs run-progress.mjs artifacts.mjs local-files.mjs to-team.mjs chat-images.mjs gpt-relay.mjs mcp-relay.mjs ask-relay.mjs plan-gate.mjs turn-extras.mjs work-files.mjs code-work.mjs code-pr.mjs code-preview.mjs code-requests.mjs prospect-search.mjs skills-catalog.mjs skills-sync.mjs gpt-skills.mjs tools-catalog.mjs tools-sync.mjs connections.mjs mcp-oauth.mjs apps-catalog.mjs internal-access.mjs delegated.mjs room.mjs autonomia.md)
 
 # Roteador do modo Auto: TS compilado num .mjs. Ficou cinco meses parado numa cópia velha
 # porque nada o recompilava; agora sobe junto.
@@ -84,6 +84,9 @@ for probe in "run_events?select=parent_tool_use_id,data&limit=1" "artifact_versi
   code=$(curl -s -o /dev/null -w '%{http_code}' "$SUPA_URL/rest/v1/$probe" -H "apikey: $SUPA_KEY" -H "Authorization: Bearer $SUPA_KEY")
   [ "$code" = "200" ] || { echo "❌ schema desatualizado ($probe → HTTP $code). Aplique supabase/migrations/20261227_chat_workspace.sql antes. Produção intacta."; exit 1; }
 done
+# Sala: a ponte lê os convidados da conversa em toda mensagem.
+code=$(curl -s -o /dev/null -w '%{http_code}' "$SUPA_URL/rest/v1/chat_session_guests?select=session_id&limit=1" -H "apikey: $SUPA_KEY" -H "Authorization: Bearer $SUPA_KEY")
+[ "$code" = "200" ] || { echo "❌ sem a tabela chat_session_guests (HTTP $code). Aplique supabase/migrations/20261228_chat_room.sql antes. Produção intacta."; exit 1; }
 echo "✅ schema ok"
 [ -f "${BRIDGE_CODEX_HOME:-$HOME/.thribus/codex}/auth.json" ] || echo "⚠️  GPT sem login na ponte — o chat do Claude segue normal; o GPT avisa até o login ser feito."
 

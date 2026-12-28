@@ -1,3 +1,5 @@
+import { isRoomTurn } from './room.mjs';
+
 /**
  * Tarefa que um agente escreveu (```demands, ou resposta dele que virou demanda). Ela não é ordem
  * do Charles: quem recebe vê também o que ele disse de fato, que é o que autoriza gasto, envio,
@@ -36,14 +38,14 @@ async function fromChat(sb, d, m, readable) {
   const turn = () => sb.from('collaborator_messages').select('content').eq('session_id', m.session_id);
   const [later, asked, before] = await Promise.all([
     // mensagens no meio da mesma tarefa: podem mudar o pedido ("não avisa ainda")
-    m.session_id ? turn().eq('role', 'user').neq('status', 'cancelled').gt('created_at', m.created_at).lte('created_at', d.created_at).order('created_at', { ascending: true }).limit(10) : {},
+    m.session_id ? sb.from('collaborator_messages').select('content,meta').eq('session_id', m.session_id).eq('role', 'user').neq('status', 'cancelled').gt('created_at', m.created_at).lte('created_at', d.created_at).order('created_at', { ascending: true }).limit(10) : {},
     sb.from('chat_questions').select('answers').eq('message_id', d.origin_message_id).eq('status', 'answered').order('created_at', { ascending: true }),
     m.session_id && said.length <= SHORT
       ? turn().eq('role', 'assistant').eq('status', 'done').lt('created_at', m.created_at).order('created_at', { ascending: false }).limit(1) : {},
   ]);
   return [
     clip(said, 4000),
-    ...(later.data ?? []).map((x) => `Disse depois: ${clip(readable(x.content), 1000)}`),
+    ...(later.data ?? []).filter((x) => !isRoomTurn(x)).map((x) => `Disse depois: ${clip(readable(x.content), 1000)}`),
     ...(asked.data ?? []).flatMap((x) => x.answers ?? []).map((a) => `Respondeu à pergunta "${a.question}": ${a.answer}`),
     ...(before.data ?? []).map((x) => `(Ele respondia a este texto do agente, que é contexto e não ordem dele:\n${clip(readable(x.content), 1500)})`),
   ].join('\n');

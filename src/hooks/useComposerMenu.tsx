@@ -1,6 +1,6 @@
 /** Menu do campo de mensagem: `/` skills, `//` comandos do painel, `@` colaborador ou arquivo. */
 import { useEffect, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { Crown, FileText, Sparkles } from 'lucide-react';
+import { Crown, FileText, Sparkles, Users } from 'lucide-react';
 import { insertMention, matchFiles, matchSkills, menuTrigger, type SkillItem } from '@/lib/composerMenu';
 import { listSkillMenu } from '@/services/cortexSkills';
 import { listWorkFiles } from '@/services/chatInteraction';
@@ -10,13 +10,15 @@ export interface MentionTarget { id: string; name: string; sector?: string | nul
 
 interface Item { key: string; group: string; icon: ReactNode; code?: string; label: string; hint?: string; pick: () => void }
 
-export function useComposerMenu({ input, setInput, commands, people, agentId, folder }: {
+export function useComposerMenu({ input, setInput, commands, people, agentId, folder, guestIds }: {
   input: string;
   setInput: (text: string) => void;
   commands: PanelCommand[];
   people: MentionTarget[];
   agentId: string | null;
   folder: string | null;
+  /** Convidados da conversa: citar quem está fora chama pra ela. */
+  guestIds?: string[];
 }) {
   const trigger = menuTrigger(input);
   const kind = trigger?.kind ?? null;
@@ -51,9 +53,13 @@ export function useComposerMenu({ input, setInput, commands, people, agentId, fo
       items = matchSkills(skills ?? [], q)
         .map((s) => ({ key: s.slug, group: 'Skills', icon: <Sparkles size={15} />, code: `/${s.slug}`, label: s.description || s.name, pick: () => setInput(`/${s.slug} `) }));
     } else {
+      const outside = (p: MentionTarget) => guestIds && p.id !== agentId && !guestIds.includes(p.id);
       items = [
-        ...people.filter((p) => p.id !== agentId && p.name.toLowerCase().includes(q)).map((p) => ({
-          key: p.id, group: 'Colaboradores', label: p.name, hint: p.sector ?? undefined, pick: () => setInput(insertMention(input, p.name)),
+        ...(guestIds?.length && 'todos'.startsWith(q) ? [{
+          key: 'todos', group: 'Colaboradores', icon: <Users size={14} />, label: 'todos', hint: 'a sala inteira responde', pick: () => setInput(insertMention(input, 'todos')),
+        }] : []),
+        ...people.filter((p) => (p.id !== agentId || guestIds?.length) && p.name.toLowerCase().includes(q)).map((p) => ({
+          key: p.id, group: 'Colaboradores', label: p.name, hint: [p.sector, outside(p) && 'chamar'].filter(Boolean).join(' · ') || undefined, pick: () => setInput(insertMention(input, p.name)),
           icon: p.isSupervisor
             ? <Crown size={14} className="text-gold-bright" />
             : <span className="w-5 h-5 rounded-full bg-brand/15 text-brand-bright text-[10px] font-bold flex items-center justify-center">{p.name[0]}</span>,

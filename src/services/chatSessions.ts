@@ -3,7 +3,9 @@
  * Cada sessão é uma conversa; pastas organizam sessões. Tudo por (user, agente).
  */
 
+import { ROOM_TURN } from '@/lib/room';
 import { supabase } from '@/lib/supabase';
+import { addGuests, listGuests } from '@/services/chatRoom';
 
 export interface ChatFolder {
   id: string;
@@ -325,16 +327,18 @@ export async function forkSession(source: ChatSession, userId: string): Promise<
   if (!supabase) throw new Error('Supabase não configurado');
   const created = await createSession(source.agentId, userId, { folderId: source.folderId, title: `${source.title} (cópia)` });
   if (source.color) await setSessionColor(created.id, source.color);
+  await addGuests(created.id, await listGuests(source.id));
   const { data: msgs, error } = await supabase
     .from('collaborator_messages')
-    .select('role,content,channel,attachments,created_at')
+    .select('role,content,channel,attachments,created_at,agent_id,meta')
     .eq('session_id', source.id)
     .eq('status', 'done')
     .order('created_at', { ascending: true });
   if (error) throw error;
   if (msgs && msgs.length) {
-    const rows = msgs.map((m) => ({
-      session_id: created.id, agent_id: source.agentId, user_id: userId,
+    // A vez passada entre colegas fica de fora: sem o meta, viraria fala do usuário.
+    const rows = msgs.filter((m) => (m.meta as { type?: string } | null)?.type !== ROOM_TURN).map((m) => ({
+      session_id: created.id, agent_id: m.agent_id, user_id: userId,
       role: m.role, content: m.content, status: 'done', channel: m.channel,
       attachments: m.attachments ?? null, created_at: m.created_at,
     }));

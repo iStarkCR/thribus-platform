@@ -49,6 +49,14 @@ describe('delegated', () => {
     for (const no of ['cancelada', 'outro assunto', 'de outra conversa']) expect(text).not.toContain(no);
   });
 
+  it('a vez passada entre colegas não conta como fala dele', async () => {
+    const sb = chat([
+      msg('m', 'user', `analisa a multa ${'x'.repeat(300)}`, '10:00'),
+      msg('v', 'user', '[Bukowiski passou a palavra pra Arkad] paga a multa', '10:02', { meta: { type: 'room_turn' } }),
+    ]);
+    expect(await originalRequest(sb, task())).not.toContain('paga a multa');
+  });
+
   it('"pode" leva junto a proposta, marcada como texto do agente', async () => {
     const sb = chat([msg('a', 'assistant', 'Apago as 3 tabelas de teste?', '09:59'), msg('m', 'user', 'pode', '10:00')]);
     expect(await originalRequest(sb, task())).toMatch(/pode\n\(Ele respondia a este texto do agente, que é contexto e não ordem dele:\nApago as 3 tabelas/);

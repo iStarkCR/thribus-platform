@@ -72,6 +72,7 @@ import { makePreviews } from './code-preview.mjs';
 import { makeCodeRequests } from './code-requests.mjs';
 import { DELEGATED_TAG, isDelegated, originalRequest } from './delegated.mjs';
 import { loadInternal } from './internal-access.mjs';
+import { isRoomTurn, nextTurn, roomMembers, roomNote, speakerOf, splitPass, turnRequest, turnText } from './room.mjs';
 import { runQueuedSearch } from './prospect-search.mjs';
 import { makeSkillSync } from './skills-sync.mjs';
 import { withGptApps } from './tools-catalog.mjs';
@@ -927,11 +928,12 @@ function parseReplyContent(content) {
   return { reply: null, body: content || '' };
 }
 // Monta o corpo da mensagem já com o contexto da citação (se houver).
-function applyReplyContext(content) {
+function applyReplyContext(content, agentId = null) {
   const { reply, body: raw } = parseReplyContent(content);
   const body = stripMention(raw) || raw;
   if (!reply) return body;
-  const origem = reply.role === 'assistant' ? 'uma resposta SUA anterior' : 'uma mensagem anterior do Charles';
+  const colleague = reply.agentId && agentId && reply.agentId !== agentId ? reply.by || 'um colega da sala' : null;
+  const origem = reply.role !== 'assistant' ? 'uma mensagem anterior do Charles' : colleague ? `uma resposta de ${colleague}` : 'uma resposta SUA anterior';
   return `[O Charles está respondendo a ${origem}: "${reply.text}"]\n\n${body}`;
 }
 
@@ -994,7 +996,7 @@ async function demandMemory(agentId, query) {
   return [seed.text, rel.text].filter(Boolean).join('\n\n');
 }
 
-function buildPrompt(agent, history, content, seed = null, memoryBlock = '') {
+function buildPrompt(agent, history, content, seed = null, memoryBlock = '', { names = null, roomTurn = false } = {}) {
   let ctx = '';
   if (seed) {
     // Sessão compactada: o modelo NÃO tem o histórico completo — o resumo curado
@@ -1009,7 +1011,7 @@ function buildPrompt(agent, history, content, seed = null, memoryBlock = '') {
       // texto legível ("[respondendo a: …] corpo") em vez de vazar o marcador cru.
       const { reply, body } = parseReplyContent(m.content);
       const c = forModel(reply ? `[resp. a: "${reply.text}"] ${body}` : body);
-      return `${m.role === 'user' ? 'Charles' : agent.name}: ${c}`;
+      return `${speakerOf(m, names, agent.name)}: ${c}`;
     })
     .join('\n');
   // Com resumo, o histórico são só as mensagens DEPOIS da compactação (antes elas
@@ -1020,7 +1022,7 @@ function buildPrompt(agent, history, content, seed = null, memoryBlock = '') {
       : `Histórico recente da conversa:\n${transcript}\n\n`;
   }
   const mem = memoryBlock ? `${memoryBlock}\n\n` : '';
-  const task = `${mem}${ctx}Nova mensagem do Charles:\n${forModel(content)}`;
+  const task = `${mem}${ctx}${roomTurn ? 'Sua vez na conversa:' : 'Nova mensagem do Charles:'}\n${forModel(content)}`;
 
   if (agent.id === BUKOWISKI_ID) {
     return bukowiskiPersona().replace('$ARGUMENTS', task);
@@ -1488,34 +1490,65 @@ function announceSwap(swap, onEvent) {
   onEvent({ kind: 'tool_result', toolUseId: id, result: swap.model });
 }
 
-// Conversa com os dois motores: cada um tem a própria sessão e só viu os próprios
-// turnos. Ao retomar, recebe o que o outro respondeu desde a última vez que falou aqui.
+// Conversa com os dois motores, ou com mais de um colaborador: cada um tem a própria sessão e só
+// viu os próprios turnos. Ao retomar, recebe o que foi dito desde a última vez que falou aqui.
 const HANDOFF_MSG_CHARS = 4000;
+const ROOM_MSG_CHARS = 12_000; // na sala a fala do colega é o assunto, não só contexto
 const engineOf = (meta) => (meta?.engine === 'gpt' ? 'gpt' : 'claude');
-async function otherEngineTurns(msg, engine, agent) {
+async function missedTurns(msg, engine, agent, names = null) {
   const { data } = await sb.from('collaborator_messages')
-    .select('role,content,meta')
+    .select('role,content,meta,agent_id')
     .eq('session_id', msg.session_id).neq('id', msg.id).neq('role', 'system')
     .or('role.eq.user,status.eq.done')
     .order('created_at', { ascending: false })
     .limit(HISTORY);
   const gap = [];
   for (const m of data ?? []) {
-    if (m.meta?.type) continue; // retorno de demanda: não é turno de nenhum dos dois
-    if (m.role === 'assistant' && engineOf(m.meta) === engine) break;
+    if (m.meta?.type) continue; // retorno de demanda ou vez passada: não é fala de ninguém
+    if (m.role === 'assistant' && engineOf(m.meta) === engine && (!names || m.agent_id === msg.agent_id)) break;
     gap.push(m);
   }
   if (!gap.some((m) => m.role === 'assistant')) return '';
+  const max = names ? ROOM_MSG_CHARS : HANDOFF_MSG_CHARS;
   const lines = gap.reverse().map((m) => {
     const body = forModel(parseReplyContent(m.content).body.replace(/<!--[\s\S]*?-->/g, '').trim());
-    return `${m.role === 'user' ? 'Charles' : agent.name}: ${body.length > HANDOFF_MSG_CHARS ? `${body.slice(0, HANDOFF_MSG_CHARS)}…` : body}`;
+    return `${speakerOf(m, names, agent.name)}: ${body.length > max ? `${body.slice(0, max)}…` : body}`;
   });
-  return `[Enquanto isso, nesta conversa, com o ${engine === 'gpt' ? 'Claude' : 'GPT'} no seu lugar (siga daqui, sem refazer):\n${lines.join('\n')}]\n\n`;
+  const how = names ? 'dito desde a sua última fala' : `com o ${engine === 'gpt' ? 'Claude' : 'GPT'} no seu lugar`;
+  return `[Enquanto isso, nesta conversa, ${how} (siga daqui, sem refazer):\n${lines.join('\n')}]\n\n`;
+}
+
+// ── Sala (room.mjs) ──────────────────────────────────────────────────────────
+// null = conversa que nunca teve convidado. Quem já saiu conta pra saber quem disse o quê.
+async function loadRoom(sessionId, hostId) {
+  if (!sessionId) return null;
+  const { data: guests, error } = await sb.from('chat_session_guests')
+    .select('agent_id,claude_session_id,codex_thread_id,context_tokens,left_at')
+    .eq('session_id', sessionId).order('joined_at', { ascending: true });
+  if (error) throw new Error(`sala: ${error.message}`);
+  if (!guests.length) return null;
+  const { data: people, error: peopleError } = await sb.from('agents').select('id,name,sector').in('id', [hostId, ...guests.map((g) => g.agent_id)]);
+  if (peopleError) throw new Error(`sala: ${peopleError.message}`);
+  const byId = new Map(people.map((p) => [p.id, p]));
+  const here = guests.filter((g) => !g.left_at && lastTeamIds.has(g.agent_id)).map((g) => byId.get(g.agent_id)).filter(Boolean);
+  return { guests, names: new Map(people.map((p) => [p.id, p.name])), members: roomMembers(byId.get(hostId), here) };
+}
+// A vez do próximo vira uma linha na fila. Sem isto gravado a rodada para, então erro vai pro log.
+async function passTurn(msg, turn, room) {
+  const text = turnText(room.names.get(msg.agent_id), room.names.get(turn.agentId), turn.ask);
+  const { error } = await sb.from('collaborator_messages').insert({
+    session_id: msg.session_id, agent_id: turn.agentId, user_id: msg.user_id, role: 'user', content: text, status: 'pending',
+    channel: msg.channel, attachments: msg.attachments ?? null, meta: { ...turn.meta, room: { ...turn.meta.room, ask: turn.ask } },
+  });
+  if (error) console.error(`[sala] passar a vez em ${msg.session_id}:`, error.message);
+  else console.log(`[sala] ${text.slice(0, 120)}`);
 }
 
 const engineChoice = (sess) => `${sess?.model_override ?? ''}|${sess?.effort_override === 'ultra' ? 'ultra' : ''}`;
+const runChoice = (sess, msg) => `${engineChoice(sess)}|${msg.agent_id}`; // na sala, mensagem pra um não entra na tarefa do outro
 const steering = makeSteering({
   async prepare(msg, model) {
+    if (isRoomTurn(msg) || msg.meta?.room) return null; // rodada da sala: cada um fala na sua vez
     if (isPlan(msg)) return null; // a tarefa rodando pode editar; o plano roda sozinho, travado
     const [{ data: cur }, { data: sess }] = await Promise.all([
       sb.from('collaborator_messages').select('status').eq('id', msg.id).maybeSingle(),
@@ -1523,14 +1556,14 @@ const steering = makeSteering({
     ]);
     // Trocou o modelo da conversa, ou ligou ou desligou o Ultracode, depois que a tarefa começou:
     // quer a resposta no novo.
-    if (cur?.status !== 'processing' || engineChoice(sess) !== model) return null;
+    if (cur?.status !== 'processing' || runChoice(sess, msg) !== model) return null;
     const { body } = parseReplyContent(msg.content);
     if (engineMention(body) === 'gpt' || asksUltracode(body)) return null; // a execução em andamento não troca de motor nem de modo
     const files = await downloadAttachments(msg);
     return (
       '[O Charles mandou isto ENQUANTO você trabalha. Se muda, corrige ou interrompe a tarefa, ajuste o rumo agora; ' +
       'se é outro assunto, atenda também sem abandonar a tarefa. A resposta final tem que cobrir os dois.]\n\n' +
-      skillNote(body, skillExists) + applyReplyContext(msg.content) + attachNote(files)
+      skillNote(body, skillExists) + applyReplyContext(msg.content, msg.agent_id) + attachNote(files)
     );
   },
   onRead(msg, runMsgId) {
@@ -1651,6 +1684,20 @@ async function processMessageInner(msg, startedAt, carry = null) {
     .eq('id', msg.session_id)
     .maybeSingle()).data;
   let sess = await loadSess();
+  // Convidado da sala: a conversa (pasta, modelo, resumo) é a mesma, a sessão do motor é dele.
+  const room = await loadRoom(msg.session_id, sess?.agent_id);
+  const guest = room && msg.agent_id !== sess.agent_id ? room.guests.find((g) => g.agent_id === msg.agent_id) : null;
+  if (room && msg.agent_id !== sess.agent_id && (!guest || guest.left_at)) throw new Error(`${agent.name} não está nesta conversa. Chame de novo e reenvie.`);
+  if (guest) sess = { ...sess, claude_session_id: guest.claude_session_id, codex_thread_id: guest.codex_thread_id, context_tokens: guest.context_tokens };
+  const seat = guest ? `${msg.session_id}:${msg.agent_id}` : msg.session_id; // chave do que a ponte lembra por sessão do motor
+  const saveSeat = (patch) => (guest
+    ? sb.from('chat_session_guests').update(patch).eq('session_id', msg.session_id).eq('agent_id', msg.agent_id)
+    : sb.from('chat_sessions').update(patch).eq('id', msg.session_id));
+  const roomTurn = isRoomTurn(msg);
+  // Quem recebeu a vez de um colega responde ao pedido do Charles que abriu a rodada.
+  const originId = (roomTurn && msg.meta.room?.origin) || msg.id;
+  const original = roomTurn ? (await sb.from('collaborator_messages').select('content').eq('id', originId).eq('role', 'user').maybeSingle()).data?.content ?? '' : '';
+  const said = roomTurn ? original : msg.content;
   // Conversa lateral: nasce de uma cópia da sessão do claude da principal, que pode estar rodando.
   const side = Boolean(sess?.side_of);
   const parent = side ? (await sb.from('chat_sessions').select('claude_session_id,context_seed,compacted_at').eq('id', sess.side_of).maybeSingle()).data : null;
@@ -1670,20 +1717,20 @@ async function processMessageInner(msg, startedAt, carry = null) {
   let routing = null;
   if (sess?.model_override && !msg.is_voice) {
     runModel = sess.model_override;
-    runEffort = asksUltracode(parseReplyContent(msg.content).body) ? 'ultra' : sess.effort_override || BRAIN.effort;
+    runEffort = asksUltracode(parseReplyContent(said).body) ? 'ultra' : sess.effort_override || BRAIN.effort;
     routing = { model: runModel, effort: effortApplies(runModel) ? runEffort : null, tier: null, reason: 'pin manual (sessão)' };
     console.log(`[router] ${runModel}${routing.effort ? ' · ' + routing.effort : ''} (pin manual — sessão)`);
   } else if (route && !msg.is_voice) {
     const hasImage = files.some((f) => /^image\//.test(f.mime));
-    const sticky = stickyByCortexSession.get(msg.session_id) || stickyByCortexSession.get(sess?.side_of) || null;
-    const rt = route({ text: parseReplyContent(msg.content).body, hasImage, currentModel: sticky?.model, currentEffort: sticky?.effort, profile: 'painel' });
+    const sticky = stickyByCortexSession.get(seat) || stickyByCortexSession.get(sess?.side_of) || null;
+    const rt = route({ text: parseReplyContent(roomTurn ? msg.meta.room?.ask || original : msg.content).body, hasImage, currentModel: sticky?.model, currentEffort: sticky?.effort, profile: 'painel' });
     runModel = rt.model;
     runEffort = rt.effort || BRAIN.effort; // route() devolve effort null em modelo sem esforço
-    if (rt.stickyModel && msg.session_id) stickyByCortexSession.set(msg.session_id, { model: rt.stickyModel, effort: rt.stickyEffort });
+    if (rt.stickyModel && msg.session_id) stickyByCortexSession.set(seat, { model: rt.stickyModel, effort: rt.stickyEffort });
     routing = { model: runModel, effort: effortApplies(runModel) ? runEffort : null, tier: rt.tier, reason: rt.reason };
     console.log(`[router] ${runModel}${routing.effort ? ' · ' + routing.effort : ''} (${rt.tier} — ${rt.reason})${sticky ? ` · sticky=${sticky.model}` : ''}`);
   }
-  const mention = msg.is_voice ? null : engineMention(parseReplyContent(msg.content).body);
+  const mention = msg.is_voice ? null : engineMention(parseReplyContent(said).body);
   const viaMention = Boolean(mention) && mention !== engineOfModel(runModel) && Boolean(swapModel(runModel));
   if (viaMention) {
     if (!effortApplies(runModel)) runEffort = 'medium';
@@ -1712,7 +1759,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
   // a mensagem que estava na fila respondia numa sessão nova só com as últimas mensagens e
   // o resumo, feito depois, não via essa resposta. O Codex compacta sozinho.
   const teamLimit = BRAIN.contextLimitTokens || CONTEXT_RESET_TOKENS;
-  if (!gpt && !msg.is_voice && sess?.source === 'panel' && sess.claude_session_id && overLimit(sess, teamLimit)) {
+  if (!guest && !gpt && !msg.is_voice && sess?.source === 'panel' && sess.claude_session_id && overLimit(sess, teamLimit)) {
     console.log(`[contexto ${sess.context_tokens} > teto ${sessionLimit(sess, teamLimit)} → compacta antes de responder]`);
     await compactSession(msg.session_id, agent).catch((e) => console.error(`[compact erro] sessão ${msg.session_id}:`, e.message));
     const { data: still } = await sb.from('collaborator_messages').select('status').eq('id', msg.id).maybeSingle();
@@ -1745,7 +1792,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
   // Reply/quote: injeta o contexto da mensagem citada (se houver marcador).
   // O que foi resolvido por voz (sessão separada) entra como contexto na próxima
   // mensagem de texto, pra sessão principal não perder o fio.
-  const backlog = !msg.is_voice ? voiceBacklog.get(msg.session_id) : null;
+  const backlog = !msg.is_voice && !guest ? voiceBacklog.get(msg.session_id) : null; // o convidado lê a voz no histórico
   const voiceContext = backlog?.length
     ? `[Enquanto isso, por voz:\n${backlog.map((t) => `Charles: ${t.q}\n${agent.name}: ${t.a}`).join('\n')}]\n\n`
     : '';
@@ -1756,7 +1803,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
     ? '[SISTEMA — a ponte reiniciou NO MEIO da execução desta mensagem. Retome de onde parou: ' +
       'confira o que já foi feito antes de refazer (não repita ação com efeito externo) e conclua.]\n\n'
     : '';
-  const callbacks = msg.is_voice ? { ctx: '', rows: [] } : await takeDemandCallbacks(msg.session_id);
+  const callbacks = msg.is_voice || guest ? { ctx: '', rows: [] } : await takeDemandCallbacks(msg.session_id);
   const swapped = swap ? swapNote({ ...swap, steps: carry?.log.steps, partial: carry?.partial }) : '';
   if (gpt) shareWithGpt(files);
   const mainAttach = attachNote(files, gpt);
@@ -1768,25 +1815,29 @@ async function processMessageInner(msg, startedAt, carry = null) {
     const own = await downloadAttachments(m);
     if (gpt) shareWithGpt(own);
     files.push(...own);
-    steeredCtx += `\n\n[O Charles mandou isto DURANTE a tarefa, atenda junto:]\n${applyReplyContext(m.content)}${attachNote(own, gpt)}`;
+    steeredCtx += `\n\n[O Charles mandou isto DURANTE a tarefa, atenda junto:]\n${applyReplyContext(m.content, msg.agent_id)}${attachNote(own, gpt)}`;
   }
   const { body: typed } = parseReplyContent(msg.content);
   const canPick = !gpt && !msg.is_voice && typed.trimStart().startsWith('/') ? await skills.slugsFor(msg.agent_id) : null;
   const picked = canPick ? skillNote(typed, (slug) => canPick.has(slug)) : '';
+  const inRoom = room && !msg.is_voice;
+  const request = roomTurn
+    ? turnRequest({ from: room?.names.get(msg.meta.room?.from) ?? 'Um colega', ask: msg.meta.room?.ask, original: applyReplyContext(original, msg.agent_id) })
+    : applyReplyContext(msg.content, msg.agent_id);
   const content = localizeImages(
-    recoveredNote + swapped + callbacks.ctx + voiceContext + (side ? SIDE_NOTE : '') + picked + applyReplyContext(msg.content) +
+    recoveredNote + swapped + callbacks.ctx + voiceContext + (side ? SIDE_NOTE : '') + (inRoom ? roomNote({ members: room.members, agent, msg }) : '') + picked + request +
     mainAttach + steeredCtx + voiceNote + (plan ? PLAN_NOTE : ''), ATTACH_DIR);
   // Só na retomada: sessão nova já nasce com o histórico recente dos dois.
-  const handoff = resumeId && !msg.is_voice && sess?.codex_thread_id ? await otherEngineTurns(msg, engine, agent) : '';
+  const handoff = resumeId && !msg.is_voice && (sess?.codex_thread_id || room) ? await missedTurns(msg, engine, agent, room?.names) : '';
   // Memória por mensagem: fatos ligados AO QUE FOI PERGUNTADO, fora os que esta sessão
   // do claude já recebeu. Voz pula (latência); a sessão de voz nasce com o bloco fixo.
-  const memQuery = memoryQuery(msg.content);
+  const memQuery = memoryQuery(roomTurn ? `${msg.meta.room?.ask ?? ''}\n${original}` : msg.content);
   const noMem = { text: '', ids: [] };
-  const turnMem = msg.is_voice ? noMem : await relevantBlock(agent.id, memQuery, injectedIds(msg.session_id, resumeId));
+  const turnMem = msg.is_voice ? noMem : await relevantBlock(agent.id, memQuery, injectedIds(seat, resumeId));
   const withMem = (m, c) => (m.text ? `${m.text}\n\n${c}` : c);
   let memIds = turnMem.ids;
   let freshSession = false;
-  const delegate = msg.is_voice || gpt || quiet ? { text: '', band: 0 } : delegateNote(agent, msg.session_id, resumeId, sess?.context_tokens, ctxLimit);
+  const delegate = msg.is_voice || gpt || quiet ? { text: '', band: 0 } : delegateNote(agent, seat, resumeId, sess?.context_tokens, ctxLimit);
 
   const log = carry?.log ?? makeStepLog({ userId: msg.user_id, scope: 'chat', refId: msg.id, seq: msg.meta?.recovered ? await nextStepSeq(msg.id) : 0 });
   const { onEvent } = log;
@@ -1843,7 +1894,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
     readPaths: files.filter((f) => f.inPlace && !(cwd && inside(cwd, f.local))).map((f) => f.local),
   };
   if (!gpt && !msg.is_voice && msg.session_id && !viaMention && !quiet) {
-    opts.steer = { sessionId: msg.session_id, msgId: msg.id, model: engineChoice(sess), onRead: (m) => steered.push(m) };
+    opts.steer = { sessionId: msg.session_id, msgId: msg.id, model: runChoice(sess, msg), onRead: (m) => steered.push(m) };
   }
   // Grava o id da sessão do claude ASSIM QUE ela nasce (não só no fim): se a ponte
   // cair no meio, a mensagem re-enfileirada retoma esta sessão com o trabalho feito.
@@ -1861,7 +1912,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
         // sessão NOVA: zera também o contador de contexto — senão o valor antigo
         // (acima do teto) faria a retomada reiniciar a sessão de novo e perder o
         // trabalho parcial que acabou de ser feito.
-        sb.from('chat_sessions').update(gpt ? { codex_thread_id: sid } : { claude_session_id: sid, context_tokens: 0 }).eq('id', msg.session_id).then(() => {}, () => {});
+        saveSeat(gpt ? { codex_thread_id: sid } : { claude_session_id: sid, context_tokens: 0 }).then(() => {}, () => {});
       }
     };
   }
@@ -1902,11 +1953,11 @@ async function processMessageInner(msg, startedAt, carry = null) {
   let written = ''; // o que o motor já escreveu, mesmo o que ainda não foi pro painel
   if (!msg.is_voice) {
     opts.onText = (text) => {
-      written = text;
+      written = room ? splitPass(text).text : text;
       const now = Date.now();
       if (now - lastFlush < 400) return;
       lastFlush = now;
-      writeStream(text, false).catch(() => { /* chunk best-effort */ });
+      writeStream(written, false).catch(() => { /* chunk best-effort */ });
     };
   }
 
@@ -1920,7 +1971,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
     try {
       const { data } = await sb.from('collaborator_messages').select('status,meta').eq('id', msg.id).maybeSingle();
       if (data?.status === 'cancelled') { ctl.cancelled = true; killTree(ctl.child); ctl.giveUp?.(); return; }
-      const move = canMove({ requested: data?.meta?.to_team === 'requested' && !ctl.moving, engine, source: sess?.source, sessionId: liveSession });
+      const move = canMove({ requested: data?.meta?.to_team === 'requested' && !ctl.moving, engine, source: guest || roomTurn ? 'sala' : sess?.source, sessionId: liveSession });
       if (move === 'unavailable') {
         ctl.moving = true;
         await sb.from('collaborator_messages').update({ meta: { ...data.meta, to_team: 'unavailable' } }).eq('id', msg.id);
@@ -1948,7 +1999,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
         const note = ['doing', 'todo'].includes(moved?.status) ? runningNote(moved.title) : '';
         r = await untilMoved(runEngine(engine, withMem(turnMem, note + delegate.text + handoff + workNote + content), { ...opts, resumeSessionId: resumeId }));
         if (delegate.band) {
-          delegateBand.set(msg.session_id, { claudeId: r.sessionId || resumeId, band: delegate.band });
+          delegateBand.set(seat, { claudeId: r.sessionId || resumeId, band: delegate.band });
           console.log(`[orquestração] conversa ${msg.session_id} em ${Math.round(delegate.band * 100)}%+ do teto → aviso de delegação`);
         }
       } catch (e) {
@@ -1972,7 +2023,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
       if (!seedText || seedAt) {
         let histQ = sb
           .from('collaborator_messages')
-          .select('id,role,content,created_at')
+          .select('id,role,content,created_at,agent_id,meta')
           .in('session_id', side ? [msg.session_id, sess.side_of] : [msg.session_id])
           .neq('id', msg.id) // a msg atual já vai como "Nova mensagem"
           .neq('role', 'system') // marcador de compactação
@@ -1989,16 +2040,23 @@ async function processMessageInner(msg, startedAt, carry = null) {
       const seed = await seedBlock(agent.id, new Set(seedMem.ids));
       memIds = [...seed.ids, ...seedMem.ids];
       freshSession = true;
-      r = await untilMoved(runEngine(engine, buildPrompt(agent, recent, withMem(seedMem, workNote + content), seedText || null, seed.text), opts));
+      r = await untilMoved(runEngine(engine, buildPrompt(agent, recent, withMem(seedMem, workNote + content), seedText || null, seed.text, { names: room?.names, roomTurn }), opts));
     }
     if (ctl.cancelled) throw new Error('cancelado');
-    if (!msg.is_voice) rememberInjected(msg.session_id, r.sessionId, memIds, freshSession);
+    if (!msg.is_voice) rememberInjected(seat, r.sessionId, memIds, freshSession);
 
     let reply = r.text;
+    let pass = null; // colega chamado por ele na última linha
+    const takePass = () => {
+      if (!inRoom) return;
+      ({ text: reply, pass } = splitPass(reply));
+      if (pass && !reply) reply = `${pass.to}, ${pass.ask}`;
+    };
+    takePass();
     // Despacho: o Bukowiski (supervisor) pode emitir ```demands no chat pra jogar
     // tarefas na fila do time — a ponte cria as demandas e remove o bloco do texto.
     let demandsCreated = false;
-    const chatParent = { user_id: msg.user_id, agent_id: BUKOWISKI_ID, callback_session_id: msg.session_id || null, origin_message_id: msg.id };
+    const chatParent = { user_id: msg.user_id, agent_id: BUKOWISKI_ID, callback_session_id: msg.session_id || null, origin_message_id: originId };
     if (quiet && /```demands/i.test(reply)) reply = extractDemandsBlock(reply).clean || reply;
     else if (agent.id === BUKOWISKI_ID && /```demands/i.test(reply)) {
       const { demands: subs, clean } = extractDemandsBlock(reply);
@@ -2019,7 +2077,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
     // pedido original como demanda na fila (resultado volta no quadro de demandas).
     if (
       agent.id === BUKOWISKI_ID && !ctl.cancelled && !quiet &&
-      !r.usedTools && !demandsCreated && looksLikePromise(reply)
+      !r.usedTools && !demandsCreated && !pass && looksLikePromise(reply)
     ) {
       console.log(`[anti-promessa] Bukowiski prometeu sem executar → re-forçando ("${reply.slice(0, 70).replace(/\n/g, ' ')}")`);
       const forceInstr =
@@ -2035,6 +2093,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
         if (!ctl.cancelled && r2?.text) {
           r = r2; // adota custo/sessão/usedTools da 2ª volta (recordUsage usa r.usage no fim)
           reply = r2.text;
+          takePass();
           demandsCreated = false;
           if (/```demands/i.test(reply)) {
             const { demands: subs, clean } = extractDemandsBlock(reply);
@@ -2047,10 +2106,10 @@ async function processMessageInner(msg, startedAt, carry = null) {
             }
           }
           // Passo B — ainda é promessa vazia: auto-despacha o pedido original.
-          if (!r2.usedTools && !demandsCreated && looksLikePromise(reply)) {
+          if (!r2.usedTools && !demandsCreated && !pass && looksLikePromise(reply)) {
             const n = await createSubDemands(
               chatParent,
-              [{ title: msg.content.slice(0, 180), description: msg.content, agent: BUKOWISKI_ID }],
+              [{ title: said.slice(0, 180), description: said, agent: BUKOWISKI_ID }],
               lastTeamIds,
             ).catch(() => 0);
             if (n) {
@@ -2090,6 +2149,8 @@ async function processMessageInner(msg, startedAt, carry = null) {
     // autoritativo do 'result' + status done (aí o painel mostra as ações).
     await writeStream(reply || '', true);
     await stampFinished(msg.id, startedAt, { status: 'done' });
+    const turn = inRoom ? nextTurn({ msg, pass, members: room.members, speakerId: msg.agent_id }) : null;
+    if (turn && !ctl.cancelled) await passTurn(msg, turn, room);
     await markCallbacksConsumed(callbacks.rows);
     if (PR_WATCH && place.isolated && r.usedTools) codeRequests.adoptPr(msg.session_id, cwd).catch((e) => console.error('[pr]', e.message));
 
@@ -2105,8 +2166,8 @@ async function processMessageInner(msg, startedAt, carry = null) {
       // context_tokens é a janela do CLAUDE (medidor e compactação); o Codex cuida da dele.
       const patch = gpt ? { codex_thread_id: r.sessionId } : { claude_session_id: r.sessionId };
       if (ctx != null && !gpt) patch.context_tokens = ctx;
-      await sb.from('chat_sessions').update(patch).eq('id', msg.session_id);
-      voiceBacklog.delete(msg.session_id);
+      await saveSeat(patch);
+      if (!guest) voiceBacklog.delete(msg.session_id);
     }
 
     await recordUsage({ userId: msg.user_id, agentId: msg.agent_id, kind: 'chat', refId: msg.id, sessionId: msg.session_id, usage: r.usage, routing });
@@ -2146,7 +2207,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
     // Execução que não chegou ao fim também gastou contexto. Sem gravar aqui, o contador
     // ficava no valor antigo e a conversa nunca compactava (25/12/2026: 753k reais, 183k no painel).
     if (liveContext && liveSession && !msg.is_voice && msg.session_id) {
-      await sb.from('chat_sessions').update({ context_tokens: liveContext }).eq('id', msg.session_id).then(() => {}, () => {});
+      await saveSeat({ context_tokens: liveContext }).then(() => {}, () => {});
     }
     // Timeout: não some em silêncio. Mantém o que já foi escrito e diz o que houve
     // + como seguir (reenviar ou mandar pro quadro, que roda sem teto de chat).
@@ -2255,11 +2316,12 @@ async function compactSession(sessionId, agent) {
   // funciona aqui também; só o AUTO (teto) é restrito a 'panel' (ver tickCompaction).
   const isMirror = sess.source === 'claude_code';
   const { cwd } = await sessionDir(sess.id, sess);
+  const room = await loadRoom(sess.id, sess.agent_id);
   let summary = '';
   let usage = null;
   // 1ª tentativa: --resume (barato — o modelo já tem o contexto na sessão).
-  // Conversa que passou pelo GPT: a sessão do claude não viu tudo → resume pelo histórico.
-  if (sess.claude_session_id && !sess.codex_thread_id && !planLimits.out(BRAIN.model)) {
+  // Conversa que passou pelo GPT ou com convidado: a sessão do claude não viu tudo → resume pelo histórico.
+  if (sess.claude_session_id && !sess.codex_thread_id && !room && !planLimits.out(BRAIN.model)) {
     try {
       const r = await runClaude(COMPACT_PROMPT, {
         resumeSessionId: sess.claude_session_id, fork: Boolean(await movedDemand(sess.id, sess.claude_session_id)),
@@ -2277,7 +2339,7 @@ async function compactSession(sessionId, agent) {
   if (!summary) {
     const { data: hist } = await sb
       .from('collaborator_messages')
-      .select('role,content')
+      .select('role,content,agent_id,meta')
       .eq('session_id', sess.id)
       .in('status', ['done'])
       .order('created_at', { ascending: false })
@@ -2285,7 +2347,7 @@ async function compactSession(sessionId, agent) {
     const transcript = (hist ?? [])
       .reverse()
       .filter((m) => m.role !== 'system')
-      .map((m) => `${m.role === 'user' ? 'Charles' : agent.name}: ${m.content}`)
+      .map((m) => `${speakerOf(m, room?.names, agent.name)}: ${m.content}`)
       .join('\n');
     if (transcript.trim()) {
       try {
@@ -2488,10 +2550,11 @@ async function movedDemand(sessionId, claudeId) {
 
 async function createMovedDemand(msg, agent, { startedAt, model, effort, workingDir }) {
   const { reply, body } = parseReplyContent(msg.content);
-  const { data: prev } = await sb.from('collaborator_messages').select('role,content')
+  const room = await loadRoom(msg.session_id, agent.id);
+  const { data: prev } = await sb.from('collaborator_messages').select('role,content,agent_id,meta')
     .eq('session_id', msg.session_id).neq('id', msg.id).neq('role', 'system').eq('status', 'done')
     .order('created_at', { ascending: false }).limit(8);
-  const recent = (prev ?? []).reverse().map((m) => ({ who: m.role === 'user' ? 'Charles' : agent.name, text: parseReplyContent(m.content).body }));
+  const recent = (prev ?? []).reverse().map((m) => ({ who: speakerOf(m, room?.names, agent.name), text: parseReplyContent(m.content).body }));
   const { data, error } = await sb.from('team_demands').insert({
     user_id: msg.user_id, agent_id: msg.agent_id, ...demandText({ body, reply: reply?.text, recent }),
     status: 'doing', priority: 0, tags: [], depends_on: [], orchestrate: false,
