@@ -880,7 +880,15 @@ const GPT_NOTE =
   '(cerca numa linha sozinha, um pedido completo dentro): vira um botão que passa pro Claude, e só roda se o ' +
   'Charles clicar. O que vai nesse bloco não leva ```confirm: seu ```confirm só serve pro que VOCÊ consegue executar. NUNCA invente resultado de sistema que você não consultou. Imagem: gere com a sua ferramenta ' +
   'de imagem; ela aparece sozinha no fim da resposta. Não copie nem informe caminho, a não ser que ele peça o ' +
-  'arquivo na pasta.';
+  'arquivo na pasta.\n\n' +
+  'GUIA RÁPIDO É IMAGEM: passo a passo, tutorial curto ou infográfico, com ou sem capturas anexadas, sai como UMA ' +
+  'imagem da sua ferramenta de imagem, vertical se ele não pedir outro formato. Aqui isto vale acima da regra de padrão visual da pasta e de qualquer ' +
+  'skill de relatório: não abra a skill nem monte PDF, HTML ou ```artifact. Só faça documento se ele pedir PDF, ' +
+  'documento, relatório ou página, ou se o conteúdo não couber em 6 passos curtos. Na imagem: título grande, passos ' +
+  'numerados com pouco texto, a parte da tela que importa redesenhada grande, com os nomes de menus e botões iguais ' +
+  'aos da captura, e seta em cada clique. Use a logo do produto que aparece nas capturas; sem produto, a da Thribus ' +
+  'Tech, verde #6B8F5E e creme #EDE8DC. Tire telefone, e-mail, nome de cliente e texto de campanha. Confira a imagem: ' +
+  'se um texto saiu errado ou um passo não existe nas capturas, corrija uma vez; se continuar, diga o que ficou errado.';
 
 const TASKS_NOTE =
   '\n\nLISTA DE TAREFAS: em trabalho de três etapas ou mais, crie a lista com TaskCreate e marque cada etapa com TaskUpdate ' +
