@@ -9,7 +9,7 @@ import { listWorkFiles } from './work-files.mjs';
 const FRESH_MS = 60_000; // pedido feito com a ponte fora do ar não roda depois
 const KEEP_MS = 5 * 60_000;
 const ago = (ms) => new Date(Date.now() - ms).toISOString();
-const COLS = 'id,agent_id,user_id,working_dir,isolate,side_of,pr_watch';
+const COLS = 'id,agent_id,user_id,working_dir,isolate,side_of,pr_watch,source';
 
 export function makeCodeRequests({ sb, isTeam, owners, dirOf, previews, previewOn = true }) {
   async function assertQuiet(session) {
@@ -66,9 +66,11 @@ export function makeCodeRequests({ sb, isTeam, owners, dirOf, previews, previewO
     if (!s || s.user_id !== req.user_id || !isTeam(s.agent_id)) throw new Error('conversa não encontrada');
     if (!Object.hasOwn(OPS, req.op)) throw new Error('pedido desconhecido; atualize a página');
     if (!previewOn && req.op.startsWith('preview_')) throw new Error('o preview está desligado na ponte');
-    if (!s.working_dir) throw new Error('escolha uma pasta de trabalho pra esta conversa');
+    const noFolder = 'escolha uma pasta de trabalho pra esta conversa';
+    if (!s.working_dir && s.source === 'claude_code') throw new Error('esta conversa veio do Claude Code e não guardou a pasta em que rodou');
+    if (!s.working_dir && req.op !== 'info') throw new Error(noFolder);
     const at = await dirOf(s);
-    if (!at?.cwd) throw new Error('a pasta desta conversa não está liberada');
+    if (!at?.cwd) throw new Error(s.working_dir ? 'a pasta desta conversa não está liberada' : noFolder);
     return OPS[req.op](s, at, req.args ?? {});
   }
 

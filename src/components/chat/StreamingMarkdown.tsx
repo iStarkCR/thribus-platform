@@ -12,6 +12,7 @@ import { ChevronRight } from 'lucide-react';
 import { Markdown, splitFinalMarker } from '@/components/shared/Markdown';
 import { useReasoningView } from '@/components/shared/ThinkingActivity';
 import type { ArtifactRef } from '@/hooks/useArtifactPanel';
+import { CommandScope } from '@/hooks/useCommandRuns';
 
 // Accordion do "raciocínio": recolhe a narração de processo (passos, "deixa eu
 // ver", typecheck…) e deixa só a resposta final à mostra. Obedece o seletor
@@ -33,7 +34,8 @@ function ProcessAccordion({ text }: { text: string }) {
       </button>
       {open && (
         <div className="mt-2 rounded-xl bg-surface-1/60 border border-default/50 border-l-[3px] border-l-brand/45 px-4 py-3 text-[15px] leading-relaxed text-creme-dim">
-          <Markdown text={text} />
+          {/* Sem rodar aqui: o mesmo comando costuma estar na resposta, e os dois dividiriam a saída. */}
+          <CommandScope.Provider value={null}><Markdown text={text} /></CommandScope.Provider>
         </div>
       )}
     </div>

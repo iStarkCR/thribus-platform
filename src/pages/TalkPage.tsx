@@ -31,6 +31,7 @@ import { listMessages, sendMessage, cancelMessage, waitForReply, deleteMessagesF
 import { demandDescription, demandTitle } from '@/lib/demandContext';
 import { DemandCard, TeamAsk } from '@/components/chat/TeamHandoff';
 import { AttachmentChips } from '@/components/chat/AttachmentChips';
+import { CommandArea, LostRuns } from '@/components/chat/CommandBlock';
 import { MessageAttachments } from '@/components/chat/MessageAttachments';
 import { ReplyQuote } from '@/components/chat/ReplyQuote';
 import { createDemand, DELEGATED_TAG } from '@/services/demands';
@@ -43,6 +44,7 @@ import { SideChat } from '@/components/chat/SideChat';
 import { CodePanel } from '@/components/code/CodePanel';
 import { ChangesChip, RestoredNote, restoreFiles } from '@/components/code/MessageFiles';
 import { useCodePanel } from '@/hooks/useCodePanel';
+import { dropRuns } from '@/hooks/useCommandRuns';
 import { useArtifactPanel, type ArtifactRef } from '@/hooks/useArtifactPanel';
 import { type ArtifactVersion } from '@/services/artifacts';
 import { useAttachments } from '@/hooks/useAttachments';
@@ -58,7 +60,7 @@ import { ArtifactPanel } from '@/components/chat/ArtifactPanel';
 import { StreamingMarkdown } from '@/components/chat/StreamingMarkdown';
 import { TranscriptModal } from '@/components/chat/TranscriptModal';
 import {
-  listFolders, createFolder, updateFolder, deleteFolder, listSessions, getSession, ensureWorkFolder, createSession, renameSession, deleteSession, touchSession, moveSession, setSessionArchived, setSessionColor, setSessionPinned, setSessionWorkingDir, setSessionIsolate, isolatePreference, forkSession, requestCompaction,
+  listFolders, createFolder, updateFolder, deleteFolder, listSessions, getSession, ensureWorkFolder, createSession, renameSession, deleteSession, findSideSession, touchSession, moveSession, setSessionArchived, setSessionColor, setSessionPinned, setSessionWorkingDir, setSessionIsolate, isolatePreference, forkSession, requestCompaction,
   type ChatFolder, type ChatSession,
 } from '@/services/chatSessions';
 
@@ -1178,7 +1180,10 @@ export function TalkPage() {
   async function removeSession(id: string) {
     const ok = await useAppStore.getState().askConfirm({ title: 'Apagar conversa', message: 'Esta conversa e todas as mensagens dela serão apagadas. Não dá pra desfazer.', confirmLabel: 'Apagar' });
     if (!ok) return;
+    const side = await findSideSession(id).catch(() => null); // some junto com a principal
     await deleteSession(id);
+    dropRuns(id);
+    if (side) dropRuns(side.id);
     setSessions((prev) => prev.filter((s) => s.id !== id));
     if (activeId === id) { setActiveId(null); setMessages([]); setView('orb'); }
   }
@@ -1397,6 +1402,7 @@ export function TalkPage() {
     if (edit && edit.createdAt && sessionId && edit.sessionId === sessionId) {
       try {
         await deleteMessagesFrom(sessionId, edit.createdAt);
+        messages.filter((x) => x.createdAt >= edit.createdAt).forEach((x) => dropRuns(`${sessionId}/${x.id}`));
         setMessages((m) => m.filter((x) => !x.createdAt || x.createdAt < edit.createdAt));
       } catch (e) {
         setSending(false);
@@ -2288,7 +2294,9 @@ export function TalkPage() {
                         )}
                       </div>
                       <div className="text-creme text-[15px] md:text-[16px] leading-[1.6]">
-                        <StreamingMarkdown text={m.content} streaming={m.status === 'pending' || m.status === 'processing'} onAction={handleSuggestion} onOpenArtifact={openArtifact} />
+                        <CommandArea scope={m.sessionId && `${m.sessionId}/${m.id}`} onAction={handleSuggestion}>
+                          <StreamingMarkdown text={m.content} streaming={m.status === 'pending' || m.status === 'processing'} onAction={handleSuggestion} onOpenArtifact={openArtifact} />
+                        </CommandArea>
                         {/* Streaming: cursor piscando enquanto a resposta ainda chega */}
                         {(m.status === 'pending' || m.status === 'processing') && <span className="inline-block w-[2px] h-[1.1em] -mb-[2px] ml-0.5 bg-brand-bright align-middle animate-[twBlink_1.05s_step-end_infinite]" />}
                         {m.status === 'error' && <div className="text-[11px] mt-1 text-semantic-red">erro: {m.error}</div>}
@@ -2369,6 +2377,7 @@ export function TalkPage() {
                   </div>
                 ),
               )}
+              {activeId && messages.length > 0 && <LostRuns scope={activeId} onAction={handleSuggestion} />}
               {waiting && !bridgeStale && (
                 <ThinkingActivity
                   agentName={agent.name}

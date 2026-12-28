@@ -5,8 +5,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeftToLine, Columns2, Loader2, Plus, Send, Square, X } from 'lucide-react';
 import { AskCard } from '@/components/chat/AskCard';
+import { CommandArea } from '@/components/chat/CommandBlock';
 import { StreamingMarkdown } from '@/components/chat/StreamingMarkdown';
 import { useAppStore } from '@/hooks/useAppStore';
+import { dropRuns } from '@/hooks/useCommandRuns';
 import { usePendingQuestion } from '@/hooks/usePendingQuestion';
 import { answerQuestion } from '@/services/chatInteraction';
 import { cancelMessage, listMessages, sendMessage, subscribeChat, type ChatMessage } from '@/services/collaboratorChat';
@@ -94,7 +96,7 @@ export function SideChat({ parent, userId, agentName, onClose, onBring }: {
           <div className="text-[11.5px] text-creme-faint truncate">Só leitura · não entra em “{parent.title}”</div>
         </div>
         {messages.length > 0 && !busy && (
-          <button onClick={() => { setSideId(null); setMessages([]); inputRef.current?.focus(); }} title="Começar outra" className="w-8 h-8 rounded-lg flex items-center justify-center text-creme-faint hover:text-creme hover:bg-surface-hover"><Plus size={16} /></button>
+          <button onClick={() => { if (sideId) dropRuns(sideId); setSideId(null); setMessages([]); inputRef.current?.focus(); }} title="Começar outra" className="w-8 h-8 rounded-lg flex items-center justify-center text-creme-faint hover:text-creme hover:bg-surface-hover"><Plus size={16} /></button>
         )}
         <button onClick={onClose} title="Fechar" className="w-8 h-8 rounded-lg flex items-center justify-center text-creme-faint hover:text-creme hover:bg-surface-hover"><X size={17} /></button>
       </div>
@@ -115,7 +117,9 @@ export function SideChat({ parent, userId, agentName, onClose, onBring }: {
           </div>
         ) : m.role === 'assistant' ? (
           <div key={m.id} className="text-[14px] leading-[1.6] text-creme">
-            <StreamingMarkdown text={m.content} streaming={m.status === 'processing'} />
+            <CommandArea scope={m.sessionId && `${m.sessionId}/${m.id}`}>
+              <StreamingMarkdown text={m.content} streaming={m.status === 'processing'} />
+            </CommandArea>
             {m.status === 'done' && (
               <button onClick={() => onBring(m.content)} className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-default bg-surface-3 text-[11.5px] font-semibold text-creme-mute hover:text-creme hover:border-brand/40 transition-colors">
                 <ArrowLeftToLine size={12} /> Levar pra principal

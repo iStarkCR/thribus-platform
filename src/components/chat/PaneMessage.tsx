@@ -1,6 +1,7 @@
 /** Uma mensagem no ConversationPane: os mesmos estados do chat principal, sem voz, edição e demandas. */
 import { memo, useCallback, useState } from 'react';
 import { ArrowRight, Check, Copy, FileDiff, FileText, GitPullRequest, History, Lightbulb, ListChecks, Pencil, Pin, Reply, Volume2, type LucideIcon } from 'lucide-react';
+import { CommandArea } from '@/components/chat/CommandBlock';
 import { MessageAttachments } from '@/components/chat/MessageAttachments';
 import { ReplyQuote } from '@/components/chat/ReplyQuote';
 import { StreamingMarkdown } from '@/components/chat/StreamingMarkdown';
@@ -99,7 +100,9 @@ function Answer({ message: m, askId, startedAt, durationMs, agentName, last, onT
         {callback && <span className={`inline-flex items-center gap-1 text-[11px] font-semibold ${m.meta?.status === 'error' ? 'text-semantic-red' : 'text-semantic-green'}`}><ListChecks size={12} /> Retorno da demanda</span>}
       </div>
       <div className="text-creme text-[15px] leading-[1.6]">
-        <StreamingMarkdown text={m.content} streaming={live} onAction={onText} onOpenArtifact={openArtifact} />
+        <CommandArea scope={m.sessionId && `${m.sessionId}/${m.id}`} onAction={onText}>
+          <StreamingMarkdown text={m.content} streaming={live} onAction={onText} onOpenArtifact={openArtifact} />
+        </CommandArea>
         {live && <span className="inline-block w-[2px] h-[1.1em] -mb-[2px] ml-0.5 bg-brand-bright align-middle animate-[twBlink_1.05s_step-end_infinite]" />}
         {m.status === 'error' && <div className="mt-1 text-[12px] text-semantic-red">erro: {m.error}</div>}
         {m.status === 'cancelled' && <div className="mt-1 text-[12px] text-creme-faint">parada</div>}

@@ -57,12 +57,14 @@ export async function openPreviewWindow(url: string): Promise<void> {
 }
 
 export interface TerminalHandle { write: (data: string) => void; resize: (cols: number, rows: number) => void; close: () => void }
-export async function openTerminal(cwd: string, cols: number, rows: number, onData: (d: Uint8Array) => void, onExit: () => void): Promise<TerminalHandle> {
-  const { invoke, Channel } = await import('@tauri-apps/api/core');
-  const output = new Channel<ArrayBuffer>();
-  // Pacote vazio = o shell terminou.
-  output.onmessage = (buf) => { if (buf.byteLength) onData(new Uint8Array(buf)); else onExit(); };
-  const id = await invoke<number>('terminal_open', { cwd, cols, rows, output });
+interface TerminalOptions { cwd: string; cols: number; rows: number; onData: (d: Uint8Array) => void; onExit: (code: number) => void; command?: string }
+/** Shell na pasta `cwd` (vazio = pasta do usuário). Com `command`, roda só ele e termina. */
+export async function openTerminal({ onData, onExit, ...options }: TerminalOptions): Promise<TerminalHandle> {
+  const { Channel } = await import('@tauri-apps/api/core');
+  const output = new Channel<ArrayBuffer | { code: number }>();
+  output.onmessage = (msg) => { if ('code' in msg) onExit(msg.code); else onData(new Uint8Array(msg)); };
+  const id = await mac<number>('terminal_open', { ...options, output });
+  const { invoke } = await import('@tauri-apps/api/core');
   const call = (cmd: string, args: Record<string, unknown>) => { void invoke(cmd, { id, ...args }).catch(() => { /* já fechou */ }); };
   return {
     write: (data) => call('terminal_write', { data }),

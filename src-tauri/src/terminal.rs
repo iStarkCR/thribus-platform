@@ -4,8 +4,9 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
 
-use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Manager, State, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
@@ -17,6 +18,39 @@ struct Shell {
   killer: Box<dyn ChildKiller + Send + Sync>,
 }
 
+const GRACE: Duration = Duration::from_millis(1500);
+
+impl Shell {
+  fn start(cmd: CommandBuilder, size: PtySize) -> Result<(Shell, Box<dyn Child + Send + Sync>, Box<dyn Read + Send>), String> {
+    let pair = native_pty_system().openpty(size).map_err(|e| e.to_string())?;
+    let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+    let reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+    let input = feed(pair.master.take_writer().map_err(|e| e.to_string())?);
+    let shell = Shell { master: pair.master, input, killer: child.clone_killer() };
+    Ok((shell, child, reader))
+  }
+
+  /// Avisa que o terminal fechou (SIGHUP) e devolve o grupo que estava em primeiro plano.
+  fn hang_up(mut self) -> Option<libc::pid_t> {
+    let group = self.master.process_group_leader();
+    let _ = self.killer.kill();
+    group
+  }
+}
+
+/// Dá um tempo pra quem recebeu o aviso sair sozinho e encerra o que sobrou. O shell some antes do
+/// programa que ele abriu, então quem conta é o grupo, não o shell.
+fn finish(groups: Vec<libc::pid_t>) {
+  let alive = |g: &&libc::pid_t| unsafe { libc::killpg(**g, 0) } == 0;
+  let end = Instant::now() + GRACE;
+  while Instant::now() < end && groups.iter().any(|g| alive(&g)) {
+    std::thread::sleep(Duration::from_millis(30));
+  }
+  groups.iter().filter(alive).for_each(|g| {
+    unsafe { libc::killpg(*g, libc::SIGKILL) };
+  });
+}
+
 #[derive(Default)]
 pub struct Shells {
   next: AtomicU32,
@@ -24,10 +58,10 @@ pub struct Shells {
 }
 
 impl Shells {
+  /// Espera tudo sair: é chamado quando o app está fechando.
   pub fn close_all(&self) {
-    for (_, mut shell) in self.open.lock().unwrap().drain() {
-      let _ = shell.killer.kill();
-    }
+    let shells: Vec<Shell> = self.open.lock().unwrap().drain().map(|(_, shell)| shell).collect();
+    finish(shells.into_iter().filter_map(Shell::hang_up).collect());
   }
 }
 
@@ -60,35 +94,45 @@ fn allowed_dir(home: PathBuf, cwd: &str) -> Result<PathBuf, String> {
   }
 }
 
+/// Sem `command`, um shell interativo. Com ele, roda só o comando e termina, com o mesmo PATH e os
+/// mesmos aliases do terminal do usuário (`-i`); o `ESC c` limpa o que o perfil escreveu ao abrir.
+fn shell_args(command: Option<&str>) -> Vec<String> {
+  match command {
+    None => vec!["-l".into()],
+    Some(c) => vec!["-l".into(), "-i".into(), "-c".into(), format!("setopt interactivecomments 2>/dev/null\nprintf '\\033c'\n{c}")],
+  }
+}
+
 #[tauri::command]
 pub async fn terminal_open(
-  window: WebviewWindow, shells: State<'_, Shells>, cwd: String, cols: u16, rows: u16, output: Channel<InvokeResponseBody>,
+  window: WebviewWindow, shells: State<'_, Shells>, cwd: String, cols: u16, rows: u16, command: Option<String>, output: Channel<InvokeResponseBody>,
 ) -> Result<u32, String> {
   main_only(&window)?;
   let dir = allowed_dir(window.path().home_dir().map_err(|e| e.to_string())?, &cwd)?;
-  let pair = native_pty_system().openpty(size(cols, rows)).map_err(|e| e.to_string())?;
   let mut cmd = CommandBuilder::new(std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()));
-  cmd.arg("-l");
+  cmd.args(shell_args(command.as_deref()));
   cmd.cwd(dir);
   cmd.env("TERM", "xterm-256color");
   cmd.env("LANG", std::env::var("LANG").unwrap_or_else(|_| "pt_BR.UTF-8".into()));
-  let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
-  drop(pair.slave);
-  let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-  let input = feed(pair.master.take_writer().map_err(|e| e.to_string())?);
+  let (shell, mut child, mut reader) = Shell::start(cmd, size(cols, rows))?;
   let id = shells.next.fetch_add(1, Ordering::Relaxed);
-  shells.open.lock().unwrap().insert(id, Shell { master: pair.master, input, killer: child.clone_killer() });
+  shells.open.lock().unwrap().insert(id, shell);
+  let app = window.app_handle().clone();
 
   std::thread::spawn(move || {
     let mut buf = [0u8; 16 * 1024];
     while let Ok(n) = reader.read(&mut buf) {
-      if n == 0 || output.send(InvokeResponseBody::Raw(buf[..n].to_vec())).is_err() {
+      if n == 0 {
+        break;
+      }
+      if output.send(InvokeResponseBody::Raw(buf[..n].to_vec())).is_err() {
+        let _ = child.kill(); // a tela sumiu sem fechar o terminal
         break;
       }
     }
-    let _ = child.kill(); // a tela sumiu sem fechar o terminal
-    let _ = child.wait();
-    let _ = output.send(InvokeResponseBody::Raw(Vec::new()));
+    let code = child.wait().map(|s| s.exit_code()).unwrap_or(1);
+    app.state::<Shells>().open.lock().unwrap().remove(&id);
+    let _ = output.send(InvokeResponseBody::Json(format!("{{\"code\":{code}}}")));
   });
   Ok(id)
 }
@@ -110,8 +154,9 @@ pub fn terminal_resize(window: WebviewWindow, shells: State<'_, Shells>, id: u32
 #[tauri::command]
 pub fn terminal_close(window: WebviewWindow, shells: State<'_, Shells>, id: u32) -> Result<(), String> {
   main_only(&window)?;
-  if let Some(mut shell) = shells.open.lock().unwrap().remove(&id) {
-    let _ = shell.killer.kill();
+  let shell = shells.open.lock().unwrap().remove(&id);
+  if let Some(group) = shell.and_then(Shell::hang_up) {
+    std::thread::spawn(move || finish(vec![group]));
   }
   Ok(())
 }
@@ -148,22 +193,17 @@ pub async fn open_preview(app: AppHandle, window: WebviewWindow, url: String) ->
 
 #[cfg(test)]
 mod tests {
-  use std::time::{Duration, Instant};
-
   use super::*;
 
   #[test]
   fn a_paste_nobody_reads_never_blocks_the_app() {
-    let pair = native_pty_system().openpty(size(80, 24)).unwrap();
     let mut cmd = CommandBuilder::new("/bin/sh");
     cmd.args(["-c", "sleep 60; true"]);
-    let mut child = pair.slave.spawn_command(cmd).unwrap();
-    drop(pair.slave);
-    let mut reader = pair.master.try_clone_reader().unwrap();
+    let (shell, mut child, mut reader) = Shell::start(cmd, size(80, 24)).unwrap();
     std::thread::spawn(move || std::io::copy(&mut reader, &mut std::io::sink()));
-    let input = feed(pair.master.take_writer().unwrap());
+    let input = shell.input.clone();
     let shells = Shells::default();
-    shells.open.lock().unwrap().insert(0, Shell { master: pair.master, input: input.clone(), killer: child.clone_killer() });
+    shells.open.lock().unwrap().insert(0, shell);
 
     let start = Instant::now();
     input.send(b"npm run build\r".repeat(2000)).unwrap();
@@ -177,6 +217,60 @@ mod tests {
       input.send(b"x".to_vec()).is_err()
     });
     assert!(freed, "a thread da escrita ficou presa");
+  }
+
+  fn like_app(command: &str) -> (Shell, Box<dyn Child + Send + Sync>, Box<dyn Read + Send>) {
+    let mut cmd = CommandBuilder::new("/bin/zsh");
+    cmd.args(shell_args(Some(command)));
+    cmd.env("ZDOTDIR", "/var/empty");
+    Shell::start(cmd, size(80, 24)).unwrap()
+  }
+
+  #[test]
+  fn runs_one_command_and_reports_the_exit_code() {
+    let run = |command: &str| {
+      let (_shell, mut child, mut reader) = like_app(command);
+      let mut out = Vec::new();
+      let _ = reader.read_to_end(&mut out);
+      let text = String::from_utf8_lossy(&out).into_owned();
+      (text.rsplit("\u{1b}c").next().unwrap().replace('\r', ""), child.wait().unwrap().exit_code())
+    };
+    assert_eq!(run("echo 'pronto!' # comentário"), ("pronto!\n".into(), 0));
+    assert_eq!(run("echo a && exit 7"), ("a\n".into(), 7));
+    assert_eq!(run("test -t 0 && echo interativo"), ("interativo\n".into(), 0));
+    assert_eq!(run("comando-que-nao-existe").1, 127);
+  }
+
+  #[test]
+  fn closing_stops_even_what_ignores_the_warning() {
+    let mark = std::process::id();
+    let stubborn = |n: u32| format!("/usr/bin/perl -e '$SIG{{HUP}}=$SIG{{INT}}=\"IGNORE\"; print \"pronto\"; $|=1; print \"\\n\"; sleep {n}{mark}'");
+    // Sozinho, com o shell esperando por ele, num pipe e dentro de um script.
+    let cases = [stubborn(6), format!("{} && echo fim", stubborn(7)), format!("{} | cat", stubborn(8)), format!("sh -c '{}; true'", stubborn(9).replace('\'', "'\\''"))];
+    std::thread::scope(|all| {
+      for (n, command) in (6..).zip(&cases) {
+        all.spawn(move || {
+          let (shell, mut child, mut reader) = like_app(command);
+          let (ready, started) = mpsc::channel();
+          std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(size) = reader.read(&mut buf) {
+              if size == 0 { break }
+              if String::from_utf8_lossy(&buf[..size]).contains("pronto") { let _ = ready.send(()); }
+            }
+            let _ = child.wait();
+          });
+          started.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("nem começou: {command}"));
+          let running = || std::process::Command::new("/usr/bin/pgrep").args(["-f", &format!("^/usr/bin/perl.*sleep {n}{mark}")]).status().unwrap().success();
+          assert!(running(), "o teste não acha o processo: {command}");
+          let shells = Shells::default();
+          shells.open.lock().unwrap().insert(0, shell);
+          shells.close_all();
+          std::thread::sleep(Duration::from_millis(200));
+          assert!(!running(), "continuou rodando: {command}");
+        });
+      }
+    });
   }
 
   #[test]
