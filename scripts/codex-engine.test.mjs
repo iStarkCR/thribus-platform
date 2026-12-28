@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  codexEffort, codexEnv, createTurn, isGptModel, limitsRow, permissionConfig, runCodex, toolStep,
+  codexEffort, codexEnv, createLink, createTurn, isGptModel, limitsRow, permissionConfig, runCodex, toolStep,
 } from './codex-engine.mjs';
 
 afterEach(() => vi.unstubAllEnvs());
@@ -96,6 +96,56 @@ describe('imagem', () => {
   });
 });
 
+describe('conexão com o GPT', () => {
+  afterEach(() => vi.useRealTimers());
+  const setup = () => {
+    vi.useFakeTimers();
+    const events = [];
+    const link = createLink({ onEvent: (e) => events.push(e) });
+    return { link, said: () => events.map((e) => e.detail ?? e.result) };
+  };
+  const cmd = { id: 'c1', type: 'commandExecution', command: 'npm test' };
+  const drop = { willRetry: true, error: { message: 'stream disconnected' } };
+
+  it('silêncio longo avisa uma vez e fecha quando o GPT volta', () => {
+    const { link, said } = setup();
+    link.handle('turn/started', {});
+    vi.advanceTimersByTime(60_000);
+    link.check();
+    expect(said()).toEqual([]);
+    vi.advanceTimersByTime(30_000);
+    link.check();
+    link.check();
+    expect(said()).toEqual(['sem resposta, aguardando']);
+    link.handle('item/started', { item: { id: 'r', type: 'reasoning' } });
+    expect(said()).toEqual(['sem resposta, aguardando', 'o GPT voltou a responder']);
+  });
+
+  it('comando demorado não é silêncio do GPT', () => {
+    const { link, said } = setup();
+    link.handle('turn/started', {});
+    link.handle('item/started', { item: cmd });
+    vi.advanceTimersByTime(600_000);
+    link.check();
+    expect(said()).toEqual([]);
+    link.handle('item/completed', { item: cmd });
+    vi.advanceTimersByTime(90_000);
+    link.check();
+    expect(said()).toEqual(['sem resposta, aguardando']);
+  });
+
+  it('várias tentativas da mesma queda viram um aviso só; erro sem nova tentativa não avisa', () => {
+    const { link, said } = setup();
+    link.handle('turn/started', {});
+    link.handle('error', { ...drop, willRetry: false });
+    link.handle('error', drop);
+    link.handle('error', drop);
+    link.end();
+    link.end();
+    expect(said()).toEqual(['caiu, tentando de novo', 'a execução terminou']);
+  });
+});
+
 // app-server de mentira: fala o mesmo JSON-RPC, sem rede nem cota.
 function fakeCodex(behavior) {
   const dir = mkdtempSync(join(tmpdir(), 'codex-fake-'));
@@ -114,6 +164,17 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
     if (B.hang) return;
     send({ method: 'turn/started', params: { threadId: 't1' } });
     send({ method: 'item/completed', params: { threadId: 'outra', item: { id: 'x', type: 'agentMessage', text: 'de outra thread', phase: 'final_answer' } } });
+    if (B.drop) {
+      setTimeout(() => {
+        send({ method: 'error', params: { threadId: 't1', willRetry: true, error: { message: 'stream disconnected' } } });
+        send({ method: 'thread/tokenUsage/updated', params: { threadId: 't1', tokenUsage: { total: {}, last: {} } } });
+      }, 400);
+      setTimeout(() => {
+        send({ method: 'item/completed', params: { threadId: 't1', item: { id: 'm', type: 'agentMessage', text: 'oi', phase: 'final_answer' } } });
+        send({ method: 'turn/completed', params: { threadId: 't1', turn: { status: 'completed' } } });
+      }, 600);
+      return;
+    }
     if (!B.error) send({ method: 'item/completed', params: { threadId: 't1', item: { id: 'm', type: 'agentMessage', text: 'oi', phase: 'final_answer' } } });
     send({ method: 'turn/completed', params: { threadId: 't1', turn: B.error ? { status: 'failed', error: { message: 'x', codexErrorInfo: B.error } } : { status: 'completed' } } });
   }
@@ -135,6 +196,16 @@ describe('runCodex', () => {
     const r = await run(fakeCodex({}), { onSession: (s) => sessions.push(s) });
     expect(r).toMatchObject({ text: 'oi', sessionId: 't1' });
     expect(sessions).toEqual(['t1']);
+  });
+
+  it('queda no meio: avisa o silêncio, depois a queda, e termina normal', async () => {
+    const events = [];
+    const r = await run(fakeCodex({ drop: true }), { silenceMs: 100, onEvent: (e) => events.push(e) });
+    expect(r.text).toBe('oi');
+    expect(events.map((e) => e.detail ?? e.result)).toEqual([
+      'sem resposta, aguardando', 'a conexão caiu', 'caiu, tentando de novo', 'o GPT voltou a responder',
+    ]);
+    expect(events[2]).toMatchObject({ label: 'Conexão', input: 'stream disconnected', fromBridge: true });
   });
 
   it.each([

@@ -214,6 +214,7 @@ const VERB: Record<string, string> = {
   Skill: 'usando a skill', SlashCommand: 'usando a skill', ToolSearch: 'buscando a ferramenta',
   TodoWrite: 'planejando', TaskCreate: 'planejando', TaskUpdate: 'planejando', TaskList: 'planejando', TaskGet: 'planejando',
   Read_and_Write_Apple_Notes: 'nas notas',
+  'Conexão': 'conexão com o GPT',
 };
 const verbFor = (label: string | null) => (label && VERB[label]) || `usando ${label || 'ferramenta'}`;
 const stepText = (e: RunEvent) => `${verbFor(e.label)}${e.detail ? ` ${e.detail}` : ''}`;
@@ -225,7 +226,9 @@ function statusOf(tree: RunTree): { doing: string; team: string } {
   const { latest } = tree;
   // Com vários rodando, o nome do último chamado diria que é só ele.
   const calling = team && tree.agents.some((a) => a.row === latest);
-  return { doing: calling ? 'delegando' : latest ? stepText(latest) : 'pensando', team };
+  // Queda já resolvida não é o que ele está fazendo agora.
+  const reconnected = latest?.label === 'Conexão' && latest.finishedAt;
+  return { doing: calling ? 'delegando' : latest && !reconnected ? stepText(latest) : 'pensando', team };
 }
 
 const TASK_STATE: Record<TaskItem['status'], string> = { completed: 'concluída', in_progress: 'em andamento', pending: 'pendente' };

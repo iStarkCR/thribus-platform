@@ -19,6 +19,7 @@
  */
 
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -199,6 +200,50 @@ export function createTurn({ onText, onEvent, onImage } = {}) {
   };
 }
 
+// O raciocínio mais longo já visto ficou 56 s mudo; abaixo disso o aviso seria alarme falso.
+const SILENCE_MS = 90_000;
+
+/**
+ * Passo "Conexão" no painel quando o GPT some no meio do turno. O Codex só percebe a queda
+ * depois de minutos sem resposta, então o silêncio também avisa.
+ */
+export function createLink({ onEvent, silenceMs = SILENCE_MS } = {}) {
+  const emit = (e) => { try { onEvent?.(e); } catch { /* callback nunca derruba o turno */ } };
+  const running = new Set(); // ferramenta rodando: o silêncio é dela, não do GPT
+  let lastSignal = null; // null = o turno não começou
+  let open = null; // { id, dropped }
+  const close = (result) => {
+    if (open) emit({ kind: 'tool_result', toolUseId: open.id, result });
+    open = null;
+  };
+  const show = (detail, input, dropped) => {
+    open = { id: `link-${randomUUID()}`, dropped };
+    emit({ kind: 'tool', toolUseId: open.id, label: 'Conexão', detail, input, fromBridge: true });
+  };
+  return {
+    handle(method, p) {
+      if (method === 'error' && p.willRetry) {
+        lastSignal = Date.now();
+        if (open?.dropped) return; // outra tentativa da mesma queda
+        close('a conexão caiu');
+        show('caiu, tentando de novo', clip(p.error?.message || 'sem detalhe', 400), true);
+        return;
+      }
+      // Uso de tokens e afins também chegam durante a queda: só item prova que o GPT voltou.
+      if (method !== 'turn/started' && !method.startsWith('item/')) return;
+      lastSignal = Date.now();
+      if (method === 'item/started' && toolStep(p.item)) running.add(p.item.id);
+      else if (method === 'item/completed') running.delete(p.item.id);
+      close('o GPT voltou a responder');
+    },
+    check() {
+      if (open || running.size || lastSignal === null || Date.now() - lastSignal < silenceMs) return;
+      show('sem resposta, aguardando', 'O GPT parou de responder. Pode ser raciocínio longo ou queda na conexão. Se caiu, a ponte tenta de novo sozinha.', false);
+    },
+    end() { close('a execução terminou'); },
+  };
+}
+
 /** Snapshot de limites do Codex → linha de cortex_brain_limits (mesmas colunas do Claude). */
 export function limitsRow(snapshot, allowed = null) {
   if (!snapshot) return null;
@@ -284,7 +329,7 @@ function openServer({ cwd, onNotify, onActivity }) {
 
 /**
  * Roda um turno. opts: { model, effort, cwd, resumeSessionId, instructions, images,
- * readPaths, readOnly, skillsConfig, toolsConfig, timeoutMs, idleMs, onText, onEvent, onImage, onSession, onSpawn, kill }.
+ * readPaths, readOnly, skillsConfig, toolsConfig, timeoutMs, idleMs, silenceMs, onText, onEvent, onImage, onSession, onSpawn, kill }.
  */
 export async function runCodex(prompt, opts = {}) {
   const why = codexUnavailable();
@@ -294,6 +339,7 @@ export async function runCodex(prompt, opts = {}) {
   let lastActivity = startedAt;
   let threadId = null;
   const turn = createTurn(opts);
+  const link = createLink(opts);
 
   let settle;
   const outcome = new Promise((resolve, reject) => { settle = { resolve, reject }; });
@@ -305,6 +351,7 @@ export async function runCodex(prompt, opts = {}) {
     onNotify: (method, p) => {
       if (p.threadId !== threadId) return; // subagentes têm thread própria
       turn.handle(method, p);
+      link.handle(method, p);
       if (method === 'turn/completed') {
         if (p.turn.status === 'completed') settle.resolve();
         else settle.reject(Object.assign(p.turn.error ? turnError(p.turn.error) : fail('ECODEX', 'GPT: turno interrompido'), { partial: turn.partial }));
@@ -317,6 +364,7 @@ export async function runCodex(prompt, opts = {}) {
 
   const { timeoutMs = 3_600_000, idleMs = 900_000 } = opts;
   const timer = setInterval(() => {
+    link.check();
     const now = Date.now();
     const kind = now - startedAt > timeoutMs ? 'max' : now - lastActivity > idleMs ? 'idle' : null;
     if (!kind) return;
@@ -324,7 +372,7 @@ export async function runCodex(prompt, opts = {}) {
     settle.reject(fail('ETIMEOUT', kind === 'idle'
       ? `sem atividade há ${mins}min (travou) — execução interrompida`
       : `passou do teto de ${mins}min — execução interrompida`, { kind, partial: turn.partial }));
-  }, Math.min(15_000, idleMs));
+  }, Math.min(15_000, idleMs, opts.silenceMs ?? SILENCE_MS));
 
   try {
     await srv.init();
@@ -363,6 +411,7 @@ export async function runCodex(prompt, opts = {}) {
     return { ...turn.result({ model: opts.model, durationMs: Date.now() - startedAt }), sessionId: threadId };
   } finally {
     clearInterval(timer);
+    link.end();
     kill(srv.child);
   }
 }
