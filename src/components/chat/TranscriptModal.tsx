@@ -1,13 +1,14 @@
 /**
  * Transcrição da conversa — vê tudo em texto, copia ou baixa .md.
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { X, FileText, Copy, Download, Check, Loader2 } from 'lucide-react';
+import { ROOM_TURN } from '@/lib/room';
 import { listMessages, type ChatMessage } from '@/services/collaboratorChat';
 
 const fmtTs = (s: string) => new Date(s).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 
-export function TranscriptModal({ sessionId, title, agentName, onClose }: { sessionId: string; title: string; agentName: string; onClose: () => void }) {
+export function TranscriptModal({ sessionId, title, agentName, nameOf, onClose }: { sessionId: string; title: string; agentName: string; nameOf?: (agentId: string) => string; onClose: () => void }) {
   const [messages, setMessages] = useState<ChatMessage[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -20,14 +21,15 @@ export function TranscriptModal({ sessionId, title, agentName, onClose }: { sess
     return () => { alive = false; };
   }, [sessionId]);
 
+  const whoIs = useCallback((m: ChatMessage) => (m.meta?.type === ROOM_TURN ? 'Sala' : m.role === 'user' ? 'Você' : nameOf?.(m.agentId) ?? agentName), [nameOf, agentName]);
+
   const markdown = useMemo(() => {
     if (!messages) return '';
     const head = `# ${title}\n\n`;
     return head + messages.map((m) => {
-      const who = m.role === 'user' ? 'Você' : agentName;
-      return `**${who}** · ${fmtTs(m.createdAt)}\n\n${m.content}`;
+      return `**${whoIs(m)}** · ${fmtTs(m.createdAt)}\n\n${m.content}`;
     }).join('\n\n---\n\n') + '\n';
-  }, [messages, title, agentName]);
+  }, [messages, title, whoIs]);
 
   const copy = async () => {
     try { await navigator.clipboard.writeText(markdown); setCopied(true); setTimeout(() => setCopied(false), 1500); } catch { /* ignora */ }
@@ -73,7 +75,7 @@ export function TranscriptModal({ sessionId, title, agentName, onClose }: { sess
               {messages.map((m) => (
                 <div key={m.id}>
                   <div className="flex items-center gap-2 mb-1 text-[11.5px]">
-                    <span className={`font-bold ${m.role === 'user' ? 'text-creme-dim' : 'text-brand-bright'}`}>{m.role === 'user' ? 'Você' : agentName}</span>
+                    <span className={`font-bold ${m.role === 'user' ? 'text-creme-dim' : 'text-brand-bright'}`}>{whoIs(m)}</span>
                     <span className="text-creme-faint">{fmtTs(m.createdAt)}</span>
                   </div>
                   <div className="text-[13px] text-creme-mute whitespace-pre-wrap leading-relaxed">{m.content}</div>

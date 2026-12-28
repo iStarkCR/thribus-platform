@@ -1,3 +1,4 @@
+import { ROOM_TURN } from '@/lib/room';
 import type { ChatMessage } from '@/services/collaboratorChat';
 import { parseReply, type ReplyRef } from '@/services/collaboratorChat';
 
@@ -7,12 +8,15 @@ const MAX_CHARS = 1500;
 /** Pedido + o que estava sendo conversado, pra quem executa a demanda não começar no escuro. */
 export function demandDescription(
   text: string,
-  { reply = null, messages, agentName }: { reply?: ReplyRef | null; messages: Pick<ChatMessage, 'role' | 'status' | 'content'>[]; agentName: string },
+  { reply = null, messages, agentName, nameOf }: {
+    reply?: ReplyRef | null; agentName: string; nameOf?: (agentId: string) => string;
+    messages: (Pick<ChatMessage, 'role' | 'status' | 'content'> & Partial<Pick<ChatMessage, 'agentId' | 'meta'>>)[];
+  },
 ): string {
   const recent = messages
-    .filter((m) => m.role !== 'system' && m.status === 'done')
+    .filter((m) => m.role !== 'system' && m.status === 'done' && m.meta?.type !== ROOM_TURN)
     .slice(-LAST)
-    .map((m) => `${m.role === 'user' ? 'Charles' : agentName}: ${parseReply(m.content).body.replace(/\s+/g, ' ').trim().slice(0, MAX_CHARS)}`);
+    .map((m) => `${m.role === 'user' ? 'Charles' : (m.agentId && nameOf?.(m.agentId)) || agentName}: ${parseReply(m.content).body.replace(/\s+/g, ' ').trim().slice(0, MAX_CHARS)}`);
   return (
     text +
     (reply ? `\n\n[O Charles estava respondendo a: "${reply.text}"]` : '') +

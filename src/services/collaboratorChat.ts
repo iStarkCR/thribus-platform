@@ -43,7 +43,7 @@ export interface ChatMessage {
 
 /** Metadados de mensagens especiais (callback de demanda, pedido mandado pro quadro…). */
 export interface ChatMessageMeta {
-  type?: 'demand_callback' | 'sent_to_demands' | 'files_restored' | 'pr_fix' | 'pr_update';
+  type?: 'demand_callback' | 'sent_to_demands' | 'files_restored' | 'pr_fix' | 'pr_update' | 'room_turn';
   demand_id?: string;
   status?: 'done' | 'error';
   title?: string;
@@ -70,6 +70,8 @@ export interface ChatMessageMeta {
   suggestion?: string;
   /** O plano do modelo escolhido estava sem limite e o outro motor respondeu. */
   swap?: EngineSwap;
+  /** Sala: quem fala depois (`next`) e, na vez passada por um colega, de quem veio e o que ele pediu. */
+  room?: { next?: string[]; from?: string; ask?: string; origin?: string; passes?: number };
 }
 
 export interface EngineSwap {
@@ -89,6 +91,8 @@ export interface ReplyRef {
   id: string;
   role: ChatRole;
   text: string; // trecho resumido da mensagem citada
+  agentId?: string; // na sala, quem disse
+  by?: string;
 }
 
 // Terminador por `-->`; o texto da citação é sanitizado (sem `-->`) ao montar,
@@ -109,7 +113,7 @@ export function summarizeForQuote(text: string): string {
 export function buildReplyContent(reply: ReplyRef | null | undefined, text: string): string {
   if (!reply) return text;
   const safe = reply.text.replace(/-->/g, '— >').replace(/\s+/g, ' ').trim().slice(0, 240);
-  const meta = JSON.stringify({ id: reply.id, role: reply.role, text: safe });
+  const meta = JSON.stringify({ id: reply.id, role: reply.role, text: safe, agentId: reply.agentId, by: reply.by });
   return `<!--reply ${meta}-->\n${text}`;
 }
 
@@ -274,6 +278,17 @@ export async function requestTeamHandoff(messageId: string, meta: ChatMessageMet
     .select('id');
   if (error) throw error;
   if (!data?.length) throw new Error('a tarefa já terminou');
+}
+
+/** Vez de um colega que falhou: volta pra fila, e a rodada segue dela. */
+export async function retryTurn(messageId: string): Promise<void> {
+  if (!supabase) return;
+  const { error } = await supabase
+    .from('collaborator_messages')
+    .update({ status: 'pending', error: null, started_at: null, finished_at: null, duration_ms: null })
+    .eq('id', messageId)
+    .eq('status', 'error');
+  if (error) throw error;
 }
 
 /** Botão "Parar": marca a msg do usuário como cancelada → a ponte mata o claude. */

@@ -10,6 +10,7 @@ import { AttachmentChips } from '@/components/chat/AttachmentChips';
 import { LostRuns } from '@/components/chat/CommandBlock';
 import { PaneMessage, type Outgoing } from '@/components/chat/PaneMessage';
 import { ReplyQuote } from '@/components/chat/ReplyQuote';
+import { InviteButton, RoomBar } from '@/components/chat/RoomBar';
 import { CodeError } from '@/components/code/CodeStates';
 import { CortexBrainBar } from '@/components/cortex/CortexBrainBar';
 import { HasCodePanel, LocalPathContext } from '@/components/shared/LocalPathContext';
@@ -22,14 +23,16 @@ import { useFileDrop } from '@/hooks/useFileDrop';
 import { useIsMobile } from '@/hooks/useIsMobile';
 import { useOpenPath } from '@/hooks/useOpenPath';
 import { usePendingQuestion } from '@/hooks/usePendingQuestion';
+import { useRoom } from '@/hooks/useRoom';
 import { useSessionMessages } from '@/hooks/useSessionMessages';
 import { publishRequest, restoreRequest } from '@/lib/artifactRequests';
 import { isTurnMessage, runningRequest, waitingRequest } from '@/lib/chatTurn';
 import { isMacApp } from '@/lib/native';
+import { addressed, lastSpeaker } from '@/lib/room';
 import type { ArtifactVersion } from '@/services/artifacts';
 import { answerQuestion } from '@/services/chatInteraction';
 import { ensureWorkFolder, isolatePreference, renameSession, setSessionIsolate, setSessionWorkingDir, touchSession, type ChatSession } from '@/services/chatSessions';
-import { buildReplyContent, cancelMessage, sendMessage, type Attachment, type ReplyRef } from '@/services/collaboratorChat';
+import { buildReplyContent, cancelMessage, retryTurn, sendMessage, type Attachment, type ChatMessage, type ReplyRef } from '@/services/collaboratorChat';
 
 const AT_BOTTOM_PX = 60;
 const MAX_INPUT_PX = 180;
@@ -52,7 +55,11 @@ export function ConversationPane({ session, userId, agentName, onClose, onOpenMa
   /** Ocupa a janela inteira, com o artifact aberto ao lado. */
   fill?: boolean;
 }) {
-  const people = useAppStore((s) => s.agents);
+  const agents = useAppStore((s) => s.agents);
+  const host = agents.find((a) => a.id === session.agentId);
+  const people = useMemo(() => agents.filter((a) => a.client === host?.client), [agents, host?.client]);
+  const { guestIds, join, invite, dismiss } = useRoom(session.id);
+  const nameOf = useCallback((id: string) => agents.find((a) => a.id === id)?.name ?? agentName, [agents, agentName]);
   const isMobile = useIsMobile();
   const { messages, error, refresh, append } = useSessionMessages(session.id, userId);
   const { artifact, close: closeArtifact } = useArtifactPanel();
@@ -77,6 +84,8 @@ export function ConversationPane({ session, userId, agentName, onClose, onOpenMa
   const { question, refresh: refreshQuestion } = usePendingQuestion(session.id, Boolean(running));
   const lastMessage = messages?.filter(isTurnMessage).pop();
   const suggestion = lastMessage?.role === 'assistant' && lastMessage.status === 'done' ? lastMessage.meta?.suggestion ?? null : null;
+  const speakingTo = replyTo?.agentId ?? lastSpeaker(messages ?? [], guestIds, session.agentId);
+  const speaker = nameOf(speakingTo);
   const hasDraft = Boolean(input.trim()) || files.attachments.length > 0;
 
   const rows = useMemo(() => {
@@ -121,12 +130,17 @@ export function ConversationPane({ session, userId, agentName, onClose, onOpenMa
     el.style.height = `${Math.min(el.scrollHeight, MAX_INPUT_PX)}px`;
   }, [input]);
 
-  async function say({ text, attachments = [], reply = null, plan = planMode }: Outgoing): Promise<boolean> {
+  async function say({ text, attachments = [], reply = null, plan = planMode, to }: Outgoing): Promise<boolean> {
     if (sending) return false;
     setSending(true);
     const first = messages?.length === 0;
     try {
-      append(await sendMessage(session.id, session.agentId, userId, buildReplyContent(reply, text), attachments, false, plan ? { plan: true } : null));
+      const { targets: [target, ...next], invite: called } = to
+        ? { targets: [guestIds.includes(to) ? to : session.agentId], invite: [] }
+        : addressed(text, { hostId: session.agentId, guestIds, people, fallback: reply?.agentId ?? lastSpeaker(messages ?? [], guestIds, session.agentId) });
+      const meta = plan || next.length ? { ...(plan ? { plan: true } : {}), ...(next.length ? { room: { next } } : {}) } : null;
+      await join(session.id, called);
+      append(await sendMessage(session.id, target, userId, buildReplyContent(reply, text), attachments, false, meta));
     } catch (e) {
       toast('Falha ao enviar: ' + (e as Error).message);
       return false;
@@ -145,9 +159,10 @@ export function ConversationPane({ session, userId, agentName, onClose, onOpenMa
   const sayRef = useRef(say);
   sayRef.current = say;
   const onSay = useCallback((o: Outgoing) => { void sayRef.current(o); }, []);
-  const onText = useCallback((text: string) => { void sayRef.current({ text }); }, []);
+  const onText = useCallback((text: string, to?: string) => { void sayRef.current({ text, to }); }, []);
   const onReply = useCallback((ref: ReplyRef) => { setReplyTo(ref); inputRef.current?.focus(); }, []);
-  const onRunPlan = useCallback(() => { setPlanMode(false); void sayRef.current({ text: 'Plano aprovado. Pode executar.', plan: false }); }, []);
+  const onRunPlan = useCallback((to: string) => { setPlanMode(false); void sayRef.current({ text: 'Plano aprovado. Pode executar.', plan: false, to }); }, []);
+  const onRetry = useCallback((m: ChatMessage) => { retryTurn(m.id).then(refresh).catch((e: Error) => toast('Falha ao tentar de novo: ' + e.message)); }, [refresh]);
   const onAdjustPlan = useCallback(() => { setPlanMode(true); inputRef.current?.focus(); }, []);
 
   async function submit() {
@@ -207,7 +222,7 @@ export function ConversationPane({ session, userId, agentName, onClose, onOpenMa
     { id: 'anexar', label: 'Anexar arquivo', hint: 'img · PDF · vídeo', icon: <Paperclip size={15} />, keywords: ['arquivo', 'file', 'upload', 'attach'], run: () => fileRef.current?.click() },
     ...(onNewWindow ? [{ id: 'janela', label: 'Abrir em outra janela', hint: 'esta conversa numa janela só dela', icon: <AppWindow size={15} />, keywords: ['window', 'separar'], run: onNewWindow }] : []),
   ];
-  const menu = useComposerMenu({ input, setInput, commands, people, agentId: session.agentId, folder: session.workingDir });
+  const menu = useComposerMenu({ input, setInput, commands, people, agentId: session.agentId, folder: session.workingDir, guestIds });
 
   function onKeyDown(e: React.KeyboardEvent) {
     if (menu.onKeyDown(e)) return;
@@ -236,8 +251,9 @@ export function ConversationPane({ session, userId, agentName, onClose, onOpenMa
           <header className="flex items-center gap-1 h-14 md:h-16 pl-4 pr-2 border-b border-default shrink-0">
             <div className="flex-1 min-w-0 mr-1">
               <h2 className="truncate text-[15px] font-bold text-creme" title={session.title}>{session.title}</h2>
-              <div className="truncate text-[12px] text-creme-faint" title={session.workingDir ?? undefined}>{agentName}{folderName && ` · ${folderName}`}</div>
+              <div className="truncate text-[12px] text-creme-faint" title={session.workingDir ?? undefined}>{[session.agentId, ...guestIds].map(nameOf).join(', ')}{folderName && ` · ${folderName}`}</div>
             </div>
+            {host && <InviteButton people={people} hostId={host.id} guestIds={guestIds} onInvite={invite} className={HEADER_BUTTON} />}
             {onOpenMain && <HeaderButton icon={ArrowLeftToLine} label="Abrir na principal" onClick={onOpenMain} />}
             {onNewWindow && <HeaderButton icon={AppWindow} label="Abrir em outra janela" onClick={onNewWindow} />}
             {onClose && <HeaderButton icon={X} label="Fechar" onClick={onClose} />}
@@ -264,7 +280,10 @@ export function ConversationPane({ session, userId, agentName, onClose, onOpenMa
                     askId={askId}
                     startedAt={ask?.startedAt ?? null}
                     durationMs={ask?.durationMs ?? null}
-                    agentName={agentName}
+                    agentName={nameOf(m.agentId)}
+                    inRoom={guestIds.length > 0}
+                    nameOf={nameOf}
+                    onRetry={onRetry}
                     last={m === lastMessage}
                     onSay={onSay}
                     onText={onText}
@@ -280,7 +299,7 @@ export function ConversationPane({ session, userId, agentName, onClose, onOpenMa
                     <span>Sem resposta da ponte no Mac. A mensagem fica na fila e sai quando ela voltar.</span>
                   </div>
                 ) : (
-                  <ThinkingActivity agentName={agentName} refId={waiting.id} queuedAt={waiting.createdAt} startedAt={waiting.startedAt ?? null} />
+                  <ThinkingActivity agentName={nameOf(waiting.agentId)} refId={waiting.id} queuedAt={waiting.createdAt} startedAt={waiting.startedAt ?? null} />
                 ))}
               </div>
             </div>
@@ -293,14 +312,15 @@ export function ConversationPane({ session, userId, agentName, onClose, onOpenMa
 
           <div className="border-t border-default shrink-0">
             <div className="mx-auto w-full max-w-3xl px-3 py-3">
-              {replyTo && <div className="mb-2"><ReplyQuote role={replyTo.role} text={replyTo.text} agentName={agentName} onCancel={() => setReplyTo(null)} /></div>}
-              {question && <AskCard key={question.id} question={question} agentName={agentName} onAnswered={() => { void refreshQuestion(); }} />}
+              {replyTo && <div className="mb-2"><ReplyQuote role={replyTo.role} text={replyTo.text} agentName={replyTo.by ?? agentName} onCancel={() => setReplyTo(null)} /></div>}
+              {question && <AskCard key={question.id} question={question} agentName={running ? nameOf(running.agentId) : agentName} onAnswered={() => { void refreshQuestion(); }} />}
               {suggestion && !input && !question && (
                 <button onClick={() => { setInput(suggestion); inputRef.current?.focus(); }} title="Usar esta sugestão (Tab)" className="flex items-center gap-2 mb-2 max-w-full px-2.5 py-1.5 rounded-xl border border-dashed border-brand/35 text-[13px] text-creme-mute hover:text-creme hover:border-brand/60 hover:bg-surface-hover transition-colors">
                   <ArrowRight size={13} className="shrink-0 text-brand-bright" />
                   <span className="truncate">{suggestion}</span>
                 </button>
               )}
+              {host && <RoomBar host={host} guestIds={guestIds} people={people} speakingTo={speakingTo} onPick={(p) => { setInput((cur) => `@${p.name} ${cur}`); inputRef.current?.focus(); }} onDismiss={dismiss} />}
               <AttachmentChips attachments={files.attachments} uploading={files.uploading} onRemove={files.remove} />
               <input ref={fileRef} type="file" multiple className="hidden" onChange={(e) => { void files.add(Array.from(e.target.files ?? [])); e.target.value = ''; }} />
               <div className="relative rounded-2xl border border-default bg-surface-2 px-2 pt-2 pb-1.5 focus-within:border-brand/60 transition-colors">
@@ -315,8 +335,8 @@ export function ConversationPane({ session, userId, agentName, onClose, onOpenMa
                     if (pasted.length) { e.preventDefault(); void files.add(pasted); }
                   }}
                   rows={1}
-                  aria-label={`Mensagem para ${agentName}`}
-                  placeholder={question ? 'Escreva sua resposta…' : `Mensagem para ${agentName}…`}
+                  aria-label={`Mensagem para ${speaker}`}
+                  placeholder={question ? 'Escreva sua resposta…' : `Mensagem para ${speaker}…`}
                   className="block w-full resize-none bg-transparent px-2 py-1 text-[16px] md:text-[15px] leading-[1.5] text-creme placeholder-creme-faint outline-none"
                 />
                 <div className="flex items-center gap-1 mt-1">
@@ -356,6 +376,8 @@ export function ConversationPane({ session, userId, agentName, onClose, onOpenMa
   );
 }
 
+const HEADER_BUTTON = 'w-10 h-10 md:w-8 md:h-8 rounded-lg flex items-center justify-center shrink-0 text-creme-faint hover:text-creme hover:bg-surface-hover transition-colors';
+
 function HeaderButton({ icon: Icon, label, onClick }: { icon: LucideIcon; label: string; onClick: () => void }) {
-  return <button onClick={onClick} aria-label={label} title={label} className="w-10 h-10 md:w-8 md:h-8 rounded-lg flex items-center justify-center shrink-0 text-creme-faint hover:text-creme hover:bg-surface-hover transition-colors"><Icon size={16} /></button>;
+  return <button onClick={onClick} aria-label={label} title={label} className={HEADER_BUTTON}><Icon size={16} /></button>;
 }

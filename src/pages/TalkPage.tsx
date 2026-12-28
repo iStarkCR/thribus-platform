@@ -5,8 +5,7 @@ import {
   Users, Check, Settings2, Mic, MicOff, Volume2, VolumeX, Pencil, Palette, FolderPlus as SubfolderIcon, Headphones, AudioLines, X, Cog, Paperclip, Square, Copy, RefreshCw, ArrowRight,
   ListChecks, Lightbulb, Clock, BarChart3, MoreVertical, Archive, Pin, History, Sparkles, Search,
   PanelLeftClose, PanelLeft, GitBranch, AlertTriangle, FileText, ChevronUp, Monitor, MessageCircle, Menu,
-  Maximize2, Minimize2, Reply, Columns2, Code2, GitPullRequest, AppWindow, BellPlus, CalendarPlus, NotebookPen, PanelRight, Workflow, FileDown,
-} from 'lucide-react';
+  Maximize2, Minimize2, Reply, Columns2, Code2, GitPullRequest, AppWindow, BellPlus, CalendarPlus, NotebookPen, PanelRight, Workflow, FileDown, UserPlus } from 'lucide-react';
 import { useAppStore } from '@/hooks/useAppStore';
 import { useIsMobile } from '@/hooks/useIsMobile';
 import { useSession } from '@/hooks/useSession';
@@ -27,13 +26,14 @@ import { RoutingBadge } from '@/components/cortex/RoutingBadge';
 import { WorkFolderBar } from '@/components/cortex/WorkFolderBar';
 import { ThinkingActivity, MessageSteps, type StepAction } from '@/components/shared/ThinkingActivity';
 import { type RunEvent } from '@/services/runEvents';
-import { listMessages, sendMessage, cancelMessage, waitForReply, deleteMessagesFrom, subscribeChat, chatConfigured, improvePrompt, buildReplyContent, parseReply, summarizeForQuote, recordSentToDemands, type ChatMessage, type ReplyRef } from '@/services/collaboratorChat';
+import { listMessages, sendMessage, cancelMessage, waitForReply, deleteMessagesFrom, subscribeChat, chatConfigured, improvePrompt, buildReplyContent, parseReply, summarizeForQuote, recordSentToDemands, retryTurn, type ChatMessage, type ChatMessageMeta, type ReplyRef } from '@/services/collaboratorChat';
 import { demandDescription, demandTitle } from '@/lib/demandContext';
 import { DemandCard, TeamAsk } from '@/components/chat/TeamHandoff';
 import { AttachmentChips } from '@/components/chat/AttachmentChips';
 import { CommandArea, LostRuns } from '@/components/chat/CommandBlock';
 import { MessageAttachments } from '@/components/chat/MessageAttachments';
 import { ReplyQuote } from '@/components/chat/ReplyQuote';
+import { InviteButton, RoomBar, RoomTurnLine } from '@/components/chat/RoomBar';
 import { createDemand, DELEGATED_TAG } from '@/services/demands';
 import { listStatusComponents, platformConfigured } from '@/services/platform';
 import { RoutineModal } from '@/components/routines/RoutineModal';
@@ -49,6 +49,7 @@ import { useArtifactPanel, type ArtifactRef } from '@/hooks/useArtifactPanel';
 import { type ArtifactVersion } from '@/services/artifacts';
 import { useAttachments } from '@/hooks/useAttachments';
 import { useFileDrop } from '@/hooks/useFileDrop';
+import { useRoom } from '@/hooks/useRoom';
 import { useOpenPath } from '@/hooks/useOpenPath';
 import { LocalPathContext } from '@/components/shared/LocalPathContext';
 import { ConversationPane } from '@/components/chat/ConversationPane';
@@ -71,6 +72,7 @@ import { AgentDetailModal } from '@/components/agents/AgentDetailModal';
 import { getVoiceConfig, ttsBlob, transcribeBlob, quickAck, greetLine, type VoiceConfig } from '@/services/voiceSkill';
 import { plainImages } from '@/lib/generatedImage';
 import { isTurnMessage, runningRequest, waitingRequest } from '@/lib/chatTurn';
+import { addressed, lastSpeaker, ROOM_TURN } from '@/lib/room';
 import { getCortexConfig, getSessionContextLimit, saveSessionContextLimit, getRoutingForRefs, CONTEXT_LIMIT_MIN, CONTEXT_LIMIT_MAX, CONTEXT_LIMIT_STEP, type RoutingInfo } from '@/services/cortexBrain';
 
 const BUKOWISKI_ID = 'bukowiski-thribus';
@@ -254,6 +256,11 @@ export function TalkPage() {
     [agents],
   );
   const agentNames = useMemo(() => Object.fromEntries(collaborators.map((c) => [c.id, c.name])), [collaborators]);
+  // Sala: quem pode ser chamado é do mesmo time do dono (a ponte só atende o time interno).
+  const roomPeople = useMemo(() => collaborators.filter((c) => c.client === agent?.client), [collaborators, agent?.client]);
+  const { guestIds, join: joinRoom, invite, dismiss } = useRoom(activeId);
+  const nameOf = useCallback((id: string) => agentNames[id] ?? agent?.name ?? 'Colaborador', [agentNames, agent?.name]);
+  const speakingTo = useMemo(() => lastSpeaker(messages, guestIds, agentId ?? ''), [messages, guestIds, agentId]);
 
   // Voz (STT/TTS no navegador) + saudação tipo CORTEX.
   const voice = useVoice();
@@ -677,13 +684,13 @@ export function TalkPage() {
   }, [messages, activeId]);
 
   // Fala uma resposta: provider configurado (áudio) ou voz nativa do navegador.
-  async function speakReply(text: string, onEnd?: () => void) {
+  async function speakReply(text: string, onEnd?: () => void, who = agentId) {
     // A Edge Function (service role) é a fonte da verdade do provider/voz — o front
     // NÃO lê agent_voice_config (RLS protege a api_key). Então sempre tenta o TTS do
     // provider; ttsBlob devolve null se a função decidir "browser" → aí sim navegador.
-    if (agentId) {
+    if (who) {
       try {
-        const blob = await ttsBlob(agentId, text);
+        const blob = await ttsBlob(who, text);
         if (blob) {
           const audio = new Audio(URL.createObjectURL(blob));
           audioRef.current = audio;
@@ -706,7 +713,7 @@ export function TalkPage() {
     if (last.role === 'assistant' && last.status === 'done' && last.id !== spokenRef.current) {
       spokenRef.current = last.id;
       // No modo voz o VoiceController já fala a resposta — aqui só o TTS de texto.
-      if (ttsOn && !voiceModeRef.current) speakReply(last.content);
+      if (ttsOn && !voiceModeRef.current) speakReply(last.content, undefined, last.agentId);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [messages, ttsOn]);
@@ -1221,7 +1228,7 @@ export function TalkPage() {
   // Ações por mensagem (hover): copiar, ouvir, refazer, virar demanda.
   function copyMsg(text: string) { navigator.clipboard.writeText(plainImages(text).trim()); useAppStore.getState().addToast('Copiado', 'green'); }
   function startReply(m: ChatMessage) {
-    setReplyTo({ id: m.id, role: m.role, text: summarizeForQuote(m.content) });
+    setReplyTo({ id: m.id, role: m.role, text: summarizeForQuote(m.content), ...(m.role === 'assistant' && guestIds.length ? { agentId: m.agentId, by: nameOf(m.agentId) } : {}) });
     requestAnimationFrame(() => composerRef.current?.focus());
   }
   async function improveMyPrompt(m: ChatMessage) {
@@ -1242,11 +1249,15 @@ export function TalkPage() {
       setImprovingId(null);
     }
   }
-  function regenerate(mi: number) { const u = [...messages.slice(0, mi)].reverse().find((x) => x.role === 'user'); if (u) send(parseReply(u.content).body); }
+  /** Refaz a resposta com quem a deu; na vez passada por um colega, o pedido é o que abriu a rodada. */
+  function regenerate(mi: number) {
+    const asked = [...messages.slice(0, mi)].reverse().find((x) => x.role === 'user' && x.meta?.type !== ROOM_TURN);
+    if (asked) void send(parseReply(asked.content).body, undefined, planMode, messages[mi].agentId);
+  }
   async function msgToDemand(text: string, fromAgent = false) {
     if (!userId || !agent) return;
     try {
-      await createDemand(userId, { title: demandTitle(plainImages(text)), description: demandDescription(text, { messages, agentName: agent.name }), agentId: agent.id, callbackSessionId: activeId, tags: fromAgent ? [DELEGATED_TAG] : [] });
+      await createDemand(userId, { title: demandTitle(plainImages(text)), description: demandDescription(text, { messages, agentName: agent.name, nameOf }), agentId: agent.id, callbackSessionId: activeId, tags: fromAgent ? [DELEGATED_TAG] : [] });
       useAppStore.getState().addToast(activeId ? 'Jogado nas Demandas — o resultado volta nesta conversa' : 'Jogado nas Demandas', 'green');
     } catch (e) { useAppStore.getState().addToast('Falha: ' + (e as Error).message, 'red'); }
   }
@@ -1291,7 +1302,7 @@ export function TalkPage() {
       }
       const d = await createDemand(userId, {
         title: demandTitle(plainImages(text)),
-        description: demandDescription(text, { reply, messages, agentName: agent.name }),
+        description: demandDescription(text, { reply, messages, agentName: agent.name, nameOf }),
         agentId: targetAgentId,
         orchestrate: targetAgentId === 'bukowiski-thribus',
         scheduledAt: new Date().toISOString(),
@@ -1327,8 +1338,8 @@ export function TalkPage() {
     }
   }
 
-  /** Verdadeiro só quando a mensagem foi mesmo gravada. */
-  async function send(textArg?: string, replyArg?: ReplyRef | null, plan = planMode): Promise<boolean> {
+  /** Verdadeiro só quando a mensagem foi mesmo gravada. `to` = só este responde, cite quem citar. */
+  async function send(textArg?: string, replyArg?: ReplyRef | null, plan = planMode, to?: string): Promise<boolean> {
     const text = (textArg ?? input).trim();
     // Citação: só do composer principal (textArg undefined). Envio programático
     // (sugestões, refazer) pode passar replyArg explícito; senão vai sem citação.
@@ -1360,6 +1371,10 @@ export function TalkPage() {
     if (textArg === undefined) { setInput(''); setAttachments([]); setReplyTo(null); }
     // Marcador de reply embutido no content (invisível na UI, lido pela ponte).
     const content = buildReplyContent(reply, text);
+    const { targets: [target, ...next], invite: called } = to
+      ? { targets: [to === agent.id || guestIds.includes(to) ? to : agent.id], invite: [] }
+      : addressed(text, { hostId: agent.id, guestIds, people: roomPeople, fallback: reply?.agentId ?? speakingTo });
+    const meta: ChatMessageMeta | null = plan || next.length ? { ...(plan ? { plan: true } : {}), ...(next.length ? { room: { next } } : {}) } : null;
 
     let sessionId = activeId;
     let isFirst = false;
@@ -1417,12 +1432,13 @@ export function TalkPage() {
 
     setMessages((m) => [
       ...m,
-      { id: `tmp-${m.length}`, sessionId, agentId: agent.id, userId, role: 'user', content, status: 'pending', channel: 'thribus', error: null, attachments: atts, createdAt: '', meta: plan ? { plan: true } : null },
+      { id: `tmp-${m.length}`, sessionId, agentId: target, userId, role: 'user', content, status: 'pending', channel: 'thribus', error: null, attachments: atts, createdAt: '', meta },
     ]);
     setView('chat'); setChatMode(true); // só vai pro chat com sessão + mensagem já no ar (sem flash)
 
     try {
-      await sendMessage(sessionId, agent.id, userId, content, atts, false, plan ? { plan: true } : null);
+      await joinRoom(sessionId, called);
+      await sendMessage(sessionId, target, userId, content, atts, false, meta);
       await touchSession(sessionId);
       // auto-título na primeira mensagem
       if (isFirst) {
@@ -1440,6 +1456,20 @@ export function TalkPage() {
     } finally {
       setSending(false);
     }
+  }
+
+  /** Abre a lista de colaboradores do @: citar quem está fora chama pra conversa. */
+  function startInvite() {
+    setInput((cur) => (/(^|\s)@$/.test(cur) ? cur : cur && !/\s$/.test(cur) ? `${cur} @` : `${cur}@`));
+    requestAnimationFrame(() => (composerRef.current ?? landingComposerRef.current)?.focus());
+  }
+  /** Clicar em alguém da sala começa a mensagem por ele. */
+  function talkTo(p: { name: string }) {
+    setInput((cur) => `@${p.name} ${cur}`);
+    requestAnimationFrame(() => composerRef.current?.focus());
+  }
+  function retryRoomTurn(m: ChatMessage) {
+    retryTurn(m.id).then(refetch).catch((e: Error) => useAppStore.getState().addToast('Falha ao tentar de novo: ' + e.message, 'red'));
   }
 
   // Render recursivo de pasta → subpastas → sessões.
@@ -1555,6 +1585,7 @@ export function TalkPage() {
   const panelCommands: PanelCommand[] = [
     { id: 'limpar', label: 'Nova conversa', hint: 'limpa o contexto', icon: <Plus size={15} />, keywords: ['clear', 'nova', 'limpar', 'novo', 'reset', 'new'], run: () => newSession(null) },
     { id: 'plano', label: planMode ? 'Desligar modo plano' : 'Modo plano', hint: 'planeja antes de executar', icon: <Lightbulb size={15} />, keywords: ['plano', 'plan', 'planejar'], run: () => setPlanMode((p) => !p) },
+    { id: 'chamar', label: 'Chamar colaborador', hint: 'entra nesta conversa', icon: <UserPlus size={15} />, keywords: ['chamar', 'convidar', 'sala', 'grupo', 'time', 'invite'], run: startInvite },
     { id: 'anexar', label: 'Anexar arquivo', hint: 'img · PDF · vídeo', icon: <Paperclip size={15} />, keywords: ['anexar', 'arquivo', 'file', 'upload', 'attach'], run: () => (fileInputRef.current ?? heroFileRef.current)?.click() },
     ...(active && messages.length > 0 ? [{ id: 'lateral', label: 'Conversa lateral', hint: 'pergunta à parte, sem sujar esta', icon: <Columns2 size={15} />, keywords: ['lateral', 'side', 'btw', 'paralelo'], run: () => openSide(active.id) }] : []),
     ...(active && messages.length > 0 ? [{ id: 'codigo', label: 'Código', hint: 'mudanças, arquivos, PR e preview', icon: <Code2 size={15} />, keywords: ['codigo', 'code', 'diff', 'mudancas', 'arquivos', 'pr', 'preview', 'terminal'], run: () => useCodePanel.getState().show() }] : []),
@@ -1585,8 +1616,8 @@ export function TalkPage() {
     </button>
   );
   const composerMenu = useComposerMenu({
-    input, setInput, commands: panelCommands, people: collaborators, agentId,
-    folder: (active ? active.workingDir : pendingWorkingDir) ?? null,
+    input, setInput, commands: panelCommands, people: roomPeople, agentId,
+    folder: (active ? active.workingDir : pendingWorkingDir) ?? null, guestIds,
   });
 
   if (!chatConfigured) {
@@ -1780,7 +1811,7 @@ export function TalkPage() {
               </div>
               <div className="text-[12px] md:text-[12.5px] text-creme-faint truncate flex items-center gap-1.5">
                 <span className="w-1.5 h-1.5 rounded-full bg-semantic-green shrink-0" />
-                {inChat && active ? `${agent.name} · ${agent.status}` : `${agent.sector} · ${agent.status}`}
+                {inChat && active ? `${[agent.id, ...guestIds].map(nameOf).join(', ')} · ${agent.status}` : `${agent.sector} · ${agent.status}`}
               </div>
             </button>
           </div>
@@ -1801,7 +1832,7 @@ export function TalkPage() {
                     {[
                       { label: 'Tela inicial', icon: <Sparkles size={16} />, on: () => { setActiveId(null); setMessages([]); setView('orb'); setChatMode(false); setHistOpen(false); } },
                       ...(inChat ? [{ label: 'Buscar na conversa', icon: <Search size={16} />, on: () => { setConvSearch(''); window.setTimeout(() => searchInputRef.current?.focus(), 30); } }] : []),
-                      ...(inChat && active ? [{ label: 'Conversa lateral', icon: <Columns2 size={16} />, on: () => openSide(active.id) }, { label: 'Código', icon: <Code2 size={16} />, on: toggleCode }] : []),
+                      ...(inChat && active ? [{ label: 'Chamar colaborador', icon: <UserPlus size={16} />, on: startInvite }, { label: 'Conversa lateral', icon: <Columns2 size={16} />, on: () => openSide(active.id) }, { label: 'Código', icon: <Code2 size={16} />, on: toggleCode }] : []),
                       ...(inChat && messages.length >= 8 && !waiting ? [{ label: isCompacting ? 'Compactando…' : 'Compactar conversa', icon: <History size={16} />, on: () => { if (!isCompacting) compactConversation(); } }] : []),
                       { label: 'Uso por sessão', icon: <BarChart3 size={16} />, on: () => setUsageOpen(true) },
                       { label: 'Trocar colaborador', icon: <Users size={16} />, on: () => setSwitcherOpen(true) },
@@ -1815,6 +1846,11 @@ export function TalkPage() {
                 </>
               )}
             </div>
+            {inChat && active && (
+              <div className="hidden md:block">
+                <InviteButton people={roomPeople} hostId={agent.id} guestIds={guestIds} onInvite={invite} className="w-9 h-9 rounded-xl text-creme-faint hover:text-brand-bright hover:bg-brand/10 inline-flex items-center justify-center transition-colors" />
+              </div>
+            )}
             {/* Desktop: toolbar segmentada de vidro — orbe · uso · voz */}
             <div className="hidden md:flex items-center gap-0.5 p-1 rounded-2xl glass-panel bg-surface-2/80 border border-default shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_10px_24px_-16px_rgba(0,0,0,0.55)]">
               <button
@@ -2197,6 +2233,8 @@ export function TalkPage() {
                       <Volume2 size={13} /> Briefing do dia
                     </span>
                   </div>
+                ) : m.meta?.type === ROOM_TURN ? (
+                  <div key={m.id} data-msg-id={m.id}><RoomTurnLine message={m} nameOf={nameOf} onRetry={retryRoomTurn} /></div>
                 ) : m.meta?.type === 'files_restored' ? (
                   <div key={m.id} data-msg-id={m.id}>
                     <RestoredNote text={m.content} onUndo={m.meta.point && m.sessionId ? () => restoreFiles(m.sessionId!, m.meta!.point!) : undefined} />
@@ -2214,7 +2252,7 @@ export function TalkPage() {
                       <div className="px-3.5 py-2.5 md:px-[18px] md:py-3 rounded-[18px] rounded-br-md bg-brand-dim text-white text-[15px] md:text-[16px] leading-[1.5] shadow-[0_12px_28px_-16px_rgba(0,0,0,0.55)] min-w-0">
                         {reply && (
                           <div className="mb-2">
-                            <ReplyQuote role={reply.role} text={reply.text} agentName={agent.name} variant="onBrand" />
+                            <ReplyQuote role={reply.role} text={reply.text} agentName={reply.by ?? agent.name} variant="onBrand" />
                           </div>
                         )}
                         {m.attachments.length > 0 && <MessageAttachments items={m.attachments} />}
@@ -2283,8 +2321,8 @@ export function TalkPage() {
                     <div className="min-w-0 flex-1">
                       {/* Resposta do agente sem balão (texto corrido, estilo documento) */}
                       <div className="flex items-center gap-2 mb-1.5">
-                        <span className="w-[22px] h-[22px] rounded-[7px] bg-brand text-surface-0 text-[12px] font-extrabold flex items-center justify-center shrink-0">{agent.name[0]}</span>
-                        <span className="text-[13px] font-bold text-creme-dim">{agent.name}</span>
+                        <span className="w-[22px] h-[22px] rounded-[7px] bg-brand text-surface-0 text-[12px] font-extrabold flex items-center justify-center shrink-0">{nameOf(m.agentId)[0]}</span>
+                        <span className="text-[13px] font-bold text-creme-dim">{nameOf(m.agentId)}</span>
                         {m.meta?.type === 'demand_callback' && (
                           <button
                             onClick={(e) => { e.stopPropagation(); navigate('/demands'); }}
@@ -2326,7 +2364,7 @@ export function TalkPage() {
                           {[
                             { icon: Reply, label: 'Responder', on: () => startReply(m), gold: false },
                             { icon: Copy, label: 'Copiar', on: () => copyMsg(m.content), gold: false },
-                            { icon: Volume2, label: 'Ouvir', on: () => speakReply(m.content), gold: true },
+                            { icon: Volume2, label: 'Ouvir', on: () => speakReply(m.content, undefined, m.agentId), gold: true },
                             ...(m.meta?.type === 'demand_callback' ? [] : [{ icon: RefreshCw, label: 'Refazer', on: () => regenerate(mi), gold: false }]),
                             { icon: ListChecks, label: 'Virar demanda', on: () => msgToDemand(m.content, true), gold: false },
                             ...(isMacApp() ? [
@@ -2341,7 +2379,7 @@ export function TalkPage() {
                           ))}
                           {/* Respostas longas → abrir no painel lateral (canvas) */}
                           {m.content.length > 1200 && (
-                            <button onClick={() => openArtifact({ title: 'Resposta do ' + agent.name, type: 'análise', content: m.content })} title="Abrir no painel" className="group/act h-7 px-1.5 rounded-lg border bg-surface-3 border-brand/30 text-brand-bright hover:bg-brand/10 flex items-center transition-all">
+                            <button onClick={() => openArtifact({ title: 'Resposta de ' + nameOf(m.agentId), type: 'análise', content: m.content })} title="Abrir no painel" className="group/act h-7 px-1.5 rounded-lg border bg-surface-3 border-brand/30 text-brand-bright hover:bg-brand/10 flex items-center transition-all">
                               <FileText size={13} className="shrink-0" />
                               <span className="max-w-0 group-hover/act:max-w-[150px] group-hover/act:ml-1.5 overflow-hidden whitespace-nowrap text-[11px] font-semibold transition-all duration-200">Abrir no painel</span>
                             </button>
@@ -2352,7 +2390,7 @@ export function TalkPage() {
                       {m.status === 'done' && mi === messages.length - 1 && m.meta?.plan && (
                         <div className="flex flex-wrap items-center gap-2 mt-3">
                           <button
-                            onClick={() => { setPlanMode(false); void send('Plano aprovado. Pode executar.', null, false); }}
+                            onClick={() => { setPlanMode(false); void send('Plano aprovado. Pode executar.', null, false, m.agentId); }}
                             disabled={sending}
                             className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-brand text-white text-[13px] font-semibold hover:bg-brand-bright disabled:opacity-50 transition-colors"
                           >
@@ -2369,7 +2407,7 @@ export function TalkPage() {
                       {m.status === 'done' && mi === messages.length - 1 && !m.meta?.plan && (
                         <div className="flex flex-wrap gap-2 mt-3">
                           {['Detalha isso', 'Resume em 1 linha', 'Próximos passos', 'Vira relatório'].map((f) => (
-                            <button key={f} onClick={() => send(f)} className="flex items-center gap-1.5 pl-2.5 pr-3 py-1.5 rounded-xl bg-surface-3 border border-brand/25 text-creme-dim text-[12.5px] font-medium hover:border-brand/50 hover:text-creme hover:bg-surface-hover transition-all">
+                            <button key={f} onClick={() => send(f, undefined, planMode, m.agentId)} className="flex items-center gap-1.5 pl-2.5 pr-3 py-1.5 rounded-xl bg-surface-3 border border-brand/25 text-creme-dim text-[12.5px] font-medium hover:border-brand/50 hover:text-creme hover:bg-surface-hover transition-all">
                               <ArrowRight size={13} className="text-brand-bright" /> {f}
                             </button>
                           ))}
@@ -2382,7 +2420,7 @@ export function TalkPage() {
               {activeId && messages.length > 0 && <LostRuns scope={activeId} onAction={handleSuggestion} />}
               {waiting && !bridgeStale && (
                 <ThinkingActivity
-                  agentName={agent.name}
+                  agentName={waitingMsg ? nameOf(waitingMsg.agentId) : agent.name}
                   refId={lastUserMsgId}
                   onAct={handleStepAct}
                   queuedAt={waitingMsg?.createdAt || null}
@@ -2395,7 +2433,7 @@ export function TalkPage() {
                     <AlertTriangle size={15} className="text-semantic-amber shrink-0 mt-0.5" />
                     <div className="min-w-0">
                       <div className="text-[13px] font-semibold text-creme">Sem resposta da ponte</div>
-                      <div className="text-[12.5px] text-creme-mute mt-0.5 leading-snug">O {agent.name} roda por uma ponte no seu Mac — ela pode estar offline. A mensagem fica na fila e é respondida quando a ponte voltar.</div>
+                      <div className="text-[12.5px] text-creme-mute mt-0.5 leading-snug">{waitingMsg ? nameOf(waitingMsg.agentId) : agent.name} roda por uma ponte no seu Mac — ela pode estar offline. A mensagem fica na fila e é respondida quando a ponte voltar.</div>
                       {lastUserMsgId && <button onClick={() => cancelTurn(lastUserMsgId)} className="mt-2 text-[12.5px] font-semibold text-semantic-amber hover:underline">Cancelar envio</button>}
                     </div>
                   </div>
@@ -2441,11 +2479,11 @@ export function TalkPage() {
 
           {replyTo && (
             <div className="mb-2">
-              <ReplyQuote role={replyTo.role} text={replyTo.text} agentName={agent.name} onCancel={() => setReplyTo(null)} />
+              <ReplyQuote role={replyTo.role} text={replyTo.text} agentName={replyTo.by ?? agent.name} onCancel={() => setReplyTo(null)} />
             </div>
           )}
 
-          {question && <AskCard key={question.id} question={question} agentName={agent.name} onAnswered={refreshQuestion} />}
+          {question && <AskCard key={question.id} question={question} agentName={runningMsg ? nameOf(runningMsg.agentId) : agent.name} onAnswered={refreshQuestion} />}
 
           {suggestion && !input && !question && (
             <button
@@ -2459,7 +2497,7 @@ export function TalkPage() {
             </button>
           )}
 
-          {inChat && !question && runningMsg?.startedAt && active?.source === 'panel' && !runningMsg.meta?.demand_id && !teamAskOff.has(runningMsg.id) && !teamAskOff.has(runningMsg.sessionId ?? '') && (
+          {inChat && !question && runningMsg?.startedAt && active?.source === 'panel' && runningMsg.agentId === agent.id && !runningMsg.meta?.room && !runningMsg.meta?.demand_id && !teamAskOff.has(runningMsg.id) && !teamAskOff.has(runningMsg.sessionId ?? '') && (
             <TeamAsk
               key={runningMsg.id}
               message={runningMsg}
@@ -2467,6 +2505,8 @@ export function TalkPage() {
               onMute={() => setTeamAskOff((x) => new Set(x).add(runningMsg.sessionId ?? runningMsg.id))}
             />
           )}
+
+          <RoomBar host={agent} guestIds={guestIds} people={roomPeople} speakingTo={replyTo?.agentId ?? speakingTo} onPick={talkTo} onDismiss={dismiss} />
 
           <AttachmentChips attachments={attachments} uploading={uploading} onRemove={removeAttachment} />
 
@@ -2549,7 +2589,7 @@ export function TalkPage() {
               rows={1}
               onFocus={() => setComposerFocused(true)}
               onBlur={() => setComposerFocused(false)}
-              placeholder={voice.listening ? 'Ouvindo… fale agora' : question ? 'Escreva sua resposta…' : `Mensagem para ${agent.name}…`}
+              placeholder={voice.listening ? 'Ouvindo… fale agora' : question ? 'Escreva sua resposta…' : `Mensagem para ${nameOf(replyTo?.agentId ?? speakingTo)}…`}
               className="order-first md:order-none basis-full md:basis-auto flex-1 resize-none bg-transparent px-1.5 py-1.5 text-[16px] md:text-[16.5px] leading-[1.5] text-creme placeholder-creme-faint focus:outline-none"
             />
             {voice.ttsSupported && (
@@ -2613,7 +2653,7 @@ export function TalkPage() {
           version={lastReplyId}
           onSend={async (t) => {
             if (isMobile) useCodePanel.getState().close();
-            const ok = await send(t, null, false);
+            const ok = await send(t, null, false, agent.id);
             if (!ok && !isMobile) setInput((cur) => (cur === t.trim() ? '' : cur)); // o painel guardou: aqui seria repetido
             return ok;
           }}
@@ -2703,7 +2743,7 @@ export function TalkPage() {
       })()}
 
       {transcriptFor && agent && (
-        <TranscriptModal sessionId={transcriptFor.id} title={transcriptFor.title} agentName={agent.name} onClose={() => setTranscriptFor(null)} />
+        <TranscriptModal sessionId={transcriptFor.id} title={transcriptFor.title} agentName={agent.name} nameOf={nameOf} onClose={() => setTranscriptFor(null)} />
       )}
 
       <ArtifactPanel

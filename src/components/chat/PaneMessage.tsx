@@ -4,6 +4,7 @@ import { ArrowRight, Check, Copy, FileDiff, FileText, GitPullRequest, History, L
 import { CommandArea } from '@/components/chat/CommandBlock';
 import { MessageAttachments } from '@/components/chat/MessageAttachments';
 import { ReplyQuote } from '@/components/chat/ReplyQuote';
+import { RoomTurnLine } from '@/components/chat/RoomBar';
 import { StreamingMarkdown } from '@/components/chat/StreamingMarkdown';
 import { btn, btnMain } from '@/components/code/CodeStates';
 import { RestoredNote, restoreFiles } from '@/components/code/MessageFiles';
@@ -13,9 +14,11 @@ import { useAppStore } from '@/hooks/useAppStore';
 import { useArtifactPanel, type ArtifactRef } from '@/hooks/useArtifactPanel';
 import { plainImages } from '@/lib/generatedImage';
 import { openAppWindow } from '@/lib/native';
+import { ROOM_TURN } from '@/lib/room';
 import { parseReply, summarizeForQuote, type Attachment, type ChatMessage, type ReplyRef } from '@/services/collaboratorChat';
 
-export interface Outgoing { text: string; attachments?: Attachment[]; reply?: ReplyRef | null; plan?: boolean }
+/** `to` = só este responde, cite quem citar. */
+export interface Outgoing { text: string; attachments?: Attachment[]; reply?: ReplyRef | null; plan?: boolean; to?: string }
 
 interface Props {
   message: ChatMessage;
@@ -23,12 +26,16 @@ interface Props {
   askId: string | null;
   startedAt: string | null;
   durationMs: number | null;
+  /** Quem fala nesta mensagem; na sala muda de uma pra outra. */
   agentName: string;
+  inRoom: boolean;
+  nameOf: (agentId: string) => string;
+  onRetry: (m: ChatMessage) => void;
   last: boolean;
   onSay: (o: Outgoing) => void;
-  onText: (text: string) => void;
+  onText: (text: string, to?: string) => void;
   onReply: (ref: ReplyRef) => void;
-  onRunPlan: () => void;
+  onRunPlan: (to: string) => void;
   onAdjustPlan: () => void;
 }
 
@@ -45,6 +52,7 @@ export const PaneMessage = memo(function PaneMessage(p: Props) {
     const { sessionId, meta: { point } } = m;
     return <RestoredNote text={m.content} onUndo={point && sessionId ? () => restoreFiles(sessionId, point) : undefined} />;
   }
+  if (m.meta?.type === ROOM_TURN) return <RoomTurnLine message={m} nameOf={p.nameOf} onRetry={p.onRetry} />;
   return m.role === 'user' ? <Ask {...p} /> : <Answer {...p} />;
 });
 
@@ -58,7 +66,7 @@ function Ask({ message: m, agentName, onSay, onReply }: Props) {
   return (
     <div className="group flex flex-col items-end gap-1">
       <div title={timeOf(m)} className="max-w-[88%] min-w-0 px-3.5 py-2.5 rounded-[18px] rounded-br-md bg-brand-dim text-white text-[15px] leading-[1.5]">
-        {reply && <div className="mb-2"><ReplyQuote role={reply.role} text={reply.text} agentName={agentName} variant="onBrand" /></div>}
+        {reply && <div className="mb-2"><ReplyQuote role={reply.role} text={reply.text} agentName={reply.by ?? agentName} variant="onBrand" /></div>}
         {m.attachments.length > 0 && <MessageAttachments items={m.attachments} />}
         {body && (
           <span className="whitespace-pre-wrap [overflow-wrap:anywhere]">
@@ -86,7 +94,7 @@ function Ask({ message: m, agentName, onSay, onReply }: Props) {
   );
 }
 
-function Answer({ message: m, askId, startedAt, durationMs, agentName, last, onText, onReply, onRunPlan, onAdjustPlan }: Props) {
+function Answer({ message: m, askId, startedAt, durationMs, agentName, inRoom, last, onText, onReply, onRunPlan, onAdjustPlan }: Props) {
   const openArtifact = useOpenArtifact(m.sessionId);
   const live = m.status === 'pending' || m.status === 'processing';
   const done = m.status === 'done';
@@ -117,20 +125,20 @@ function Answer({ message: m, askId, startedAt, durationMs, agentName, last, onT
       {m.meta?.swap && <RoutingBadge swap={m.meta.swap} />}
       {done && (
         <div className={`${ACTIONS} mt-1`}>
-          <Act icon={Reply} label="Responder" onClick={() => onReply(quote(m))} />
+          <Act icon={Reply} label="Responder" onClick={() => onReply(quote(m, inRoom ? agentName : undefined))} />
           <Act icon={Copy} label="Copiar" onClick={() => copy(m.content)} />
-          {m.content.length > LONG_ANSWER && <Act icon={FileText} label="Abrir no painel" onClick={() => openArtifact({ title: `Resposta do ${agentName}`, type: 'análise', content: m.content })} />}
+          {m.content.length > LONG_ANSWER && <Act icon={FileText} label="Abrir no painel" onClick={() => openArtifact({ title: `Resposta de ${agentName}`, type: 'análise', content: m.content })} />}
         </div>
       )}
       {done && last && (m.meta?.plan ? (
         <div className="flex flex-wrap gap-2 mt-3">
-          <button onClick={onRunPlan} className={btnMain}><Check size={14} /> Executar o plano</button>
+          <button onClick={() => onRunPlan(m.agentId)} className={btnMain}><Check size={14} /> Executar o plano</button>
           <button onClick={onAdjustPlan} className={btn}><Pencil size={13} /> Ajustar</button>
         </div>
       ) : (
         <div className="flex flex-wrap gap-1.5 mt-3">
           {NEXT_STEPS.map((t) => (
-            <button key={t} onClick={() => onText(t)} className="flex items-center gap-1 pl-2 pr-2.5 py-1 rounded-lg bg-surface-3 border border-brand/25 text-creme-dim text-[12px] font-medium hover:border-brand/50 hover:text-creme hover:bg-surface-hover transition-colors">
+            <button key={t} onClick={() => onText(t, m.agentId)} className="flex items-center gap-1 pl-2 pr-2.5 py-1 rounded-lg bg-surface-3 border border-brand/25 text-creme-dim text-[12px] font-medium hover:border-brand/50 hover:text-creme hover:bg-surface-hover transition-colors">
               <ArrowRight size={12} className="text-brand-bright" /> {t}
             </button>
           ))}
@@ -175,7 +183,7 @@ function Act({ icon: Icon, label, onClick }: { icon: LucideIcon; label: string; 
   );
 }
 
-const quote = (m: ChatMessage): ReplyRef => ({ id: m.id, role: m.role, text: summarizeForQuote(m.content) });
+const quote = (m: ChatMessage, by?: string): ReplyRef => ({ id: m.id, role: m.role, text: summarizeForQuote(m.content), ...(by ? { agentId: m.agentId, by } : {}) });
 const timeOf = (m: ChatMessage) => new Date(m.createdAt).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
 const fail = (text: string) => useAppStore.getState().addToast(text, 'red');
 
