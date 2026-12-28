@@ -51,7 +51,7 @@ import { GPT_PLUGINS } from './apps-catalog.mjs';
 import { localPluginApps, makeConnections } from './connections.mjs';
 import { runCodex, connectedCodexApps, listCodexApps, readCodexLimits, codexHome, codexUnavailable, isGptModel } from './codex-engine.mjs';
 import { makeKeyLock } from './key-lock.mjs';
-import { accessArgs, joinAnswer } from './claude-run.mjs';
+import { accessArgs, canSplit, joinAnswer } from './claude-run.mjs';
 import { endsAnswer, makeSteering, makeTail, userLine } from './steering.mjs';
 import { isCumulative, spentBefore } from './session-cost.mjs';
 import { canMove, demandText, resumeNote, runningNote } from './to-team.mjs';
@@ -107,8 +107,6 @@ let lastTeamIds = new Set(); // último time interno carregado (pra despacho de 
 // Quem recebe --effort (o haiku fica no padrão dele). Cobre tanto o alias ('opus')
 // quanto IDs fixos ('claude-opus-4-7').
 const effortApplies = (m) => /opus|sonnet|fable|^gpt-/.test(m);
-// O CLI só conhece 5 níveis; o painel tem 6 (o topo "ultra"/Ultracode) → vira max.
-const cliEffort = (e) => (e === 'ultra' ? 'max' : e);
 // A ponte atende SÓ o time interno da Thribus, a pedido de conta interna (esses rodam pelo
 // CLI do Mac, com acesso total). Agentes de cliente são respondidos pela API (worker) — a
 // ponte os ignora pra que um cliente nunca execute nada na sua máquina (internal-access.mjs).
@@ -240,9 +238,11 @@ process.on('uncaughtException', (err) => {
 // não tem esbuild, então NÃO buildamos em runtime; só importamos o .mjs pronto.
 // (rebuild: esbuild do repo → cortex-router.built.mjs quando o módulo mudar.)
 let route = null; // null = auto indisponível → cai no modo fixo (nunca derruba)
+let asksUltracode = () => false;
 const ROUTER_BUILT = join(homedir(), '.thribus', 'bridge', 'cortex-router.built.mjs');
 async function loadRouter() {
   const mod = await import(ROUTER_BUILT);
+  asksUltracode = mod.asksUltracode;
   return mod.route;
 }
 // Sticky por conversa (session_id → { model, effort }). Dentro da sessão modelo e
@@ -319,7 +319,8 @@ async function loadBrainConfig() {
     if (data) {
       BRAIN = {
         model: data.model || DEFAULT_MODEL,
-        effort: data.effort || 'high',
+        // O global também vale pra resumo, rotina e demanda sem nível próprio: Ultracode só por escolha.
+        effort: data.effort === 'ultra' ? 'max' : data.effort || 'high',
         maxBudgetUsd: Number(data.max_budget_usd) || 0,
         contextLimitTokens: Number(data.context_limit_tokens) || BRAIN.contextLimitTokens || 250000,
         mode: data.mode === 'auto' ? 'auto' : 'manual',
@@ -1113,6 +1114,8 @@ function runClaude(prompt, opts = {}) {
   return new Promise((resolve, reject) => {
     // time interno → acesso total; gates ficam por conta da persona do agente
     const steer = STEERING && opts.steer ? opts.steer : null; // stdin aberto pra mensagem no meio
+    // O CLI conhece 5 níveis. O 6º do painel, "ultra" (Ultracode), é xhigh + vários agentes.
+    const ultracode = opts.effort === 'ultra' && effortApplies(model) && canSplit(opts);
     const args = [
       ...(steer ? ['-p', '--input-format', 'stream-json', '--replay-user-messages'] : ['-p', prompt]),
       ...(opts.noGuard ? [] : ['--append-system-prompt', GUARD + (opts.gptHelp ? GPT_HELP_NOTE : '') + (opts.canAsk ? ASK_NOTE : '') + (opts.suggest ? SUGGEST_NOTE : '') + (opts.voice ? '' : TASKS_NOTE)]),
@@ -1123,9 +1126,9 @@ function runClaude(prompt, opts = {}) {
       '--verbose',
       '--include-partial-messages', // deltas de texto → streaming ao vivo no painel
       '--model', model,
-      ...accessArgs(opts),
+      ...accessArgs({ ...opts, ultracode }),
     ];
-    if (opts.effort && effortApplies(model)) args.push('--effort', cliEffort(opts.effort));
+    if (opts.effort && effortApplies(model)) args.push('--effort', opts.effort !== 'ultra' ? opts.effort : ultracode ? 'xhigh' : 'max');
     if (opts.maxBudgetUsd && Number(opts.maxBudgetUsd) > 0) {
       args.push('--max-budget-usd', String(opts.maxBudgetUsd));
     }
@@ -1158,6 +1161,9 @@ function runClaude(prompt, opts = {}) {
     env.MCP_CONNECTION_NONBLOCKING ??= '0';
     env.CLAUDE_CODE_TOTAL_TOKENS_REMINDER = 'off';
     env.CLAUDE_CODE_ENABLE_TODO_TOOLS = '1'; // o motor novo esconde a lista de tarefas sem isto
+    // Depois da última fala o CLI encerra em 10min o que ainda roda em segundo plano, e a resposta
+    // sairia sem o resultado. Quem corta aqui são os tetos do timer e o makeTail.
+    env.CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS = '0';
     env.DISABLE_AUTOUPDATER = '1'; // quem troca a versão é o claude-engine.sh
     const before = spentBefore(opts.resumeSessionId, homedir());
     let spent = 0; // o que o total do CLI já traz de outras mensagens
@@ -1507,21 +1513,24 @@ async function otherEngineTurns(msg, engine, agent) {
   return `[Enquanto isso, nesta conversa, com o ${engine === 'gpt' ? 'Claude' : 'GPT'} no seu lugar (siga daqui, sem refazer):\n${lines.join('\n')}]\n\n`;
 }
 
+const engineChoice = (sess) => `${sess?.model_override ?? ''}|${sess?.effort_override === 'ultra' ? 'ultra' : ''}`;
 const steering = makeSteering({
   async prepare(msg, model) {
     if (isPlan(msg)) return null; // a tarefa rodando pode editar; o plano roda sozinho, travado
     const [{ data: cur }, { data: sess }] = await Promise.all([
       sb.from('collaborator_messages').select('status').eq('id', msg.id).maybeSingle(),
-      sb.from('chat_sessions').select('model_override').eq('id', msg.session_id).maybeSingle(),
+      sb.from('chat_sessions').select('model_override,effort_override').eq('id', msg.session_id).maybeSingle(),
     ]);
-    // Trocou o modelo da conversa depois que a tarefa começou: quer a resposta no novo.
-    if (cur?.status !== 'processing' || (sess?.model_override ?? null) !== model) return null;
-    if (engineMention(parseReplyContent(msg.content).body) === 'gpt') return null;
+    // Trocou o modelo da conversa, ou ligou ou desligou o Ultracode, depois que a tarefa começou:
+    // quer a resposta no novo.
+    if (cur?.status !== 'processing' || engineChoice(sess) !== model) return null;
+    const { body } = parseReplyContent(msg.content);
+    if (engineMention(body) === 'gpt' || asksUltracode(body)) return null; // a execução em andamento não troca de motor nem de modo
     const files = await downloadAttachments(msg);
     return (
       '[O Charles mandou isto ENQUANTO você trabalha. Se muda, corrige ou interrompe a tarefa, ajuste o rumo agora; ' +
       'se é outro assunto, atenda também sem abandonar a tarefa. A resposta final tem que cobrir os dois.]\n\n' +
-      skillNote(parseReplyContent(msg.content).body, skillExists) + applyReplyContext(msg.content) + attachNote(files)
+      skillNote(body, skillExists) + applyReplyContext(msg.content) + attachNote(files)
     );
   },
   onRead(msg, runMsgId) {
@@ -1661,7 +1670,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
   let routing = null;
   if (sess?.model_override && !msg.is_voice) {
     runModel = sess.model_override;
-    runEffort = sess.effort_override || BRAIN.effort;
+    runEffort = asksUltracode(parseReplyContent(msg.content).body) ? 'ultra' : sess.effort_override || BRAIN.effort;
     routing = { model: runModel, effort: effortApplies(runModel) ? runEffort : null, tier: null, reason: 'pin manual (sessão)' };
     console.log(`[router] ${runModel}${routing.effort ? ' · ' + routing.effort : ''} (pin manual — sessão)`);
   } else if (route && !msg.is_voice) {
@@ -1694,6 +1703,8 @@ async function processMessageInner(msg, startedAt, carry = null) {
     routing = { model: runModel, effort: effortApplies(runModel) ? runEffort : null, tier: null, reason: `troca: limite do ${swap.from === 'gpt' ? 'GPT' : 'Claude'}` };
     console.log(`[troca] ${wanted.model} sem limite${swap.resetsAt ? ` (volta ${whenLabel(swap.resetsAt)})` : ''} → ${runModel}${carry ? ', no meio da mensagem' : ''}`);
   }
+  // Ultracode é do Claude, e só onde dá pra dividir a tarefa: fora disso, o esforço máximo.
+  if (routing && runEffort === 'ultra' && (isGptModel(runModel) || !canSplit({ readOnly: quiet, limits: await limitsFor(msg.agent_id) }))) routing.effort = runEffort = 'max';
   // Motor: o modelo decide (gpt-* → Codex). Voz é sempre Claude.
   const engine = !msg.is_voice && isGptModel(runModel) ? 'gpt' : 'claude';
   const gpt = engine === 'gpt';
@@ -1832,14 +1843,14 @@ async function processMessageInner(msg, startedAt, carry = null) {
     readPaths: files.filter((f) => f.inPlace && !(cwd && inside(cwd, f.local))).map((f) => f.local),
   };
   if (!gpt && !msg.is_voice && msg.session_id && !viaMention && !quiet) {
-    opts.steer = { sessionId: msg.session_id, msgId: msg.id, model: sess?.model_override ?? null, onRead: (m) => steered.push(m) };
+    opts.steer = { sessionId: msg.session_id, msgId: msg.id, model: engineChoice(sess), onRead: (m) => steered.push(m) };
   }
   // Grava o id da sessão do claude ASSIM QUE ela nasce (não só no fim): se a ponte
   // cair no meio, a mensagem re-enfileirada retoma esta sessão com o trabalho feito.
   let liveSession = null; // sessão em que ESTA execução está rodando
   let liveContext = null; // janela do claude no último passo desta execução
   if (!gpt) opts.onContext = (tokens) => { liveContext = tokens; };
-  opts.cap = { ms: TIMEOUT_MS };
+  opts.cap = { ms: runEffort === 'ultra' ? DEMAND_TIMEOUT_MS : TIMEOUT_MS }; // Ultracode: vários agentes, em fases
   // A sessão desta conversa ficou com uma tarefa que foi pro time: o chat segue numa cópia.
   const moved = !gpt && !msg.is_voice && !side ? await movedDemand(msg.session_id, resumeId) : null;
   opts.fork = Boolean(moved) || fromParent;
@@ -3043,6 +3054,9 @@ async function processDemandReply(m, carry = null) {
     if (mention === 'gpt' && !demandGptOk(d)) throw new Error('O GPT está liberado só pro dono da conta ChatGPT.');
     wanted.model = swapModel(wanted.model);
   }
+  // O Ultracode do card é da execução da tarefa; numa resposta, só se ela pedir.
+  if (asksUltracode(m.content) && !isGptModel(wanted.model)) wanted.effort = 'ultra';
+  else if (wanted.effort === 'ultra') wanted.effort = 'xhigh';
   const swap = await demandSwap(d, wanted);
   const out = planLimits.out(wanted.model);
   if (out && !swap) {

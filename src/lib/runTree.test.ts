@@ -81,6 +81,13 @@ describe('buildRunTree', () => {
     expect(buildRunTree(rows, false)).toMatchObject({ total: 2, working: 0 });
   });
 
+  it('o workflow é um cartão com os agentes dentro, e só eles contam', () => {
+    const t = buildRunTree([agent('W', 0, { type: 'workflow' }), agent('x', 1, {}, { parentToolUseId: 't-W' }), agent('y', 1, { status: 'done' }, { parentToolUseId: 't-W' })], true);
+    expect(t).toMatchObject({ total: 2, working: 1 });
+    expect(t.agents).toHaveLength(1);
+    expect(t.agents[0].agents.map((a) => a.row.id)).toEqual(['x', 'y']);
+  });
+
   it('histórico antigo e GPT: delegação sem dados é um passo comum', () => {
     const t = buildRunTree([step('g', 0, { label: 'Task' }), step('h', 1, { label: 'Agent' })], false);
     expect(ids(t.steps)).toEqual(['g', 'h']);

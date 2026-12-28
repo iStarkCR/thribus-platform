@@ -210,7 +210,7 @@ function StepDetailModal({ events, ends, index, onIndex, onClose, onAct }: {
 const VERB: Record<string, string> = {
   Bash: 'rodando', Read: 'lendo', Write: 'escrevendo', Edit: 'editando',
   Glob: 'procurando', Grep: 'procurando', WebFetch: 'pesquisando', WebSearch: 'pesquisando',
-  Task: 'delegando', Agent: 'delegando', SendMessage: 'falando com o subagente',
+  Task: 'delegando', Agent: 'delegando', Workflow: 'delegando', SendMessage: 'falando com o subagente',
   Skill: 'usando a skill', SlashCommand: 'usando a skill', ToolSearch: 'buscando a ferramenta',
   TodoWrite: 'planejando', TaskCreate: 'planejando', TaskUpdate: 'planejando', TaskList: 'planejando', TaskGet: 'planejando',
   Read_and_Write_Apple_Notes: 'nas notas',
@@ -280,7 +280,7 @@ const AGENT_STATE: Record<AgentInfo['status'], { text: string; icon: JSX.Element
   error: { text: 'falhou', icon: <CircleX size={13} className="mt-[2px] shrink-0 text-semantic-red" /> },
   stopped: { text: 'interrompido', icon: <CircleStop size={13} className="mt-[2px] shrink-0 text-semantic-amber" /> },
 };
-const AGENT_TYPE: Record<string, string> = { 'general-purpose': 'uso geral', Explore: 'exploração', Plan: 'planejamento' };
+const AGENT_TYPE: Record<string, string> = { 'general-purpose': 'uso geral', Explore: 'exploração', Plan: 'planejamento', workflow: 'vários agentes' };
 
 /** Um subagente: o que ele está fazendo; aberto, os passos dele e o resumo final. */
 function AgentCard({ node, detailed, onAct }: { node: AgentNode; detailed: boolean; onAct?: OnStepAct }) {

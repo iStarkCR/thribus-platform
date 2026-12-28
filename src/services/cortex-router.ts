@@ -28,6 +28,7 @@ import type { RouterProfileId, Tier, Classification } from './cortex-router.conf
 
 export type { RouterProfileId, Tier, Classification };
 export { PROFILES, DEFAULT_PROFILE } from './cortex-router.config';
+export { asksUltracode } from '../lib/ultracode';
 
 /**
  * Override manual — espelha `prefs.model` + `prefs.effort` do daemon. É o hook
@@ -126,9 +127,11 @@ export function route(input: RouteInput): RouteResult {
     }
     // No mesmo modelo o esforço também só sobe: trocar o valor entre mensagens derruba o
     // cache da conversa. Mantido à força (mensagem mais simples), fica o que já estava.
-    const own = kept ? null : brain.effort;
+    const ultra = brain.effort === 'ultra';
+    const own = kept && !ultra ? null : brain.effort;
     effort = ctx.forcedEffort ?? (model === currentModel ? higherEffort(currentEffort, own) : own);
-    stickyEffort = effort;
+    // Ultracode vale só pra mensagem que pediu; a conversa segue no esforço em que ele roda.
+    stickyEffort = ultra ? 'xhigh' : effort;
     source = 'auto';
     // Sticky persiste o modelo PRÉ-imagem (no daemon, prefs.activeModel é gravado
     // antes do ajuste de visão).

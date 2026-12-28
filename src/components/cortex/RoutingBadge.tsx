@@ -8,7 +8,7 @@
  * mostra também no lugar de quem.
  */
 import { Route } from 'lucide-react';
-import { brainOf, effortIndex, isGptModel, EFFORT_LEVELS, GPT_EFFORT_LEVELS, type CortexEffort, type CortexModel, type RoutingInfo } from '@/services/cortexBrain';
+import { brainOf, effortIndex, isGptModel, EFFORT_LEVELS, SOLO_EFFORT_LEVELS, type CortexEffort, type CortexModel, type RoutingInfo } from '@/services/cortexBrain';
 import type { EngineSwap } from '@/services/collaboratorChat';
 
 const effortApplies = (m: string) => /opus|fable/.test(m);
@@ -23,7 +23,7 @@ export function RoutingBadge({ info, swap }: { info?: RoutingInfo; swap?: Engine
   const by = swap ?? (info && isGptModel(info.model) ? info : null);
   if (by) {
     const gpt = isGptModel(by.model);
-    const levels = gpt ? GPT_EFFORT_LEVELS : EFFORT_LEVELS;
+    const levels = gpt ? SOLO_EFFORT_LEVELS : EFFORT_LEVELS;
     const effort = by.effort ? ` · ${levels[effortIndex(by.effort as CortexEffort, levels)].label.toLowerCase()}` : '';
     const brain = brainOf(by.model as CortexModel);
     return (
@@ -34,7 +34,7 @@ export function RoutingBadge({ info, swap }: { info?: RoutingInfo; swap?: Engine
     );
   }
   if (!info || !info.tier) return null;
-  const effort = info.effort && effortApplies(info.model) ? ` · ${info.effort}` : '';
+  const effort = info.effort && effortApplies(info.model) ? ` · ${info.effort === 'ultra' ? 'ultracode' : info.effort}` : '';
   return (
     <div className="mt-1 inline-flex items-center gap-1 text-[10.5px] text-creme-faint">
       <Route size={10} className="text-brand-bright/70 shrink-0" />

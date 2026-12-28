@@ -13,6 +13,7 @@
  *     escala o esforço. Validado por replay offline (scripts/cortex-router-replay.mjs).
  */
 
+import { asksUltracode } from '../lib/ultracode';
 import type { CortexModel, CortexEffort } from './cortexBrain';
 
 export type RouterProfileId = 'whatsapp' | 'painel';
@@ -133,6 +134,7 @@ export function classifyWhatsapp(text: string): Classification {
 //   crítico  → opus · high     denso: 2+ sinais, bloco de código, ou pesado+longo
 //   máximo   → opus · high/max dev pesado ou estratégico denso; max só no extremo
 //   fable    → pedido EXPLÍCITO ("usa o fable", "modo ultra")
+//   ultra    → pedido EXPLÍCITO ("usa o ultracode"): opus com vários agentes, só nesta mensagem
 // DESEMPATE: pesado vence leve. Tamanho não rebaixa pesado, só escala o esforço.
 
 /** Thresholds de comprimento do painel (chars do texto trimado). */
@@ -194,7 +196,7 @@ const PAINEL_DEV_HEAVY =
   /\b(implementa|refatora[çc]?|migra[çc]|feature (completa|nova)|end.?to.?end|do zero|reescreve|reestrutura|corrige (o|a|esse|essa)? ?(bug|erro|falha) (complex|cabelud|dif[íi]cil)|debug (profundo|complex))/i;
 
 /** Pedido explícito de fable/ultra — único caminho automático pro fable. */
-const PAINEL_FABLE = /\b(fable|modo ultra|an[áa]lise ultra|ultracode)\b/i;
+const PAINEL_FABLE = /\b(fable|modo ultra|an[áa]lise ultra)\b/i;
 
 /**
  * Classificador do painel — gate primário por SINAL, tamanho como escalador.
@@ -228,6 +230,8 @@ export function classifyPainel(text: string): Classification {
   const devHeavy = PAINEL_DEV_HEAVY.test(t) && (hasCode || heavyCount >= 2 || multipart || len > L.dense);
   // Densidade geral — escala o esforço dentro do modelo escolhido.
   const dense = len > L.dense || heavyCount >= 2 || hasCode;
+
+  if (asksUltracode(raw)) return { tier: 'máximo', model: 'opus', effort: 'ultra', reason: 'ultracode pedido' };
 
   // fable → só sob pedido explícito. Esforço acompanha a densidade.
   if (PAINEL_FABLE.test(t)) {

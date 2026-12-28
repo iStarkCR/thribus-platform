@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 import { createDemand, type Demand } from '@/services/demands';
 import { listWorkFolders, listRecentSessions, type WorkFolder, type ChatSession } from '@/services/chatSessions';
-import { EFFORT_LEVELS, GPT_BRAINS, GPT_EFFORT_LEVELS, getBrainLimits, isGptModel } from '@/services/cortexBrain';
+import { EFFORT_LEVELS, GPT_BRAINS, SOLO_EFFORT_LEVELS, getBrainLimits, isGptModel } from '@/services/cortexBrain';
 import { hasLimits } from '@/components/cortex/PlanLimits';
 import { useAccess } from '@/hooks/useRole';
 import { PRIORITIES, brIso, brParts, nextSlot, formatStart, formatUntil } from './demandUtils';
@@ -280,7 +280,7 @@ export function AddDemandModal({
                 <Field label="Esforço">
                   <select className="input" value={effort} onChange={(e) => setEffort(e.target.value)}>
                     <option value="">Padrão</option>
-                    {(isGptModel(model) ? GPT_EFFORT_LEVELS : EFFORT_LEVELS).map((l) => <option key={l.value} value={l.value}>{l.label}</option>)}
+                    {(isGptModel(model) ? SOLO_EFFORT_LEVELS : EFFORT_LEVELS).map((l) => <option key={l.value} value={l.value}>{l.label}</option>)}
                   </select>
                 </Field>
                 <Field label="Tempo máximo">

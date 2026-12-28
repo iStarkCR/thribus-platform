@@ -147,18 +147,18 @@ export function brainOf(model: CortexModel): CortexBrain {
 }
 
 /** Níveis de capacidade (esforço), do mais rápido ao mais inteligente. 6 divisões:
- * as 5 do CLI (low→max) + Ultracode no topo (mapeado pra max na ponte). */
+ * as 5 do CLI (low→max) + Ultracode no topo, que divide a tarefa entre vários agentes. */
 export const EFFORT_LEVELS: Array<{ value: CortexEffort; label: string; hint: string }> = [
   { value: 'low', label: 'Rápido', hint: 'Resposta direta, menos raciocínio.' },
   { value: 'medium', label: 'Médio', hint: 'Equilíbrio bom.' },
   { value: 'high', label: 'Alto', hint: 'Padrão recomendado.' },
   { value: 'xhigh', label: 'Muito alto', hint: 'Pensa bastante antes de agir.' },
   { value: 'max', label: 'Máximo', hint: 'Raciocínio máximo.' },
-  { value: 'ultra', label: 'Ultracode', hint: 'Esforço total — mais lento e caro, pro mais difícil.' },
+  { value: 'ultra', label: 'Ultracode', hint: 'Divide tarefa grande entre vários agentes em paralelo, que conferem uns aos outros. Gasta bem mais do plano.' },
 ];
 
-/** Ultracode é do Claude; no GPT o teto é Máximo. */
-export const GPT_EFFORT_LEVELS = EFFORT_LEVELS.filter((l) => l.value !== 'ultra');
+/** Sem o Ultracode: ele é do Claude, e só por escolha na conversa ou na demanda. */
+export const SOLO_EFFORT_LEVELS = EFFORT_LEVELS.filter((l) => l.value !== 'ultra');
 
 export function effortIndex(e: CortexEffort, levels = EFFORT_LEVELS): number {
   return Math.max(0, levels.findIndex((l) => l.value === e));
@@ -222,7 +222,7 @@ export async function getCortexConfig(): Promise<CortexBrainConfig> {
   return {
     mode: r.mode === 'manual' ? 'manual' : 'auto',
     model: r.model,
-    effort: r.effort,
+    effort: r.effort === 'ultra' ? 'max' : r.effort, // como a ponte: Ultracode não é nível global
     monthlyBudgetUsd: Number(r.monthly_budget_usd) || 0,
     maxBudgetUsd: Number(r.max_budget_usd) || 0,
     contextLimitTokens: clampContext(Number(r.context_limit_tokens)),

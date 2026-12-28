@@ -224,6 +224,18 @@ describe('classifyPainel — Fase 4: sonnet no dia a dia, opus no pesado', () =>
     expect(r.effort).toBe('medium');
   });
 
+  // ── ultracode → só quando pede pra usar ──
+  it('pedido de ultracode → opus com vários agentes; pergunta sobre ele, não', () => {
+    expect(classifyPainel('não ficou bom, refaz com ultracode')).toMatchObject({ model: 'opus', effort: 'ultra' });
+    expect(classifyPainel('o que é o ultracode?').effort).not.toBe('ultra');
+  });
+  it('vale só pra mensagem que pediu, mesmo com o modelo mantido', () => {
+    const now = route({ text: 'usa o ultracode aqui', currentModel: 'fable', currentEffort: 'medium', profile: 'painel' });
+    expect(now).toMatchObject({ model: 'fable', effort: 'ultra', stickyEffort: 'xhigh' });
+    const next = route({ text: 'e agora?', currentModel: now.stickyModel, currentEffort: now.stickyEffort, profile: 'painel' });
+    expect(next).toMatchObject({ model: 'fable', effort: 'xhigh', stickyEffort: 'xhigh' });
+  });
+
   // ── tamanho puro ──
   it('longo-leve curto (<550) → sonnet médio', () => {
     expect(classifyPainel(filler(400)).tier).toBe('médio');

@@ -56,6 +56,7 @@ import { CreateOnMacDialog } from '@/components/mac/CreateOnMacDialog';
 import { ShortcutPickerDialog } from '@/components/mac/ShortcutPickerDialog';
 import { finalAnswer, saveToNotes } from '@/components/mac/saveNote';
 import { publishRequest, restoreRequest } from '@/lib/artifactRequests';
+import { asksUltracode } from '@/lib/ultracode';
 import { ArtifactPanel } from '@/components/chat/ArtifactPanel';
 import { StreamingMarkdown } from '@/components/chat/StreamingMarkdown';
 import { TranscriptModal } from '@/components/chat/TranscriptModal';
@@ -1295,6 +1296,7 @@ export function TalkPage() {
         orchestrate: targetAgentId === 'bukowiski-thribus',
         scheduledAt: new Date().toISOString(),
         workingDir: sessions.find((x) => x.id === sessionId)?.workingDir ?? pendingWorkingDir ?? null,
+        effort: asksUltracode(text) ? 'ultra' : null,
         callbackSessionId: sessionId,
       });
       // A demanda já existe: daqui pra frente nada pode reabrir o card (um 2º
