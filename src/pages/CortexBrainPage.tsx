@@ -3,7 +3,7 @@
  *
  * Espelho do controle do Claude dentro do sistema:
  *   • Modelo (Cortex Brain) — rebrand dos modelos reais, com mapeamento claro.
- *   • Capacidade — slider de esforço (rápido ↔ inteligente), igual ao Ultracode.
+ *   • Capacidade — slider de esforço (rápido ↔ inteligente).
  *   • Uso & Limites — custo/tokens reais do time + teto de gasto configurável.
  *   • Skills — cadastro direto pelo sistema (em breve).
  *
@@ -19,7 +19,7 @@ import {
 import { clsx } from 'clsx';
 import { useAppStore } from '@/hooks/useAppStore';
 import {
-  CORTEX_BRAINS, GPT_BRAINS, EFFORT_LEVELS, DEFAULT_CORTEX_CONFIG, brainOf, effortIndex,
+  CORTEX_BRAINS, GPT_BRAINS, SOLO_EFFORT_LEVELS, DEFAULT_CORTEX_CONFIG, brainOf, effortIndex,
   getCortexConfig, saveCortexConfig, getUsageSummary, subscribeUsage,
   cortexBrainConfigured,
   CONTEXT_LIMIT_MIN, CONTEXT_LIMIT_MAX, CONTEXT_LIMIT_STEP,
@@ -191,22 +191,22 @@ export function CortexBrainPage() {
           })}
         </div>
 
-        {/* Esforço (Ultracode-like) */}
+        {/* Esforço */}
         <div className="rounded-lg border border-default bg-surface-2 p-4">
           <div className="flex items-center justify-between">
             <span className="text-[13px] font-semibold text-creme flex items-center gap-1.5">
               <Zap size={14} className="text-brand-bright" /> Esforço
             </span>
             <span className="text-[12px] font-mono text-creme-mute">
-              {EFFORT_LEVELS[effortIndex(cfg.effort)].label}
+              {SOLO_EFFORT_LEVELS[effortIndex(cfg.effort, SOLO_EFFORT_LEVELS)].label}
             </span>
           </div>
 
           {brain.effortable ? (
             <>
-              <EffortSlider value={cfg.effort} onChange={setEffort} className="mt-3" />
+              <EffortSlider value={cfg.effort} levels={SOLO_EFFORT_LEVELS} onChange={setEffort} className="mt-3" />
               <p className="mt-3 text-[11.5px] text-creme-mute">
-                {EFFORT_LEVELS[effortIndex(cfg.effort)].hint}
+                {SOLO_EFFORT_LEVELS[effortIndex(cfg.effort, SOLO_EFFORT_LEVELS)].hint}
               </p>
             </>
           ) : (
@@ -235,7 +235,7 @@ export function CortexBrainPage() {
             <>
               Em uso agora: <strong className="text-creme-mute font-semibold">{brain.name}</strong>
               <span className="font-mono">({brain.real})</span>
-              {brain.effortable && <>· esforço <strong className="text-creme-mute font-semibold">{EFFORT_LEVELS[effortIndex(cfg.effort)].label}</strong></>}
+              {brain.effortable && <>· esforço <strong className="text-creme-mute font-semibold">{SOLO_EFFORT_LEVELS[effortIndex(cfg.effort, SOLO_EFFORT_LEVELS)].label}</strong></>}
             </>
           )}
         </p>

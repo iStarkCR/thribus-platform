@@ -77,7 +77,7 @@ export function permissionConfig(readPaths = [], readOnly = false, skills = []) 
   };
 }
 
-// 'ultra' no GPT aciona vários agentes e queima a cota do Plus; no Claude também vira max.
+// 'ultra' no GPT aciona vários agentes e queima a cota do Plus.
 export const codexEffort = (e) => (e === 'ultra' ? 'max' : e || 'medium');
 
 const clip = (s, n) => String(s ?? '').slice(0, n);

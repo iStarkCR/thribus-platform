@@ -5,6 +5,8 @@
  * dizem o que ele faz e quando acaba, e a lista só existe como chamadas TaskCreate/TaskUpdate.
  * Aqui isso vira estado, e cada mudança sai por `emit`:
  *   { kind: 'agent', toolUseId, agent, ended }   { kind: 'tasks', items }
+ * Um workflow lança os agentes dele sem passar por chamadas, então cada um entra aqui como passo:
+ *   { kind: 'tool', toolUseId, parentToolUseId, agent, label, detail, input }
  */
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -97,8 +99,49 @@ export function makeProgress({ emit, loadTasks = () => [], agentMs = 2000, tasks
     a.pace.now();
   }
 
+  // ── Workflow ────────────────────────────────────────────────────────────────
+  const WORKER = { done: 'done', error: 'error' };
+  // Agente com resposta estruturada devolve JSON, cortado pelo CLI.
+  const preview = (t) => (/^\s*[[{]/.test(t ?? '') ? `\`\`\`json\n${t}\n\`\`\`` : t);
+  /** Situação de cada agente do workflow. O CLI manda a lista inteira, e só quando ela muda. */
+  function onWorkers(flow, evt) {
+    const workers = (evt.workflow_progress ?? []).filter((w) => w.type === 'workflow_agent');
+    if (!workers.length) return;
+    for (const w of workers) {
+      const id = `${flow.id}:${w.index}`;
+      const isNew = !agents.has(id);
+      const a = open(id, { name: w.label });
+      const before = JSON.stringify(a.agent);
+      // Workflow parado ou quebrado leva junto quem rodava: o CLI manda como erro.
+      const status = w.endedWithRun ? 'stopped' : WORKER[w.state];
+      usage(a, { total_tokens: w.tokens, tool_uses: w.toolCalls, duration_ms: w.durationMs });
+      if (!status) {
+        const again = a.ended; // falhou e o CLI tentou de novo
+        a.ended = false;
+        Object.assign(a.agent, { status: 'running', activity: w.startedAt ? clip(w.lastToolSummary || w.lastToolName, 200) || null : 'Na fila', ...(again && { summary: null }) });
+      }
+      if (isNew) {
+        emit({ kind: 'tool', toolUseId: id, parentToolUseId: flow.id, agent: { ...a.agent }, label: 'Agent', detail: a.agent.name, input: w.promptPreview });
+        rows.add(id);
+        a.pace.sent();
+      }
+      if (status) { if (!a.ended) finish(a, status, status === 'stopped' ? null : w.error || preview(w.resultPreview)); }
+      else if (!isNew && JSON.stringify(a.agent) !== before) a.pace.push(); // a lista vem inteira: quase ninguém mudou
+    }
+    const ready = workers.filter((w) => WORKER[w.state]).length;
+    const phase = workers.findLast((w) => !WORKER[w.state])?.phaseTitle;
+    flow.agent.activity = clip([phase, `${ready} de ${workers.length} agentes prontos`].filter(Boolean).join(' · '), 200);
+  }
+
   function onTask(evt) {
     if (evt.subtype === 'task_started') {
+      if (evt.task_type === 'local_workflow') {
+        const flow = open(evt.tool_use_id ?? evt.task_id, { name: evt.description || evt.workflow_name, type: 'workflow' });
+        flow.workers = true;
+        byTask.set(evt.task_id, flow.id);
+        flow.pace.now();
+        return;
+      }
       if (evt.task_type !== 'local_agent') return; // comando em segundo plano usa os mesmos avisos
       // Subagente retomado (SendMessage) volta com o mesmo task_id: segue no passo em que nasceu.
       const a = open(byTask.get(evt.task_id) ?? evt.tool_use_id ?? evt.task_id, { name: evt.description, type: evt.subagent_type });
@@ -111,8 +154,10 @@ export function makeProgress({ emit, loadTasks = () => [], agentMs = 2000, tasks
     }
     const a = agents.get(byTask.get(evt.task_id));
     if (!a) return;
+    if (a.workers) onWorkers(a, evt);
     if (evt.subtype === 'task_progress') {
       usage(a, evt.usage);
+      if (a.workers) { a.pace.push(); return; }
       const activity = doing(evt.summary || evt.description);
       a.agent.activity = activity === a.agent.name ? null : activity; // ferramenta sem rótulo: o CLI repete o nome
       a.pace.push();
@@ -125,7 +170,9 @@ export function makeProgress({ emit, loadTasks = () => [], agentMs = 2000, tasks
     } else if (evt.subtype === 'task_notification') {
       const status = ENDED[evt.status] ?? 'done';
       usage(a, evt.usage);
-      finish(a, status, status === 'stopped' ? null : evt.summary); // parado: o texto é só a descrição de novo
+      if (a.workers) for (const [id, w] of agents) if (id.startsWith(`${a.id}:`) && !w.ended) finish(w, 'stopped', null);
+      // Parado, ou workflow que acabou bem: o texto é só a descrição de novo.
+      finish(a, status, status === 'stopped' || (a.workers && status === 'done') ? null : evt.summary);
     }
   }
 

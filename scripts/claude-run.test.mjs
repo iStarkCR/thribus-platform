@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { accessArgs, joinAnswer } from './claude-run.mjs';
+import { accessArgs, canSplit, joinAnswer } from './claude-run.mjs';
 
 const settings = (args) => args.filter((a, i) => args[i - 1] === '--settings').map((s) => JSON.parse(s));
 const limits = { hiddenSkills: ['meta-api'], deniedTools: ['Workflow'] };
@@ -20,6 +20,13 @@ describe('o que a execução pode fazer', () => {
   it('só leitura sem bloqueio leva só a trava; bloqueio sem só leitura não leva trava', () => {
     expect(Object.keys(settings(accessArgs({ readOnly: true, limits: { hiddenSkills: [], deniedTools: [] } }))[0])).toEqual(['hooks']);
     expect(accessArgs({ limits })).toEqual(['--permission-mode', 'bypassPermissions', '--settings', '{"skillOverrides":{"meta-api":"off"},"permissions":{"deny":["Workflow"]}}']);
+  });
+  it('Ultracode vai junto dos bloqueios; em só leitura ou sem a ferramenta, não tem como', () => {
+    expect(settings(accessArgs({ ultracode: true }))).toEqual([{ ultracode: true }]);
+    expect(settings(accessArgs({ ultracode: true, limits: { ...limits, deniedTools: ['WebSearch'] } }))).toEqual([
+      { skillOverrides: { 'meta-api': 'off' }, permissions: { deny: ['WebSearch'] }, ultracode: true },
+    ]);
+    expect([canSplit({}), canSplit({ limits: { deniedTools: [] } }), canSplit({ readOnly: true }), canSplit({ limits })]).toEqual([true, true, false, false]);
   });
   it('execução comum não leva --settings', () => {
     expect(accessArgs({ limits: { hiddenSkills: [], deniedTools: [] } })).toEqual(['--permission-mode', 'bypassPermissions']);

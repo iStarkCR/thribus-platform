@@ -13,7 +13,7 @@ import { useEffect, useState } from 'react';
 import { ChevronDown, Check, Zap, Sparkles } from 'lucide-react';
 import { clsx } from 'clsx';
 import {
-  CORTEX_BRAINS, GPT_BRAINS, GPT_EFFORT_LEVELS, EFFORT_LEVELS, brainOf, effortIndex, isGptModel,
+  CORTEX_BRAINS, GPT_BRAINS, SOLO_EFFORT_LEVELS, EFFORT_LEVELS, brainOf, effortIndex, isGptModel,
   getSessionOverride, saveSessionOverride, cortexBrainConfigured,
   getBrainLimits, subscribeBrainLimits,
   type CortexModel, type CortexEffort, type BrainEngine, type BrainLimitsByEngine,
@@ -142,7 +142,7 @@ export function CortexBrainBar({ className, sessionId, compact = false, draft, o
   };
 
   const openLimits = open && limits[open];
-  const levels = open === 'gpt' ? GPT_EFFORT_LEVELS : EFFORT_LEVELS;
+  const levels = open === 'gpt' ? SOLO_EFFORT_LEVELS : EFFORT_LEVELS;
   const effortHere = open === engine && !isAuto && brain.effortable;
 
   return (
@@ -219,11 +219,12 @@ export function CortexBrainBar({ className, sessionId, compact = false, draft, o
                   <span className="text-[12px] font-bold text-creme">{levels[effortIndex(state.effort, levels)].label}</span>
                 </div>
                 <EffortSlider value={state.effort} levels={levels} onChange={(e) => update({ effort: e })} />
+                {state.effort === 'ultra' && <p className="mt-2.5 text-[10.5px] text-creme-faint leading-snug">{levels[effortIndex('ultra', levels)].hint}</p>}
               </div>
             ) : open === 'claude' && (
               <div className="mt-2 pt-2 border-t border-default px-2 text-[10.5px] text-creme-faint">
                 {isAuto
-                  ? 'Auto: o roteador escolhe o modelo por mensagem.'
+                  ? 'Auto: o roteador escolhe o modelo por mensagem. Pra ligar vários agentes numa mensagem, escreva "usa o ultracode".'
                   : <>Capacidade ajusta só o <strong className="text-creme-mute font-semibold">Max</strong> e o{' '}<strong className="text-creme-mute font-semibold">Fable</strong>.</>}
               </div>
             )}

@@ -16,7 +16,7 @@ export interface RunTree extends StepGroup {
   tasks: TaskItem[] | null;
   /** Último passo do agente principal. Chamar um subagente conta; o que o subagente faz, não. */
   latest: RunEvent | null;
-  /** Subagentes em qualquer nível: todos, e os que estão rodando. */
+  /** Subagentes em qualquer nível: todos, e os que estão rodando. Workflow não conta: contam os agentes dele. */
   total: number;
   working: number;
 }
@@ -40,9 +40,10 @@ export function buildRunTree(events: RunEvent[], live: boolean): RunTree {
     nodes.set(e.toolUseId, { row: e, info, running: live && info.status === 'running', steps: [], ends: [], agents: [] });
   }
 
+  const people = [...nodes.values()].filter((n) => n.info.type !== 'workflow');
   const tree: RunTree = {
     tasks: null, steps: [], ends: [], agents: [], latest: null,
-    total: nodes.size, working: [...nodes.values()].filter((n) => n.running).length,
+    total: people.length, working: people.filter((n) => n.running).length,
   };
   let lastTaskCall: RunEvent | null = null;
   for (const e of events) {

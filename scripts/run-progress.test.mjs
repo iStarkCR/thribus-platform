@@ -32,6 +32,85 @@ function run(loadTasks) {
 beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => { vi.useRealTimers(); });
 
+describe('workflow', () => {
+  const NAME = 'Revisar em duas fases';
+  const w = (index, label, state, more = {}) => ({ type: 'workflow_agent', index, label, phaseTitle: 'Medir', state, promptPreview: `pedido ${label}`, ...more });
+  const flow = (subtype, workers, more = {}) => sys(subtype, {
+    task_id: 'f1', tool_use_id: 'W1', summary: NAME, usage: { total_tokens: 10, tool_uses: 1, duration_ms: 5 },
+    ...(workers && { workflow_progress: [{ type: 'workflow_phase', index: 1, title: 'Medir' }, ...workers] }), ...more,
+  });
+  const launched = res('W1', text('Workflow launched in background. Task ID: f1'), { r: { status: 'async_launched', taskType: 'local_workflow' } });
+  function begin() {
+    const t = run();
+    t.feed(use('W1', 'Workflow', { script: 'x' }), sys('task_started', { task_id: 'f1', tool_use_id: 'W1', description: NAME, task_type: 'local_workflow', workflow_name: 'revisar' }), launched);
+    return { ...t, born: () => t.out.filter((e) => e.kind === 'tool') };
+  }
+
+  it('cada agente nasce dentro do workflow, conta o andamento e fecha com o que devolveu', () => {
+    const { feed, last, born, resultOf } = begin();
+    expect(resultOf(launched)).toBeNull();
+    expect(last('W1')).toMatchObject({ ended: false, agent: { name: NAME, type: 'workflow', status: 'running' } });
+    feed(flow('task_progress', [w(1, 'sol', 'start', { startedAt: 1 }), w(2, 'lua', 'start')]));
+    expect(born()).toEqual([
+      { kind: 'tool', toolUseId: 'W1:1', parentToolUseId: 'W1', label: 'Agent', detail: 'sol', input: 'pedido sol', agent: expect.objectContaining({ name: 'sol', status: 'running', activity: null }) },
+      { kind: 'tool', toolUseId: 'W1:2', parentToolUseId: 'W1', label: 'Agent', detail: 'lua', input: 'pedido lua', agent: expect.objectContaining({ name: 'lua', activity: 'Na fila' }) },
+    ]);
+    vi.advanceTimersByTime(3000);
+    expect(last('W1').agent.activity).toBe('Medir · 0 de 2 agentes prontos');
+    feed(
+      flow('task_progress', null, { workflow_agent_tool_calls: [{ index: 1, toolCalls: 1 }] }),
+      flow('task_progress', [w(1, 'sol', 'done', { startedAt: 1, tokens: 70, toolCalls: 2, durationMs: 9, resultPreview: 'achei 1' }), w(2, 'lua', 'error', { startedAt: 2, error: 'sem acesso' }), w(3, 'conferir', 'start', { startedAt: 3, phaseTitle: 'Conferir', lastToolSummary: 'npm test' })]),
+    );
+    vi.advanceTimersByTime(3000);
+    expect(last('W1:1')).toMatchObject({ ended: true, agent: { status: 'done', summary: 'achei 1', tokens: 70, tools: 2, ms: 9 } });
+    expect(last('W1:2')).toMatchObject({ ended: true, agent: { status: 'error', summary: 'sem acesso' } });
+    expect(last('W1').agent.activity).toBe('Conferir · 2 de 3 agentes prontos');
+    expect(born()).toHaveLength(3);
+    feed(flow('task_progress', [w(3, 'conferir', 'done', { phaseTitle: 'Conferir', resultPreview: '{"ok":true}' })]), flow('task_notification', null, { status: 'completed', summary: `Dynamic workflow "${NAME}" completed` }));
+    expect(last('W1')).toMatchObject({ ended: true, agent: { status: 'done', activity: null, summary: null } });
+    expect(last('W1:3').agent.summary).toBe('```json\n{"ok":true}\n```');
+  });
+
+  it('agente que falhou e foi tentado de novo volta a rodar', () => {
+    const { feed, last } = begin();
+    feed(flow('task_progress', [w(1, 'sol', 'error', { startedAt: 1, error: 'caiu' })]));
+    expect(last('W1:1')).toMatchObject({ ended: true, agent: { status: 'error', summary: 'caiu' } });
+    feed(flow('task_progress', [w(1, 'sol', 'start', { startedAt: 2, attempt: 2 })]));
+    vi.advanceTimersByTime(3000);
+    expect(last('W1:1')).toMatchObject({ ended: false, agent: { status: 'running', summary: null } });
+  });
+
+  it('parado no meio: quem ainda rodava para junto', () => {
+    const { feed, last } = begin();
+    const sol = w(1, 'sol', 'done', { resultPreview: 'x' });
+    feed(
+      flow('task_progress', [sol, w(2, 'lua', 'start', { startedAt: 1 }), w(3, 'mar', 'start', { startedAt: 1 })]),
+      flow('task_progress', [sol, w(2, 'lua', 'error', { startedAt: 1, error: 'Stopped because the workflow was stopped', endedWithRun: 'stopped' })]),
+      flow('task_notification', null, { status: 'stopped' }),
+    );
+    expect(last('W1').agent).toMatchObject({ status: 'stopped', summary: null });
+    expect(last('W1:2').agent).toMatchObject({ status: 'stopped', summary: null });
+    expect(last('W1:3').agent.status).toBe('stopped'); // o CLI não avisou deste
+  });
+
+  it('quem não mudou não é gravado de novo', () => {
+    const { feed, out } = begin();
+    const queue = Array.from({ length: 30 }, (_, i) => w(i + 2, `a${i}`, 'start'));
+    feed(flow('task_progress', [w(1, 'sol', 'start', { startedAt: 1 }), ...queue]));
+    vi.advanceTimersByTime(3000);
+    const n = out.length;
+    feed(flow('task_progress', [w(1, 'sol', 'start', { startedAt: 1, lastToolSummary: 'ls' }), ...queue]));
+    vi.advanceTimersByTime(3000);
+    expect(out.slice(n).map((e) => e.toolUseId).sort()).toEqual(['W1', 'W1:1']);
+  });
+
+  it('falha do workflow mostra o motivo', () => {
+    const { feed, last } = begin();
+    feed(flow('task_notification', null, { status: 'failed', summary: 'Dynamic workflow failed: x' }));
+    expect(last('W1').agent).toMatchObject({ status: 'error', summary: 'Dynamic workflow failed: x' });
+  });
+});
+
 describe('subagentes', () => {
   it('em primeiro plano: nasce com o passo, conta o andamento e fecha com o relatório', () => {
     const { p, feed, last, resultOf, out } = run();

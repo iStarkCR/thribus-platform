@@ -7,21 +7,25 @@ const READ_ONLY_HOOKS = { PreToolUse: [{ matcher: '*', hooks: [{
 
 /**
  * O que esta execução pode fazer. O CLI só respeita o último `--settings`: a trava do modo só
- * leitura e o que o colaborador não pode usar vão juntos, senão um apaga o outro.
+ * leitura, o que o colaborador não pode usar e o Ultracode vão juntos, senão um apaga o outro.
  */
-export function accessArgs({ readOnly, limits } = {}) {
+export function accessArgs({ readOnly, limits, ultracode } = {}) {
   const { hiddenSkills = [], deniedTools = [] } = limits ?? {};
   const settings = {
     ...(readOnly && { hooks: READ_ONLY_HOOKS }),
     ...((hiddenSkills.length || deniedTools.length) && {
       skillOverrides: Object.fromEntries(hiddenSkills.map((n) => [n, 'off'])), permissions: { deny: deniedTools },
     }),
+    ...(ultracode && { ultracode: true }),
   };
   return [
     '--permission-mode', readOnly ? 'dontAsk' : 'bypassPermissions',
     ...(Object.keys(settings).length ? ['--settings', JSON.stringify(settings)] : []),
   ];
 }
+
+/** Dá pra dividir a tarefa entre vários agentes? Só leitura não lança agente, e a divisão é da ferramenta Workflow. */
+export const canSplit = ({ readOnly, limits } = {}) => !readOnly && !limits?.deniedTools?.includes('Workflow');
 
 // Os tokens somam; o custo já vem somado pelo CLI.
 const addUsage = (a, b) => ({
