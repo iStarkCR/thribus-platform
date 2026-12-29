@@ -66,6 +66,42 @@ fn voice_island(action: String, phase: String, label: String, agent: String) {
   }
 }
 
+// iOS: login da Apple e do Google (src-tauri/ios/App/SignInBridge.swift), achado em runtime
+// como a ilha. Texto vazio = a pessoa cancelou.
+#[cfg(target_os = "ios")]
+#[tauri::command]
+async fn native_sign_in(kind: String, url: String) -> Result<String, String> {
+  use objc2::msg_send;
+  use objc2::runtime::{AnyClass, AnyObject};
+  use std::ffi::{CStr, CString};
+
+  let (tx, mut rx) = tauri::async_runtime::channel::<Result<String, String>>(1);
+  {
+    let (Some(cls), Some(ns_string)) = (AnyClass::get(c"ThribusSignIn"), AnyClass::get(c"NSString")) else {
+      return Err("Este app não tem o login nativo.".into());
+    };
+    let ns = |s: &str| -> *mut AnyObject {
+      let c = CString::new(s.replace('\0', "")).unwrap_or_default();
+      unsafe { msg_send![ns_string, stringWithUTF8String: c.as_ptr()] }
+    };
+    let text = |s: *mut AnyObject| -> Option<String> {
+      if s.is_null() {
+        return None;
+      }
+      let c: *const std::ffi::c_char = unsafe { msg_send![s, UTF8String] };
+      (!c.is_null()).then(|| unsafe { CStr::from_ptr(c) }.to_string_lossy().into_owned())
+    };
+    let done = block2::RcBlock::new(move |result: *mut AnyObject, error: *mut AnyObject| {
+      let _ = tx.try_send(match text(error) {
+        Some(e) => Err(e),
+        None => Ok(text(result).unwrap_or_default()),
+      });
+    });
+    let _: () = unsafe { msg_send![cls, start: ns(&kind), url: ns(&url), done: &*done] };
+  }
+  rx.recv().await.unwrap_or_else(|| Err("O login não terminou.".into()))
+}
+
 // iOS: modo voz na Dynamic Island = conversa seguindo com o app em segundo
 // plano (UIBackgroundModes=audio). Por padrão o WebKit corta o microfone e
 // suspende a página quando ela sai da tela; aqui desligamos isso. São SPIs do
@@ -184,7 +220,7 @@ pub fn run() {
     ]);
 
   #[cfg(target_os = "ios")]
-  let builder = builder.invoke_handler(tauri::generate_handler![voice_island]);
+  let builder = builder.invoke_handler(tauri::generate_handler![voice_island, native_sign_in]);
 
   builder
     .setup(|app| {

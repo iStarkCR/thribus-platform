@@ -10,6 +10,8 @@
  * carrega código que depende do backend Rust (que não existe no browser).
  */
 
+import { AUTH_CALLBACK } from '@/lib/authReturn';
+
 export function isTauri(): boolean {
   if (typeof window === 'undefined') return false;
   return (
@@ -233,6 +235,25 @@ function goTo(route: string, cb: (route: string) => void) {
   else cb(route);
 }
 
+// iPhone: folha de login do sistema (src-tauri/ios/App/SignInBridge.swift). Cancelar devolve null.
+async function iosSignIn(kind: 'apple' | 'web', url = ''): Promise<string | null> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  try {
+    return (await invoke<string>('native_sign_in', { kind, url })) || null;
+  } catch (err) {
+    throw err instanceof Error ? err : new Error(String(err));
+  }
+}
+
+/** Token da Apple e o nonce que o Supabase confere. */
+export async function appleSignIn(): Promise<{ token: string; nonce: string } | null> {
+  const raw = await iosSignIn('apple');
+  return raw ? JSON.parse(raw) : null;
+}
+
+/** Abre o login na folha do sistema e devolve o link de volta, `thribus://auth/callback?…`. */
+export const webSignIn = (url: string) => iosSignIn('web', url);
+
 // thribus://talk?agent=123  →  "/talk?agent=123" (rota interna do HashRouter)
 function deepLinkToRoute(url: string): string | null {
   try {
@@ -250,14 +271,15 @@ function deepLinkToRoute(url: string): string | null {
 /**
  * Registra o handler de deep link `thribus://` — tanto cold start (app aberto
  * pela URL) quanto em runtime (app já aberto). `cb` recebe a rota interna
- * (ex: "/talk?agent=123"). No web é no-op.
+ * (ex: "/talk?agent=123"); `onAuth`, o link da volta do login. No web é no-op.
  */
-export async function onDeepLink(cb: (route: string) => void): Promise<void> {
+export async function onDeepLink(cb: (route: string) => void, onAuth: (url: string) => void): Promise<void> {
   if (!isTauri()) return;
   try {
     const dl = await import('@tauri-apps/plugin-deep-link');
     const handle = (urls: string[] | null, go: (route: string) => void) => {
       for (const url of urls ?? []) {
+        if (url.startsWith(AUTH_CALLBACK)) { onAuth(url); continue; }
         const route = deepLinkToRoute(url);
         if (route) go(route);
       }

@@ -7,6 +7,8 @@ import { NeuralSphere } from '@/components/visual/NeuralSphere';
 import { useAppStore } from '@/hooks/useAppStore';
 import { useSession } from '@/hooks/useSession';
 import { supabase } from '@/lib/supabase';
+import { takeAuthError } from '@/lib/authReturn';
+import { enabledProviders, signInWithProvider, type SocialProvider } from '@/services/socialLogin';
 import thribusMark from '@/assets/thribus-mark.svg';
 
 // Entrada: idle (login) → focus (form some, orb vem pro centro) → suck (orb é
@@ -28,13 +30,20 @@ export function LoginPage() {
   const [showPwd, setShowPwd] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [providers, setProviders] = useState<SocialProvider[]>([]);
   const [phase, setPhase] = useState<Phase>('idle');
   const [orbShift, setOrbShift] = useState({ x: 0, y: 0 });
   const [greetName, setGreetName] = useState('');
   const enteringRef = useRef(false);
   const orbRef = useRef<HTMLDivElement>(null);
   const nav = useNavigate();
-  const { session, user, configured, signInWithPassword, signInWithOAuth } = useSession();
+  const { session, user, configured, signInWithPassword } = useSession();
+
+  useEffect(() => {
+    const refused = takeAuthError();
+    if (refused) setError(refused);
+    void enabledProviders().then(setProviders);
+  }, []);
 
   // Já logado ao abrir a tela → direto pro sistema (sem animação).
   useEffect(() => {
@@ -83,13 +92,12 @@ export function LoginPage() {
     enter(firstNameOf(data.user?.user_metadata ?? user?.user_metadata, email));
   };
 
-  const oauth = async (provider: 'google' | 'apple') => {
+  const oauth = async (provider: SocialProvider) => {
     setError(null);
     setLoading(true);
-    if (!configured) { setLoading(false); enteringRef.current = true; enter('Charles'); return; }
-    const { error: err } = await signInWithOAuth(provider);
-    setLoading(false);
-    if (err) setError(err.message);
+    try { await signInWithProvider(provider); }
+    catch (err) { setError((err as Error).message); }
+    finally { setLoading(false); }
   };
 
   const forgot = async () => {
@@ -225,15 +233,20 @@ export function LoginPage() {
             </button>
           </form>
 
-          <div className="relative my-4">
-            <div className="absolute inset-0 flex items-center"><div className="w-full border-t border-default" /></div>
-            <div className="relative flex justify-center"><span className="px-3 bg-surface-0 text-[12px] text-creme-faint">ou continue com</span></div>
-          </div>
+          {providers.length > 0 && (
+            <>
+              <div className="relative my-4">
+                <div className="absolute inset-0 flex items-center"><div className="w-full border-t border-default" /></div>
+                <div className="relative flex justify-center"><span className="px-3 bg-surface-0 text-[12px] text-creme-faint">ou continue com</span></div>
+              </div>
 
-          <div className="grid grid-cols-2 gap-2.5">
-            <OAuthBtn provider="google" label="Google" onClick={() => oauth('google')} disabled={loading} />
-            <OAuthBtn provider="apple" label="Apple" onClick={() => oauth('apple')} disabled={loading} />
-          </div>
+              <div className={clsx('grid gap-2.5', providers.length > 1 && 'grid-cols-2')}>
+                {providers.map((p) => (
+                  <OAuthBtn key={p} provider={p} label={p === 'google' ? 'Google' : 'Apple'} onClick={() => oauth(p)} disabled={loading} />
+                ))}
+              </div>
+            </>
+          )}
 
           <p className="mt-4 text-center text-[11.5px] text-creme-faint">© 2026 Thribus Tech · Dados protegidos conforme a LGPD</p>
         </div>
@@ -251,7 +264,7 @@ export function LoginPage() {
   );
 }
 
-function OAuthBtn({ provider, label, onClick, disabled }: { provider: 'google' | 'apple'; label: string; onClick: () => void; disabled?: boolean }) {
+function OAuthBtn({ provider, label, onClick, disabled }: { provider: SocialProvider; label: string; onClick: () => void; disabled?: boolean }) {
   const isApple = provider === 'apple';
   return (
     <button
@@ -262,7 +275,8 @@ function OAuthBtn({ provider, label, onClick, disabled }: { provider: 'google' |
         isApple ? 'bg-creme text-surface-1 border-creme hover:bg-creme-dim' : 'bg-surface-1/80 border-default text-creme hover:border-hover',
       )}
     >
-      <BrandLogo slug={provider} size={18} />
+      {/* A maçã vem branca, e no tema escuro este botão é claro. */}
+      <BrandLogo slug={provider} size={18} className={clsx(isApple && '[:root:not(.light)_&]:brightness-0')} />
       {label}
     </button>
   );
