@@ -53,6 +53,8 @@ export interface ChatMessageMeta {
   reply_to?: string;
   /** Msg do usuário lida no meio de uma tarefa → id do pedido que estava rodando (a resposta sai nele). */
   steered_into?: string;
+  /** Pedido feito de dentro de outra conversa (por voz ou pelo agente dela). */
+  from_chat?: { id: string | null; title: string | null };
   /** Passagem da tarefa em andamento pro time: o painel pede, a ponte responde. */
   to_team?: 'requested' | 'unavailable' | 'moved';
   /** Sessão do claude que foi junto com a demanda (o chat segue numa cópia). */

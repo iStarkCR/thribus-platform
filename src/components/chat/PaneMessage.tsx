@@ -1,6 +1,6 @@
 /** Uma mensagem no ConversationPane: os mesmos estados do chat principal, sem voz, edição e demandas. */
 import { memo, useCallback, useState } from 'react';
-import { ArrowRight, Check, Copy, FileDiff, FileText, GitPullRequest, History, Lightbulb, ListChecks, Pencil, Pin, Reply, Volume2, type LucideIcon } from 'lucide-react';
+import { ArrowRight, Check, Copy, CornerDownRight, FileDiff, FileText, GitPullRequest, History, Lightbulb, ListChecks, Pencil, Pin, Reply, Volume2, type LucideIcon } from 'lucide-react';
 import { CommandArea } from '@/components/chat/CommandBlock';
 import { MessageAttachments } from '@/components/chat/MessageAttachments';
 import { ReplyQuote } from '@/components/chat/ReplyQuote';
@@ -83,6 +83,7 @@ function Ask({ message: m, agentName, onSay, onReply }: Props) {
         )}
       </div>
       {m.meta?.plan && <Note icon={Lightbulb}>Modo plano</Note>}
+      {m.meta?.from_chat && <Note icon={CornerDownRight}>{`Pedida em ${m.meta.from_chat.title ? `“${m.meta.from_chat.title}”` : 'outra conversa'}`}</Note>}
       {m.meta?.type === 'pr_fix' && <Note icon={GitPullRequest}>Pedido automático do PR</Note>}
       {m.meta?.type === 'sent_to_demands' && <Note icon={ListChecks}>Mandada pro quadro de demandas</Note>}
       {m.meta?.steered_into && <Note icon={Check}>Lida durante a tarefa</Note>}

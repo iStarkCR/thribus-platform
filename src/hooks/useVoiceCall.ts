@@ -10,6 +10,8 @@ import { useAppStore } from '@/hooks/useAppStore';
 import { isNoise, isStopPhrase, mapVoiceState, type VoiceState } from '@/hooks/useOrbConversation';
 import { arrivalNote, buildRealtimeInstructions, RealtimeVoice, type VoicePlace } from '@/lib/realtimeVoice';
 import { VoiceController, type VoiceTurn } from '@/lib/voiceMode';
+import { OTHER_CHAT_TOOL, otherChat } from '@/lib/otherChat';
+import { supabase } from '@/lib/supabase';
 import { askedAloud, followMode, followQuestion, pickArrival, where, worthTelling, yesOrNo } from '@/lib/voiceFollow';
 import { answerQuestion } from '@/services/chatInteraction';
 import { createSession, getSession, renameSession, touchSession, UNTITLED } from '@/services/chatSessions';
@@ -285,6 +287,12 @@ export const useVoiceCall = create<VoiceCall>((set, get) => {
       if (!answerOffer(go)) return { output: { erro: 'nenhuma outra conversa aberta na tela' } };
       // Na ida, quem fala é a frase de chegada.
       return go ? { output: { ok: true }, quiet: true } : { output: { ok: true, instrucao: 'Você fica nesta conversa. Confirme em poucas palavras e não pergunte de novo.' } };
+    }
+    if (name === OTHER_CHAT_TOOL.name) {
+      if (!user || !supabase) return { output: { erro: 'sem acesso às conversas' } };
+      const { text, sent } = await otherChat(supabase, { userId: user.id, currentId: place.sessionId, currentTitle: place.title }, args);
+      if (sent) set((s) => ({ work: [...s.work, { id: sent.id, text: sent.pedido, status: 'processing' }] }));
+      return { output: { resultado: text } };
     }
     if (name === 'responder_pergunta') {
       const q = questions.get(String(args.pergunta_id ?? ''));

@@ -21,6 +21,7 @@ import { createRealtimeSession, OPENAI_REALTIME_CALLS_URL } from '@/services/rea
 import { dropTranscript, requestFromTranscript, sendMessage, saveVoiceTranscript, waitForReply, type ChatMessage } from '@/services/collaboratorChat';
 import type { VoiceState, VoiceTurn } from '@/lib/voiceMode';
 import { createNoiseGate } from '@/lib/noiseGate';
+import { OTHER_CHAT_TOOL } from '@/lib/otherChat';
 
 const TOOL_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_TOOL_OUTPUT = 6000;
@@ -68,6 +69,7 @@ const TOOLS = [
     'Manda o agente FAZER um trabalho nesta conversa (implementar, corrigir, criar, enviar, publicar, analisar a fundo, continuar a tarefa) ou passa a ele um recado sobre a tarefa que já está rodando. ' +
     'Roda em segundo plano, com o contexto inteiro da conversa; você será avisado quando terminar.',
     { pedido: PEDIDO }, ['pedido']),
+  { type: 'function', ...OTHER_CHAT_TOOL },
   tool('trocar_de_conversa',
     'Leva a voz para a conversa que está aberta na tela dele. Use quando ele aceitar (ir=true) ou recusar (ir=false) a sua pergunta sobre a troca, ou quando ele pedir para você ir para lá.',
     { ir: { type: 'boolean' } }, ['ir']),
@@ -132,7 +134,8 @@ export function buildRealtimeInstructions(p: { userName: string; title?: string 
     'e-mail, código do repositório) ou de memória de conversas antigas que NÃO está no contexto.',
     'Use executar_na_conversa quando ele mandar FAZER algo (criar, corrigir, enviar, alterar, publicar) ou der uma instrução sobre',
     'o trabalho em andamento. O agente trabalha em segundo plano: siga conversando e não diga que terminou antes do aviso.',
-    'Nos dois casos, avise em uma frase natural e específica ao pedido — nunca uma frase genérica repetida. NUNCA invente dados, números ou status.',
+    'Se o assunto for de OUTRA conversa do painel (andamento ou instrução nova para lá), use outra_conversa e diga o nome dela.',
+    'Em todos os casos, avise em uma frase natural e específica ao pedido — nunca uma frase genérica repetida. NUNCA invente dados, números ou status.',
     'Quando um resultado chegar, conte em 2 a 4 frases o essencial, como numa conversa, e ofereça detalhar. Erro ou timeout: diga com honestidade.',
     'A chamada acompanha ele entre as conversas do painel. Aviso sobre outra conversa: comece dizendo de qual conversa é.',
     'Se ele pedir para parar, sair ou encerrar a conversa por voz, chame encerrar_voz.',

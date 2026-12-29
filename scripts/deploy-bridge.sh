@@ -21,7 +21,7 @@ LABEL="com.thribus.bukowiski-bridge"
 # A ponte importa os módulos de memória por caminho relativo — os três sobem juntos
 # (antes só a ponte era copiada e o memory.mjs de produção divergia do repo).
 # Idem o motor GPT (codex-engine) e a trava por pasta (key-lock).
-FILES=(bukowiski-bridge.mjs memory.mjs cortex-memory.mjs compaction.mjs codex-engine.mjs key-lock.mjs engine-swap.mjs steering.mjs claude-run.mjs session-cost.mjs run-progress.mjs artifacts.mjs local-files.mjs to-team.mjs chat-images.mjs gpt-relay.mjs mcp-relay.mjs ask-relay.mjs plan-gate.mjs turn-extras.mjs work-files.mjs code-work.mjs code-pr.mjs code-preview.mjs code-requests.mjs prospect-search.mjs skills-catalog.mjs skills-sync.mjs gpt-skills.mjs tools-catalog.mjs tools-sync.mjs connections.mjs mcp-oauth.mjs apps-catalog.mjs internal-access.mjs delegated.mjs room.mjs autonomia.md)
+FILES=(bukowiski-bridge.mjs memory.mjs cortex-memory.mjs compaction.mjs codex-engine.mjs key-lock.mjs engine-swap.mjs steering.mjs claude-run.mjs session-cost.mjs run-progress.mjs artifacts.mjs local-files.mjs to-team.mjs chat-images.mjs gpt-relay.mjs mcp-relay.mjs ask-relay.mjs other-chat-relay.mjs plan-gate.mjs turn-extras.mjs work-files.mjs code-work.mjs code-pr.mjs code-preview.mjs code-requests.mjs prospect-search.mjs skills-catalog.mjs skills-sync.mjs gpt-skills.mjs tools-catalog.mjs tools-sync.mjs connections.mjs mcp-oauth.mjs apps-catalog.mjs internal-access.mjs delegated.mjs room.mjs autonomia.md)
 
 # Roteador do modo Auto: TS compilado num .mjs. Ficou cinco meses parado numa cópia velha
 # porque nada o recompilava; agora sobe junto.
@@ -29,8 +29,11 @@ ROUTER=cortex-router.built.mjs
 BUILD_DIR="$(mktemp -d)"
 trap 'rm -rf "$BUILD_DIR"' EXIT
 node "$REPO_DIR/build-router.mjs" "$BUILD_DIR/$ROUTER" || { echo "❌ não compilei o roteador (rode npm install no repo). Produção intacta."; exit 1; }
-src_of() { if [ "$1" = "$ROUTER" ]; then echo "$BUILD_DIR/$1"; else echo "$REPO_DIR/$1"; fi; }
-FILES+=("$ROUTER")
+# Falar de outra conversa: a mesma regra que a chamada de voz usa no painel.
+OTHER_CHAT=other-chat.built.mjs
+node "$REPO_DIR/build-router.mjs" "$BUILD_DIR/$OTHER_CHAT" lib/otherChat.ts || { echo "❌ não compilei o other-chat (rode npm install no repo). Produção intacta."; exit 1; }
+src_of() { if [ "$1" = "$ROUTER" ] || [ "$1" = "$OTHER_CHAT" ]; then echo "$BUILD_DIR/$1"; else echo "$REPO_DIR/$1"; fi; }
+FILES+=("$ROUTER" "$OTHER_CHAT")
 
 check() { [[ "$1" == *.md ]] && { [ -s "$1" ]; return; }; node --check "$1"; }
 

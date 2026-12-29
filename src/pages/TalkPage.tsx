@@ -6,7 +6,7 @@ import {
   Users, Check, Settings2, Mic, Volume2, VolumeX, Pencil, Palette, FolderPlus as SubfolderIcon, Headphones, AudioLines, X, Cog, Paperclip, Square, Copy, RefreshCw, ArrowRight,
   ListChecks, Lightbulb, Clock, BarChart3, MoreVertical, Archive, Pin, History, Sparkles, Search,
   PanelLeftClose, PanelLeft, GitBranch, AlertTriangle, FileText, ChevronUp, Monitor, MessageCircle, Menu,
-  Maximize2, Minimize2, Reply, Columns2, Code2, GitPullRequest, AppWindow, BellPlus, CalendarPlus, NotebookPen, PanelRight, Workflow, FileDown, UserPlus } from 'lucide-react';
+  Maximize2, Minimize2, Reply, CornerDownRight, Columns2, Code2, GitPullRequest, AppWindow, BellPlus, CalendarPlus, NotebookPen, PanelRight, Workflow, FileDown, UserPlus } from 'lucide-react';
 import { useAppStore } from '@/hooks/useAppStore';
 import { useIsMobile } from '@/hooks/useIsMobile';
 import { useSession } from '@/hooks/useSession';
@@ -2053,6 +2053,9 @@ export function TalkPage() {
                     )}
                     {m.meta?.plan && (
                       <span className="flex items-center gap-1 mr-0.5 text-[11px] font-semibold text-creme-faint"><Lightbulb size={12} className="text-brand-bright" /> Modo plano</span>
+                    )}
+                    {m.meta?.from_chat && (
+                      <span className="flex items-center gap-1 mr-0.5 text-[11px] font-semibold text-creme-faint"><CornerDownRight size={12} className="text-brand-bright" /> Pedida em {m.meta.from_chat.title ? `“${m.meta.from_chat.title}”` : 'outra conversa'}</span>
                     )}
                     {m.meta?.type === 'pr_fix' && (
                       <span className="flex items-center gap-1 mr-0.5 text-[11px] font-semibold text-creme-faint"><GitPullRequest size={12} className="text-brand-bright" /> Pedido automático do PR</span>

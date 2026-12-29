@@ -13,6 +13,7 @@ const h = vi.hoisted(() => ({
   engines: [] as { o: unknown; say: ReturnType<typeof vi.fn>; notify: ReturnType<typeof vi.fn>; hear: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; setMuted: ReturnType<typeof vi.fn>; dropLine: ReturnType<typeof vi.fn> }[],
   news: { finished: [] as unknown[], questions: [] as unknown[], closed: [] as string[] },
   answerQuestion: vi.fn(async () => {}),
+  otherChat: vi.fn(async (..._a: unknown[]): Promise<unknown> => ({ text: 'tudo parado' })),
   renameSession: vi.fn(async (_id: string, _title: string) => {}),
   createSession: vi.fn(async (_a: string, _u: string, o: { title?: string }) => ({ id: 'nova', title: o.title ?? 'Nova conversa' })),
 }));
@@ -36,6 +37,8 @@ vi.mock('@/services/chatSessions', () => ({
   getSession: async (id: string) => ({ id, agentId: 'a', title: id === 'loja' ? 'Loja' : 'Site' }),
 }));
 vi.mock('@/services/collaboratorChat', () => ({ cancelMessage: vi.fn(async () => {}), findReply: async () => 'Botão azul no ar', listMessages: async () => [], sendMessage: vi.fn(), waitForReply: vi.fn() }));
+vi.mock('@/lib/supabase', () => ({ supabase: 'banco' }));
+vi.mock('@/lib/otherChat', () => ({ OTHER_CHAT_TOOL: { name: 'outra_conversa' }, otherChat: h.otherChat }));
 vi.mock('@/services/voiceWatch', () => ({ listVoiceNews: async () => h.news, subscribeVoiceNews: () => () => {} }));
 
 const prefs = new Map<string, string>();
@@ -141,6 +144,25 @@ describe('a chamada entre conversas', () => {
     expect([a, b]).toEqual(['nova', 'nova']);
     expect(h.createSession).toHaveBeenCalledTimes(1);
     expect(call()).toMatchObject({ sessionId: 'nova', title: 'arruma o rodapé do site', createdId: 'nova' });
+  });
+});
+
+describe('falar de outra conversa sem sair desta', () => {
+  it('consulta o andamento e continua onde está', async () => {
+    const r = await opts().onTool('outra_conversa', { acao: 'andamento', assunto: 'loja' });
+    expect(r.output).toEqual({ resultado: 'tudo parado' });
+    expect(h.otherChat).toHaveBeenLastCalledWith(...['banco', { userId: 'u', currentId: 'site', currentTitle: 'Site' }, { acao: 'andamento', assunto: 'loja' }]);
+    expect(call()).toMatchObject({ sessionId: 'site', work: [] });
+  });
+
+  it('entrega o pedido lá e avisa quando ele termina', async () => {
+    h.otherChat.mockResolvedValueOnce({ text: 'entregue', sent: { id: 't1', sessionId: 'loja', title: 'Loja', pedido: 'muda o botão' } });
+    await opts().onTool('outra_conversa', { acao: 'pedir', assunto: 'loja', pedido: 'muda o botão' });
+    expect(call().sessionId).toBe('site');
+    expect(call().work).toHaveLength(1);
+    h.news.finished = [task()];
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(engine().notify.mock.calls[0][0]).toContain('TERMINOU na conversa "Loja"');
   });
 });
 

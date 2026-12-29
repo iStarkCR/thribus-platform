@@ -15,7 +15,7 @@ describe('plan-gate', () => {
     'uniq a b', 'date 010100002030', 'ls >&2 rm', "awk 'BEGIN{system(\"rm a\")}'",
   ])('barra: %s', (c) => expect(readOnlyBash(c)).toBe(false));
   it('ferramentas: só leitura e a pergunta', () => {
-    for (const t of ['Read', 'Grep', 'WebFetch', 'Skill', 'mcp__charles__perguntar', 'mcp__cal__list_events', 'mcp__x__get-page']) expect(allows(t)).toBe(true);
+    for (const t of ['Read', 'Grep', 'WebFetch', 'Skill', 'mcp__charles__perguntar', 'mcp__conversas__outra_conversa', 'mcp__cal__list_events', 'mcp__x__get-page']) expect(allows(t)).toBe(true);
     for (const t of ['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'mcp__gpt__pedir', 'mcp__cal__create_event', 'mcp__x__get_or_create', 'mcp__db__execute_sql', 'CronCreate', 'Inventada']) expect(allows(t)).toBe(false);
     expect(allows('Bash', { command: 'ls', run_in_background: true })).toBe(false);
     expect(allows('Agent', { prompt: 'x' })).toBe(true);

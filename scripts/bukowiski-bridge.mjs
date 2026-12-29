@@ -62,6 +62,7 @@ import {
 import { imageLines, localizeImages, makeImageStore, withImages } from './chat-images.mjs';
 import { GPT_TOOL, makeGptRelay } from './gpt-relay.mjs';
 import { ASK_NOTE, ASK_TOOL, makeAskRelay } from './ask-relay.mjs';
+import { makeOtherChatRelay, OTHER_CHAT_NOTE, OTHER_CHAT_TOOL_NAME } from './other-chat-relay.mjs';
 import { isPlan, PLAN_NOTE, SIDE_NOTE, skillNote, splitSuggestion, SUGGEST_NOTE } from './turn-extras.mjs';
 import { listWorkFiles } from './work-files.mjs';
 import { makeProgress, savedTasks } from './run-progress.mjs';
@@ -1128,7 +1129,7 @@ function runClaude(prompt, opts = {}) {
     const ultracode = opts.effort === 'ultra' && effortApplies(model) && canSplit(opts);
     const args = [
       ...(steer ? ['-p', '--input-format', 'stream-json', '--replay-user-messages'] : ['-p', prompt]),
-      ...(opts.noGuard ? [] : ['--append-system-prompt', GUARD + (opts.gptHelp ? GPT_HELP_NOTE : '') + (opts.canAsk ? ASK_NOTE : '') + (opts.suggest ? SUGGEST_NOTE : '') + (opts.voice ? '' : TASKS_NOTE)]),
+      ...(opts.noGuard ? [] : ['--append-system-prompt', GUARD + (opts.gptHelp ? GPT_HELP_NOTE : '') + (opts.canAsk ? ASK_NOTE : '') + (opts.otherChat ? OTHER_CHAT_NOTE : '') + (opts.suggest ? SUGGEST_NOTE : '') + (opts.voice ? '' : TASKS_NOTE)]),
       ...(EXCLUDE_DYNAMIC ? ['--exclude-dynamic-system-prompt-sections'] : []),
       // soma aos MCPs do ~/.claude.json (sem --strict-mcp-config)
       ...(opts.mcpConfig?.length ? ['--mcp-config', ...[].concat(opts.mcpConfig)] : []),
@@ -1275,7 +1276,7 @@ function runClaude(prompt, opts = {}) {
             }
             emit({
               kind: 'tool', toolUseId: b.id, parentToolUseId, agent: progress.agentOf(b.id),
-              label: b.name === GPT_TOOL ? 'GPT' : b.name === ASK_TOOL ? 'Pergunta' : b.name === 'Task' ? 'Agent' : b.name || 'tool',
+              label: b.name === GPT_TOOL ? 'GPT' : b.name === ASK_TOOL ? 'Pergunta' : b.name === OTHER_CHAT_TOOL_NAME ? 'Outra conversa' : b.name === 'Task' ? 'Agent' : b.name || 'tool',
               detail: summarizeToolInput(b.input), input: fullInput(b.input),
             });
           }
@@ -1419,6 +1420,11 @@ const openRelay = (ctx) => gptRelay.open(ctx).catch((e) => { console.error('[gpt
 const ASK = process.env.BRIDGE_ASK !== '0';
 const askRelay = makeAskRelay({ sb, timeoutMs: Number(process.env.BRIDGE_ASK_TIMEOUT_MIN || 30) * 60_000 });
 const openAsk = (ctx) => askRelay.open(ctx).catch((e) => { console.error('[pergunta] fora do ar:', e.message); return null; });
+// Compilado no deploy, como o roteador; sem ele a conversa segue, só sem a ferramenta.
+const otherChatRelay = await import(join(homedir(), '.thribus', 'bridge', 'other-chat.built.mjs'))
+  .then((mod) => makeOtherChatRelay({ sb, mod }))
+  .catch((e) => { console.error('[outra conversa] fora do ar:', e.message); return null; });
+const openOtherChat = (ctx) => otherChatRelay?.open(ctx).catch((e) => { console.error('[outra conversa] fora do ar:', e.message); return null; }) ?? null;
 const gptRelay = makeGptRelay({
   async ask(ctx, { task, images }, signal) {
     const out = planLimits.out(GPT_HELP_MODEL);
@@ -1688,7 +1694,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
   // Sessão do claude desta conversa (memória otimizada via --resume).
   const loadSess = async () => (await sb
     .from('chat_sessions')
-    .select('claude_session_id,codex_thread_id,source,context_tokens,working_dir,context_seed,compacted_at,model_override,effort_override,context_limit_override,side_of,isolate,agent_id')
+    .select('title,claude_session_id,codex_thread_id,source,context_tokens,working_dir,context_seed,compacted_at,model_override,effort_override,context_limit_override,side_of,isolate,agent_id')
     .eq('id', msg.session_id)
     .maybeSingle()).data;
   let sess = await loadSess();
@@ -1891,10 +1897,14 @@ async function processMessageInner(msg, startedAt, carry = null) {
   let ask = ASK && inPanel && !gpt
     ? await openAsk({ sessionId: msg.session_id, messageId: msg.id, userId: msg.user_id, agentId: msg.agent_id, hold })
     : null;
+  // Pedido que já veio de outra conversa não é repassado: duas conversas ficariam se chamando.
+  const otherChat = !gpt && msg.channel === 'thribus' && ['panel', 'side'].includes(sess?.source)
+    ? await openOtherChat({ userId: msg.user_id, currentId: msg.session_id, currentTitle: sess?.title ?? null, canSend: !quiet && !roomTurn && !msg.meta?.from_chat })
+    : null;
   const opts = {
     model: runModel, effort: runEffort, ...voice, maxBudgetUsd: BRAIN.maxBudgetUsd, onEvent, cwd, lockDir, agentId: msg.agent_id, userId: msg.user_id, hold,
     readOnly: quiet, suggest: inPanel, canAsk: Boolean(ask), voice: Boolean(msg.is_voice),
-    mcpConfig: [freefallMcpConfig(msg.agent_id, msg.user_id), relay?.mcpConfig, ask?.mcpConfig].filter(Boolean),
+    mcpConfig: [freefallMcpConfig(msg.agent_id, msg.user_id), relay?.mcpConfig, ask?.mcpConfig, otherChat?.mcpConfig].filter(Boolean), otherChat: Boolean(otherChat),
     gptHelp: Boolean(relay),
     onImage: (src) => saving.push(imageStore.save(src, imageDest).then((i) => images.push(i))),
     images: gpt ? files.filter((f) => /^image\//.test(f.mime)).map((f) => f.local) : undefined,
@@ -2246,6 +2256,7 @@ async function processMessageInner(msg, startedAt, carry = null) {
     clearInterval(pollCancel);
     relay?.close();
     ask?.close();
+    otherChat?.close();
   }
 }
 

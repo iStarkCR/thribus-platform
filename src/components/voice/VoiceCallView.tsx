@@ -109,10 +109,13 @@ export function VoiceCallView() {
                 <MessageSquare size={13} /> Voltar à conversa da voz
               </button>
             )}
-            <VoiceOffer className="max-w-[320px] text-center [&>div:last-child]:justify-center" />
+            {split && <VoiceOffer className="max-w-[320px] text-center [&>div:last-child]:justify-center" />}
           </div>
         );
       })()}
+
+      {/* Tela cheia: a esfera ocupa a altura toda, então a pergunta fica por cima dela. */}
+      {!split && <VoiceOffer className="absolute top-20 left-1/2 -translate-x-1/2 z-20 w-max max-w-[90vw] rounded-2xl border border-white/10 bg-black/80 backdrop-blur px-4 py-3 text-center [&>div:last-child]:justify-center" />}
 
       {/* Legenda ao vivo — o que você disse e o que ele está falando. */}
       {(call.caption.user || call.caption.assistant) && (
