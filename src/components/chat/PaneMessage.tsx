@@ -153,7 +153,7 @@ function useOpenArtifact(sessionId: string | null) {
   return useCallback((a: ArtifactRef) => useArtifactPanel.getState().open({ ...a, sessionId: sessionId ?? undefined }), [sessionId]);
 }
 
-function Compacted({ message: m, onText }: { message: ChatMessage; onText: (t: string) => void }) {
+export function Compacted({ message: m, onText }: { message: ChatMessage; onText: (t: string) => void }) {
   const [open, setOpen] = useState(false);
   const openArtifact = useOpenArtifact(m.sessionId);
   return (

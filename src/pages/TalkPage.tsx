@@ -60,6 +60,7 @@ import { publishRequest, restoreRequest } from '@/lib/artifactRequests';
 import { asksUltracode } from '@/lib/ultracode';
 import { HEADER_TITLE_CLASS, LIST_TITLE_CLASS, titleColorStyle, type TitleSize } from '@/lib/sessionTitle';
 import { ArtifactPanel } from '@/components/chat/ArtifactPanel';
+import { Compacted } from '@/components/chat/PaneMessage';
 import { StreamingMarkdown } from '@/components/chat/StreamingMarkdown';
 import { TranscriptModal } from '@/components/chat/TranscriptModal';
 import {
@@ -2213,25 +2214,8 @@ export function TalkPage() {
                 m.role === 'system' ? (
                   /* Marcador de compactação — divisor + o TL;DR (recolhível). Daqui
                      pra cima o modelo só "lembra" do resumo; as msgs continuam visíveis. */
-                  <div key={m.id} data-msg-id={m.id} className="flex flex-col items-center gap-2 py-1 scroll-mt-4">
-                    <div className="flex items-center gap-2 w-full">
-                      <div className="flex-1 h-px bg-default" />
-                      <span className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-creme-faint shrink-0"><Pin size={11} className="text-brand-bright" /> Contexto compactado</span>
-                      <div className="flex-1 h-px bg-default" />
-                    </div>
-                    <div className="w-full max-w-[88%] glass-panel bg-surface-2/70 border border-default rounded-2xl px-4 py-3">
-                      <button onClick={() => toggleExpanded(m.id)} className="flex items-center gap-2 mb-1 text-[11px] font-semibold text-brand-bright hover:text-brand transition-colors">
-                        <History size={12} /> Resumo da conversa {expandedMsgs.has(m.id) ? '· recolher' : '· ver'}
-                      </button>
-                      {expandedMsgs.has(m.id) ? (
-                        /* Mesmo renderizador rico das mensagens (markdown: títulos, tabelas, código, negrito) */
-                        <StreamingMarkdown text={m.content} streaming={false} onAction={handleSuggestion} onOpenArtifact={openArtifact} />
-                      ) : (
-                        <button onClick={() => toggleExpanded(m.id)} className="text-left w-full">
-                          <div className="whitespace-pre-wrap line-clamp-3 text-[13.5px] leading-relaxed text-creme-dim">{m.content}</div>
-                        </button>
-                      )}
-                    </div>
+                  <div key={m.id} data-msg-id={m.id} className="w-full max-w-[860px] mx-auto py-1 scroll-mt-4">
+                    <Compacted message={m} onText={handleSuggestion} />
                   </div>
                 ) : m.role === 'user' && m.content.startsWith(BRIEFING_MARK) ? (
                   <div key={m.id} data-msg-id={m.id} className="flex justify-end">
