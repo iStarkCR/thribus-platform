@@ -29,6 +29,7 @@ import { publishRequest, restoreRequest } from '@/lib/artifactRequests';
 import { isTurnMessage, runningRequest, waitingRequest } from '@/lib/chatTurn';
 import { isMacApp } from '@/lib/native';
 import { addressed, lastSpeaker } from '@/lib/room';
+import { HEADER_TITLE_CLASS, titleColorStyle } from '@/lib/sessionTitle';
 import type { ArtifactVersion } from '@/services/artifacts';
 import { answerQuestion } from '@/services/chatInteraction';
 import { ensureWorkFolder, isolatePreference, renameSession, setSessionIsolate, setSessionWorkingDir, touchSession, type ChatSession } from '@/services/chatSessions';
@@ -250,7 +251,7 @@ export function ConversationPane({ session, userId, agentName, onClose, onOpenMa
 
           <header className="flex items-center gap-1 h-14 md:h-16 pl-4 pr-2 border-b border-default shrink-0">
             <div className="flex-1 min-w-0 mr-1">
-              <h2 className="truncate text-[15px] font-bold text-creme" title={session.title}>{session.title}</h2>
+              <h2 className={`truncate ${HEADER_TITLE_CLASS[session.titleSize ?? 'md']} font-bold text-creme`} style={titleColorStyle(session.color)} title={session.title}>{session.title}</h2>
               <div className="truncate text-[12px] text-creme-faint" title={session.workingDir ?? undefined}>{[session.agentId, ...guestIds].map(nameOf).join(', ')}{folderName && ` · ${folderName}`}</div>
             </div>
             {host && <InviteButton people={people} hostId={host.id} guestIds={guestIds} onInvite={invite} className={HEADER_BUTTON} />}
