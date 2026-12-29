@@ -44,6 +44,10 @@
     --creme-mute:  150 152 150; /* #969896 — texto muted */
     --creme-faint: 112 115 114; /* #707372 — texto faint */
 
+    /* Luminosidade (oklch) da cor escolhida pro título da conversa */
+    --title-l-min: 0.68;
+    --title-l-max: 1;
+
     /* Semantic — paleta de sistema (dark) */
     --semantic-green: 48 209 88;   /* #30d158 */
     --semantic-amber: 255 159 10;  /* #ff9f0a */
@@ -99,6 +103,9 @@
     --creme-dim:   72 72 74;    /* #48484a — texto secundário */
     --creme-mute:  110 110 115; /* #6e6e73 — texto muted */
     --creme-faint: 142 142 147; /* #8e8e93 — texto faint */
+
+    --title-l-min: 0;
+    --title-l-max: 0.56;
 
     /* Semantic — paleta de sistema (light) */
     --semantic-green: 52 199 89;   /* #34c759 */

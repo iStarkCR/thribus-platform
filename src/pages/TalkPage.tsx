@@ -58,11 +58,12 @@ import { ShortcutPickerDialog } from '@/components/mac/ShortcutPickerDialog';
 import { finalAnswer, saveToNotes } from '@/components/mac/saveNote';
 import { publishRequest, restoreRequest } from '@/lib/artifactRequests';
 import { asksUltracode } from '@/lib/ultracode';
+import { HEADER_TITLE_CLASS, LIST_TITLE_CLASS, titleColorStyle, type TitleSize } from '@/lib/sessionTitle';
 import { ArtifactPanel } from '@/components/chat/ArtifactPanel';
 import { StreamingMarkdown } from '@/components/chat/StreamingMarkdown';
 import { TranscriptModal } from '@/components/chat/TranscriptModal';
 import {
-  listFolders, createFolder, updateFolder, deleteFolder, listSessions, getSession, ensureWorkFolder, createSession, renameSession, deleteSession, findSideSession, touchSession, moveSession, setSessionArchived, setSessionColor, setSessionPinned, setSessionWorkingDir, setSessionIsolate, isolatePreference, forkSession, requestCompaction,
+  listFolders, createFolder, updateFolder, deleteFolder, listSessions, getSession, ensureWorkFolder, createSession, renameSession, deleteSession, findSideSession, touchSession, moveSession, setSessionArchived, setSessionColor, setSessionTitleSize, setSessionPinned, setSessionWorkingDir, setSessionIsolate, isolatePreference, forkSession, requestCompaction,
   type ChatFolder, type ChatSession,
 } from '@/services/chatSessions';
 
@@ -996,6 +997,11 @@ export function TalkPage() {
     catch (e) { useAppStore.getState().addToast('Falha ao mudar cor: ' + (e as Error).message, 'red'); }
   }
 
+  async function changeTitleSize(s: ChatSession, titleSize: TitleSize | null) {
+    try { await setSessionTitleSize(s.id, titleSize); patchSession(s.id, { titleSize }); }
+    catch (e) { useAppStore.getState().addToast('Falha ao mudar o tamanho: ' + (e as Error).message, 'red'); }
+  }
+
   async function moveToFolder(s: ChatSession, folderId: string | null) {
     try { await moveSession(s.id, folderId); patchSession(s.id, { folderId }); }
     catch (e) { useAppStore.getState().addToast('Falha ao mover: ' + (e as Error).message, 'red'); }
@@ -1492,7 +1498,7 @@ export function TalkPage() {
           <button onClick={() => toggle(f.id)} className="flex items-center gap-2 flex-1 min-w-0 text-left">
             {open ? <ChevronDown size={17} className="text-creme-faint shrink-0" /> : <ChevronRight size={17} className="text-creme-faint shrink-0" />}
             <Folder size={17} className="shrink-0" style={{ color: dot }} />
-            <span className="text-[15.5px] font-semibold text-creme-dim truncate" style={f.color ? { color: f.color } : undefined}>{f.name}</span>
+            <span className="text-[16.5px] font-semibold text-creme-dim truncate" style={f.color ? { color: f.color } : undefined}>{f.name}</span>
             <span className="text-[12px] text-creme-faint">{sess.length + subs.length}</span>
           </button>
           <div className="opacity-0 group-hover:opacity-100 flex items-center gap-0.5 shrink-0">
@@ -1519,7 +1525,7 @@ export function TalkPage() {
               <SessionItem key={s.id} session={s} active={s.id === activeId} depth={depth + 1} onClick={() => selectConversation(s.id)} onMenu={(pos) => setSessMenu({ id: s.id, ...pos })} onDragStartItem={() => { dragItemRef.current = { type: 'session', id: s.id }; }} />
             ))}
             {sess.length === 0 && subs.length === 0 && (
-              <div className="text-[11px] text-creme-faint italic py-1" style={{ paddingLeft: (depth + 1) * 12 + 14 }}>vazia</div>
+              <div className="text-[13px] text-creme-faint italic py-1" style={{ paddingLeft: (depth + 1) * 12 + 14 }}>vazia</div>
             )}
           </div>
         )}
@@ -1648,7 +1654,7 @@ export function TalkPage() {
         md:static md:z-auto md:translate-x-0 md:shadow-none md:w-[300px] md:shrink-0 ${navCollapsed ? 'md:hidden' : wideAside ? '[@media(min-width:768px)_and_(max-width:1700px)]:hidden' : ''}`}>
         <div className="p-3.5 border-b border-default space-y-2.5">
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold uppercase tracking-widest text-creme-faint">Conversas</span>
+            <span className="text-[12px] font-bold uppercase tracking-widest text-creme-faint">Conversas</span>
             <span className="flex-1" />
             {/* Celular: um menu só — o menu do app abre daqui (não há 2º hambúrguer) */}
             <button onClick={() => { setConvDrawer(false); setMobileNavOpen(true); }} className="md:hidden h-8 px-2.5 mr-1 rounded-lg border border-default text-[12px] font-semibold text-creme-dim hover:text-creme hover:bg-surface-hover inline-flex items-center gap-1.5 transition-colors">
@@ -1676,7 +1682,7 @@ export function TalkPage() {
               value={sidebarQuery}
               onChange={(e) => setSidebarQuery(e.target.value)}
               placeholder="Buscar conversas…"
-              className="w-full bg-surface-2 border border-default rounded-xl pl-9 pr-7 py-2 text-[12.5px] text-creme placeholder-creme-faint outline-none focus:border-brand transition-colors"
+              className="w-full bg-surface-2 border border-default rounded-xl pl-9 pr-7 py-2 text-[14px] text-creme placeholder-creme-faint outline-none focus:border-brand transition-colors"
             />
             {sidebarQuery && (
               <button onClick={() => setSidebarQuery('')} className="absolute right-2 top-1/2 -translate-y-1/2 text-creme-faint hover:text-creme" title="Limpar"><X size={13} /></button>
@@ -1694,13 +1700,13 @@ export function TalkPage() {
             /* ── Resultados da busca (flat) ───────────────────────────────── */
             searchResults.length > 0 ? (
               <div className="space-y-0.5">
-                <div className="px-2 pt-1 pb-0.5 text-[10px] font-bold uppercase tracking-wider text-creme-faint">{searchResults.length} resultado{searchResults.length > 1 ? 's' : ''}</div>
+                <div className="px-2 pt-1 pb-0.5 text-[12px] font-bold uppercase tracking-wider text-creme-faint">{searchResults.length} resultado{searchResults.length > 1 ? 's' : ''}</div>
                 {searchResults.map((s) => (
                   <SessionItem key={s.id} session={s} active={s.id === activeId} depth={0} onClick={() => selectConversation(s.id)} onMenu={(pos) => setSessMenu({ id: s.id, ...pos })} onDragStartItem={() => { dragItemRef.current = { type: 'session', id: s.id }; }} />
                 ))}
               </div>
             ) : (
-              <div className="px-2 py-6 text-center text-[12px] text-creme-faint">Nenhuma conversa com "{sidebarQuery}".</div>
+              <div className="px-2 py-6 text-center text-[13.5px] text-creme-faint">Nenhuma conversa com "{sidebarQuery}".</div>
             )
           ) : (
           <>
@@ -1719,7 +1725,7 @@ export function TalkPage() {
                 for (const b of DATE_ORDER) if (groups.has(b)) blocks.push({ label: b, items: groups.get(b)! });
                 return blocks.map(({ label, pin, items }) => (
                   <div key={label}>
-                    <div className="px-2 pt-1.5 pb-0.5 text-[10px] font-bold uppercase tracking-wider text-creme-faint flex items-center gap-1">{pin && <Pin size={10} className="text-brand-bright" />}{label}</div>
+                    <div className="px-2 pt-1.5 pb-0.5 text-[12px] font-bold uppercase tracking-wider text-creme-faint flex items-center gap-1">{pin && <Pin size={10} className="text-brand-bright" />}{label}</div>
                     <div className="space-y-0.5">
                       {items.map((s) => (
                         <SessionItem key={s.id} session={s} active={s.id === activeId} depth={0} onClick={() => selectConversation(s.id)} onMenu={(pos) => setSessMenu({ id: s.id, ...pos })} onDragStartItem={() => { dragItemRef.current = { type: 'session', id: s.id }; }} />
@@ -1732,7 +1738,7 @@ export function TalkPage() {
           )}
 
           {sessions.length === 0 && (
-            <div className="px-2 py-6 text-center text-[12px] text-creme-faint">
+            <div className="px-2 py-6 text-center text-[13.5px] text-creme-faint">
               Nenhuma sessão ainda.<br />Crie uma em "Nova sessão".
             </div>
           )}
@@ -1740,7 +1746,7 @@ export function TalkPage() {
           {/* Arquivadas */}
           {archivedSessions.length > 0 && (
             <div className="pt-2 mt-1 border-t border-default">
-              <button onClick={() => setShowArchived((v) => !v)} className="w-full flex items-center gap-2 px-2 py-1.5 text-[11px] font-bold uppercase tracking-wider text-creme-faint hover:text-creme-mute transition-colors">
+              <button onClick={() => setShowArchived((v) => !v)} className="w-full flex items-center gap-2 px-2 py-1.5 text-[12px] font-bold uppercase tracking-wider text-creme-faint hover:text-creme-mute transition-colors">
                 {showArchived ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
                 <Archive size={13} /> Arquivadas <span className="text-creme-faint/70">{archivedSessions.length}</span>
               </button>
@@ -1805,8 +1811,8 @@ export function TalkPage() {
             </button>
             {/* Título = a conversa aberta (antes não aparecia); sem conversa, o agente. */}
             <button onClick={() => setInfoOpen(true)} title={`Ver perfil de ${agent.name}`} className="min-w-0 flex-1 md:flex-initial text-left">
-              <div className="text-[15px] md:text-[17px] font-bold tracking-tight text-creme flex items-center gap-2 hover:text-brand-bright transition-colors min-w-0">
-                <span className="truncate">{inChat && active ? sessionSource(active.title, active.source).clean : agent.name}</span>
+              <div className={`${HEADER_TITLE_CLASS[(inChat && active?.titleSize) || 'md']} font-bold tracking-tight text-creme flex items-center gap-2 hover:text-brand-bright transition-colors min-w-0`}>
+                <span className="truncate" style={inChat && active ? titleColorStyle(active.color) : undefined}>{inChat && active ? sessionSource(active.title, active.source).clean : agent.name}</span>
                 {!(inChat && active) && agent.isSupervisor && <Crown size={15} className="text-gold-bright shrink-0" />}
               </div>
               <div className="text-[12px] md:text-[12.5px] text-creme-faint truncate flex items-center gap-1.5">
@@ -2163,7 +2169,7 @@ export function TalkPage() {
                             {sorted.map((s) => (
                               <button key={s.id} onClick={() => selectConversation(s.id)} className="w-full flex items-center gap-2 px-3 py-2 hover:bg-surface-hover transition-colors">
                                 <MessageSquare size={13} className="text-creme-faint shrink-0" />
-                                <span className="flex-1 min-w-0 truncate text-[13px] text-creme-dim">{s.title}</span>
+                                <span className="flex-1 min-w-0 truncate text-[15px] text-left text-creme-dim" style={titleColorStyle(s.color)}>{s.title}</span>
                               </button>
                             ))}
                           </div>
@@ -2725,12 +2731,12 @@ export function TalkPage() {
           <SessionContextMenu
             session={s}
             folders={folders}
-            colors={FOLDER_COLORS}
             pos={sessMenu}
             onClose={() => setSessMenu(null)}
             onRename={() => renameSessionAction(s)}
             onTogglePin={() => togglePin(s)}
             onSetColor={(c) => changeColor(s, c)}
+            onSetSize={(size) => changeTitleSize(s, size)}
             onMove={(fid) => moveToFolder(s, fid)}
             onFork={() => forkSessionAction(s)}
             onTranscript={() => setTranscriptFor(s)}
@@ -3028,9 +3034,9 @@ function SessionItem({ session, active, depth = 0, onClick, onMenu, onDragStartI
     >
       {session.archivedAt
         ? <Archive size={14} className="text-creme-faint shrink-0" />
-        : <span title={srcLabel} className="shrink-0 inline-flex"><SrcIcon size={15} className={srcColor} style={session.color && source === 'panel' ? { color: session.color } : undefined} /></span>}
+        : <span title={srcLabel} className="shrink-0 inline-flex"><SrcIcon size={15} className={srcColor} style={source === 'panel' ? titleColorStyle(session.color) : undefined} /></span>}
       {session.pinnedAt && !session.archivedAt && <Pin size={11} className="text-brand-bright shrink-0 -ml-1" />}
-      <span className={`flex-1 min-w-0 text-[14.5px] truncate font-semibold ${active ? 'text-creme' : 'text-creme-mute'}`} title={clean}>{clean}</span>
+      <span className={`flex-1 min-w-0 font-semibold ${LIST_TITLE_CLASS[session.titleSize ?? 'md']} ${active ? 'text-creme' : 'text-creme-dim'}`} style={titleColorStyle(session.color)} title={clean}>{clean}</span>
       <button onClick={openMenu} className="opacity-0 group-hover:opacity-100 text-creme-faint hover:text-creme p-1 shrink-0" title="Opções da conversa">
         <MoreVertical size={14} />
       </button>

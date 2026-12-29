@@ -4,6 +4,7 @@
  */
 
 import { ROOM_TURN } from '@/lib/room';
+import type { TitleSize } from '@/lib/sessionTitle';
 import { supabase } from '@/lib/supabase';
 import { addGuests, listGuests } from '@/services/chatRoom';
 
@@ -24,6 +25,7 @@ export interface ChatSession {
   contextTokens: number;
   archivedAt: string | null;
   color: string | null;
+  titleSize: TitleSize | null;    // null = normal
   pinnedAt: string | null;
   workingDir: string | null;
   compactedAt: string | null;     // última compactação (caminho C)
@@ -37,15 +39,15 @@ const toFolder = (r: { id: string; name: string; sort_order: number; parent_id: 
   id: r.id, name: r.name, sortOrder: r.sort_order, parentId: r.parent_id, color: r.color,
 });
 
-const SESSION_COLS = 'id,agent_id,folder_id,title,updated_at,context_tokens,archived_at,color,pinned_at,working_dir,compacted_at,compact_requested,source,isolate';
+const SESSION_COLS = 'id,agent_id,folder_id,title,updated_at,context_tokens,archived_at,color,title_size,pinned_at,working_dir,compacted_at,compact_requested,source,isolate';
 interface SessionRow {
   id: string; agent_id: string; folder_id: string | null; title: string; updated_at: string;
-  context_tokens: number | null; archived_at: string | null; color: string | null; pinned_at: string | null;
+  context_tokens: number | null; archived_at: string | null; color: string | null; title_size: TitleSize | null; pinned_at: string | null;
   working_dir: string | null; compacted_at: string | null; compact_requested: boolean | null; source: string | null; isolate: boolean | null;
 }
 const toSession = (r: SessionRow): ChatSession => ({
   id: r.id, agentId: r.agent_id, folderId: r.folder_id, title: r.title, updatedAt: r.updated_at,
-  contextTokens: r.context_tokens ?? 0, archivedAt: r.archived_at ?? null, color: r.color ?? null, pinnedAt: r.pinned_at ?? null,
+  contextTokens: r.context_tokens ?? 0, archivedAt: r.archived_at ?? null, color: r.color ?? null, titleSize: r.title_size ?? null, pinnedAt: r.pinned_at ?? null,
   workingDir: r.working_dir ?? null, compactedAt: r.compacted_at ?? null, compactRequested: r.compact_requested ?? false,
   source: r.source ?? 'panel', isolate: r.isolate ?? false,
 });
@@ -214,6 +216,12 @@ export async function setSessionColor(id: string, color: string | null): Promise
   if (error) throw error;
 }
 
+export async function setSessionTitleSize(id: string, titleSize: TitleSize | null): Promise<void> {
+  if (!supabase) return;
+  const { error } = await supabase.from('chat_sessions').update({ title_size: titleSize }).eq('id', id);
+  if (error) throw error;
+}
+
 export async function setSessionPinned(id: string, pinned: boolean): Promise<string | null> {
   if (!supabase) return null;
   const pinnedAt = pinned ? new Date().toISOString() : null;
@@ -327,6 +335,7 @@ export async function forkSession(source: ChatSession, userId: string): Promise<
   if (!supabase) throw new Error('Supabase não configurado');
   const created = await createSession(source.agentId, userId, { folderId: source.folderId, title: `${source.title} (cópia)` });
   if (source.color) await setSessionColor(created.id, source.color);
+  if (source.titleSize) await setSessionTitleSize(created.id, source.titleSize);
   await addGuests(created.id, await listGuests(source.id));
   const { data: msgs, error } = await supabase
     .from('collaborator_messages')
@@ -345,7 +354,7 @@ export async function forkSession(source: ChatSession, userId: string): Promise<
     const { error: insErr } = await supabase.from('collaborator_messages').insert(rows);
     if (insErr) throw insErr;
   }
-  return { ...created, color: source.color };
+  return { ...created, color: source.color, titleSize: source.titleSize };
 }
 
 export async function touchSession(id: string): Promise<void> {
