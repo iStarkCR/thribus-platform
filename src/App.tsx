@@ -61,7 +61,8 @@ import { ConfirmDialog, PromptDialog } from '@/components/shared/Dialogs';
 import { ImageLightbox } from '@/components/shared/ImageLightbox';
 import { useAppStore } from '@/hooks/useAppStore';
 import { ConnectReturnPage } from '@/pages/ConnectReturnPage';
-import { CONNECT_PATH } from '@/services/connections';
+import { CONNECT_PATH } from '@/lib/authReturn';
+import { finishLogin } from '@/services/socialLogin';
 import { useSession } from '@/hooks/useSession';
 import { useArtifactPanel } from '@/hooks/useArtifactPanel';
 import { useTraySync } from '@/hooks/useTraySync';
@@ -148,7 +149,9 @@ function NativeBridge() {
     // dentro do WKWebView nativo — este handler intercepta e abre via plugin-opener.
     const offLinks = installExternalLinkHandler();
     if (!isMainWindow()) return offLinks;
-    void onDeepLink((route) => go.current(route));
+    void onDeepLink((route) => go.current(route), (url) => {
+      finishLogin(url).catch((err: Error) => useAppStore.getState().addToast(err.message, 'red'));
+    });
     void onNotificationClick((route) => go.current(route));
     // Auto-updater: avisa via toast se baixar nova versão. O app do Mac passa dias aberto,
     // então repete até instalar uma.

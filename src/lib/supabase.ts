@@ -20,6 +20,7 @@
  */
 
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { CONNECT_PATH } from '@/lib/authReturn';
 
 const url = import.meta.env.VITE_SUPABASE_URL ?? '';
 const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY ?? '';
@@ -33,7 +34,13 @@ export const isSupabaseConfigured = !!url && !!anonKey;
 // validamos a string via env e a lib aceita qualquer schema em runtime.
 export const supabase: SupabaseClient | null = isSupabaseConfigured
   ? (createClient(url, anonKey, {
-      auth: { persistSession: true, autoRefreshToken: true }, // login real — sessão sobrevive reload
+      auth: {
+        persistSession: true, // login real — sessão sobrevive reload
+        autoRefreshToken: true,
+        // O retorno com token no hash se perde no `#/` do HashRouter; com PKCE ele vem em `?code=`.
+        flowType: 'pkce',
+        detectSessionInUrl: typeof window !== 'undefined' && window.location.pathname !== CONNECT_PATH,
+      },
       db: { schema: schema as 'public' },
     }) as SupabaseClient)
   : null;

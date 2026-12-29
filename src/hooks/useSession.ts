@@ -19,7 +19,6 @@ export interface SessionState {
 export function useSession(): SessionState & {
   signInWithPassword: (email: string, password: string) => Promise<{ error: Error | null }>;
   signUpWithPassword: (email: string, password: string, metadata?: Record<string, unknown>) => Promise<{ error: Error | null }>;
-  signInWithOAuth: (provider: 'google' | 'apple' | 'github') => Promise<{ error: Error | null }>;
   signOut: () => Promise<void>;
   updateProfile: (data: Record<string, unknown>) => Promise<{ error: Error | null }>;
 } {
@@ -61,15 +60,6 @@ export function useSession(): SessionState & {
     return { error };
   }, []);
 
-  const signInWithOAuth = useCallback(async (provider: 'google' | 'apple' | 'github') => {
-    if (!supabase) return { error: new Error('Supabase não configurado') };
-    const { error } = await supabase.auth.signInWithOAuth({
-      provider,
-      options: { redirectTo: window.location.origin + window.location.pathname + '#/' },
-    });
-    return { error };
-  }, []);
-
   const signOut = useCallback(async () => {
     if (!supabase) return;
     await supabase.auth.signOut();
@@ -81,5 +71,5 @@ export function useSession(): SessionState & {
     return { error };
   }, []);
 
-  return { ...state, signInWithPassword, signUpWithPassword, signInWithOAuth, signOut, updateProfile };
+  return { ...state, signInWithPassword, signUpWithPassword, signOut, updateProfile };
 }

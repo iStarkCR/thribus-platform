@@ -4,7 +4,7 @@
 e o `project.yml` local aponta pra cá.
 
 - `Shared/` — `VoiceIslandAttributes` (Live Activity do modo voz), usado pelo app e pela extensão
-- `App/` — `ThribusVoiceIsland` (ObjC), chamado pelo comando Rust `voice_island`
+- `App/` — `ThribusVoiceIsland` (ObjC), chamado pelo comando Rust `voice_island`, e `ThribusSignIn`, o login da Apple e do Google (`native_sign_in`)
 - `VoiceIsland/` — extensão WidgetKit que desenha a Dynamic Island / tela de bloqueio
 
 Se o `gen/apple` for recriado (`tauri ios init`), reaplicar no `project.yml` e rodar `xcodegen generate`:
@@ -13,6 +13,9 @@ Se o `gen/apple` for recriado (`tauri ios init`), reaplicar no `project.yml` e r
 # targets.app_iOS.sources (+)
       - path: ../../ios/Shared
       - path: ../../ios/App
+# targets.app_iOS.entitlements (+)
+      properties:
+        com.apple.developer.applesignin: [Default]
 # targets.app_iOS.settings.base (+)
         SWIFT_VERSION: "5.0"
         CODE_SIGN_STYLE: Automatic
@@ -56,5 +59,7 @@ Se o `gen/apple` for recriado (`tauri ios init`), reaplicar no `project.yml` e r
 ```
 
 App e extensão assinam no modo automático: o archive sai em desenvolvimento e o Organizer (Distribute → App Store Connect) re-assina pra App Store. Assinatura manual de distribuição no app quebra o build (a extensão teria certificado diferente).
+
+`com.apple.developer.applesignin` só assina se o App ID `com.thribustech.platform` tiver **Sign in with Apple** ligado no Apple Developer.
 
 `NSSupportsLiveActivities` e `UIBackgroundModes: audio` vêm do `src-tauri/Info.plist` (o Tauri mescla no build).

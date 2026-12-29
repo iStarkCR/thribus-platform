@@ -3,9 +3,9 @@
  * 20261227_cortex_connections.sql. Quem conecta é a ponte (scripts/connections.mjs): o painel
  * só pede, abre a página do serviço e acompanha. A credencial nunca passa por aqui.
  */
+import { CONNECT_PATH } from '@/lib/authReturn';
 import { supabase } from '@/lib/supabase';
 
-export const CONNECT_PATH = '/conectar';
 export const SITE = 'https://thribus-platform.vercel.app';
 export const PAGE = 48;
 
