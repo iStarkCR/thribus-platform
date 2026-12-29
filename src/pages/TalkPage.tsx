@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useShallow } from 'zustand/react/shallow';
 import {
   Send, Crown, Loader2, Plus, FolderPlus, Folder, ChevronDown, ChevronRight, Trash2, MessageSquare,
-  Users, Check, Settings2, Mic, MicOff, Volume2, VolumeX, Pencil, Palette, FolderPlus as SubfolderIcon, Headphones, AudioLines, X, Cog, Paperclip, Square, Copy, RefreshCw, ArrowRight,
+  Users, Check, Settings2, Mic, Volume2, VolumeX, Pencil, Palette, FolderPlus as SubfolderIcon, Headphones, AudioLines, X, Cog, Paperclip, Square, Copy, RefreshCw, ArrowRight,
   ListChecks, Lightbulb, Clock, BarChart3, MoreVertical, Archive, Pin, History, Sparkles, Search,
   PanelLeftClose, PanelLeft, GitBranch, AlertTriangle, FileText, ChevronUp, Monitor, MessageCircle, Menu,
-  Maximize2, Minimize2, Reply, Columns2, Code2, GitPullRequest, AppWindow, BellPlus, CalendarPlus, NotebookPen, PanelRight, Workflow, FileDown, UserPlus } from 'lucide-react';
+  Maximize2, Minimize2, Reply, CornerDownRight, Columns2, Code2, GitPullRequest, AppWindow, BellPlus, CalendarPlus, NotebookPen, PanelRight, Workflow, FileDown, UserPlus } from 'lucide-react';
 import { useAppStore } from '@/hooks/useAppStore';
 import { useIsMobile } from '@/hooks/useIsMobile';
 import { useSession } from '@/hooks/useSession';
@@ -13,10 +14,11 @@ import { useVoice } from '@/hooks/useVoice';
 import { useComposerMenu, type PanelCommand } from '@/hooks/useComposerMenu';
 import { usePendingQuestion } from '@/hooks/usePendingQuestion';
 import { answerQuestion } from '@/services/chatInteraction';
-import { isStopPhrase, isNoise, mapVoiceState, ORB_FOLDER_NAME, ORB_SESSION_KEY, type VoiceState } from '@/hooks/useOrbConversation';
-import { VoiceController, type VoiceTurn } from '@/lib/voiceMode';
-import { RealtimeVoice, buildRealtimeInstructions } from '@/lib/realtimeVoice';
-import { isMacApp, onMainHidden, onQuickPinned, openAppWindow, voiceIsland } from '@/lib/native';
+import { ORB_FOLDER_NAME, ORB_SESSION_KEY } from '@/hooks/useOrbConversation';
+import { useVoiceCall } from '@/hooks/useVoiceCall';
+import { VoiceCallView } from '@/components/voice/VoiceCallView';
+import { VoicePill } from '@/components/voice/VoicePill';
+import { isMacApp, onMainHidden, openAppWindow } from '@/lib/native';
 import { AudioRecorderBar } from '@/components/voice/AudioRecorderBar';
 import { NeuralSphere } from '@/components/visual/NeuralSphere';
 import { CortexBrainBar, type BrainDraft } from '@/components/cortex/CortexBrainBar';
@@ -26,7 +28,7 @@ import { RoutingBadge } from '@/components/cortex/RoutingBadge';
 import { WorkFolderBar } from '@/components/cortex/WorkFolderBar';
 import { ThinkingActivity, MessageSteps, type StepAction } from '@/components/shared/ThinkingActivity';
 import { type RunEvent } from '@/services/runEvents';
-import { listMessages, sendMessage, cancelMessage, waitForReply, deleteMessagesFrom, subscribeChat, chatConfigured, improvePrompt, buildReplyContent, parseReply, summarizeForQuote, recordSentToDemands, retryTurn, type ChatMessage, type ChatMessageMeta, type ReplyRef } from '@/services/collaboratorChat';
+import { listMessages, sendMessage, cancelMessage, deleteMessagesFrom, subscribeChat, chatConfigured, improvePrompt, buildReplyContent, parseReply, summarizeForQuote, recordSentToDemands, retryTurn, type ChatMessage, type ChatMessageMeta, type ReplyRef } from '@/services/collaboratorChat';
 import { demandDescription, demandTitle } from '@/lib/demandContext';
 import { DemandCard, TeamAsk } from '@/components/chat/TeamHandoff';
 import { AttachmentChips } from '@/components/chat/AttachmentChips';
@@ -65,12 +67,13 @@ import { TranscriptModal } from '@/components/chat/TranscriptModal';
 import {
   listFolders, createFolder, updateFolder, deleteFolder, listSessions, getSession, ensureWorkFolder, createSession, renameSession, deleteSession, findSideSession, touchSession, moveSession, setSessionArchived, setSessionColor, setSessionTitleSize, setSessionPinned, setSessionWorkingDir, setSessionIsolate, isolatePreference, forkSession, requestCompaction,
   type ChatFolder, type ChatSession,
+  UNTITLED,
 } from '@/services/chatSessions';
 
 const FOLDER_COLORS = ['#6B8F5E', '#3b82f6', '#8b5cf6', '#ef4444', '#f59e0b', '#14b8a6', '#ec4899', '#64748b'];
 import { AgentInfoModal } from '@/components/agents/AgentInfoModal';
 import { AgentDetailModal } from '@/components/agents/AgentDetailModal';
-import { getVoiceConfig, ttsBlob, transcribeBlob, quickAck, greetLine, type VoiceConfig } from '@/services/voiceSkill';
+import { getVoiceConfig, ttsBlob, greetLine, type VoiceConfig } from '@/services/voiceSkill';
 import { plainImages } from '@/lib/generatedImage';
 import { isTurnMessage, runningRequest, waitingRequest } from '@/lib/chatTurn';
 import { addressed, lastSpeaker, ROOM_TURN } from '@/lib/room';
@@ -78,20 +81,7 @@ import { getCortexConfig, getSessionContextLimit, saveSessionContextLimit, getRo
 
 const BUKOWISKI_ID = 'bukowiski-thribus';
 
-// Motor do modo voz do painel: 'realtime' (OpenAI Realtime + Claude via tool) ou
-// 'classic' (VoiceController: VAD local → Whisper → Claude → TTS). Preferência local.
-type VoiceEngine = 'realtime' | 'classic';
-type PanelVoiceEngine = Pick<VoiceController, 'stop' | 'setMuted' | 'editTurn' | 'removeTurn'>;
 const BRIEFING_MARK = '[[briefing]]';
-const VOICE_ENGINE_KEY = 'thribus.voiceEngine';
-type VoiceLayout = 'full' | 'split';
-const VOICE_LAYOUT_KEY = 'thribus.voiceLayout';
-function loadVoiceLayout(): VoiceLayout {
-  try { return localStorage.getItem(VOICE_LAYOUT_KEY) === 'split' ? 'split' : 'full'; } catch { return 'full'; }
-}
-function loadVoiceEngine(): VoiceEngine {
-  try { return localStorage.getItem(VOICE_ENGINE_KEY) === 'classic' ? 'classic' : 'realtime'; } catch { return 'realtime'; }
-}
 
 /**
  * Chat com colaborador (estilo Claude): agente único no topo, lateral com
@@ -102,7 +92,6 @@ export function TalkPage() {
   const agents = useAppStore((s) => s.agents);
   const agentsLoading = useAppStore((s) => s.loading);
   const escalations = useAppStore((s) => s.escalations);
-  const setVoiceModeActive = useAppStore((s) => s.setVoiceModeActive);
   const setSttBusy = useAppStore((s) => s.setSttBusy);
   const { user } = useSession();
   const userId = user?.id ?? null;
@@ -284,67 +273,24 @@ export function TalkPage() {
 
   // ─── Skill de Voz ───────────────────────────────────────────────────────────
   const [voiceCfg, setVoiceCfg] = useState<VoiceConfig | null>(null);
-  const [voiceMode, setVoiceMode] = useState(false);
   const [recording, setRecording] = useState(false); // gravador de áudio (transcrição)
   const [speakingProvider, setSpeakingProvider] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const voiceModeRef = useRef(false);
   const wasListeningRef = useRef(false);
   const waitingRef = useRef(false); // já há mensagem do usuário aguardando resposta
   const voiceCfgRef = useRef<VoiceConfig | null>(null);
-  // Motor de voz do PAINEL — preso à conversa em que começou (voiceSessionId): a
-  // fala vira mensagem (is_voice) NELA, mesmo se você navegar pra outro chat no
-  // modo dividido. Separado do orbe.
-  const [panelVoiceState, setPanelVoiceState] = useState<VoiceState>('idle');
-  const [panelMuted, setPanelMuted] = useState(false); // mic pausado no modo voz
-  // Dynamic Island (app iOS): a Live Activity acompanha o modo voz — o iOS só a
-  // mostra na ilha quando você sai/minimiza o app.
-  const islandOnRef = useRef(false);
-  useEffect(() => {
-    if (!voiceMode || !agent) {
-      if (islandOnRef.current) { islandOnRef.current = false; voiceIsland('end'); }
-      return;
-    }
-    const phase = panelMuted ? 'muted' : panelVoiceState === 'thinking' ? 'thinking' : panelVoiceState === 'speaking' ? 'speaking' : panelVoiceState === 'talking' ? 'talking' : 'listening';
-    const label = panelMuted ? 'Mic pausado' : phase === 'thinking' ? 'Pensando' : phase === 'speaking' ? 'Respondendo' : phase === 'talking' ? 'Você falando' : 'Ouvindo';
-    voiceIsland(islandOnRef.current ? 'update' : 'start', phase, label, agent.name);
-    islandOnRef.current = true;
-  }, [voiceMode, panelVoiceState, panelMuted, agent]);
-  useEffect(() => () => { if (islandOnRef.current) voiceIsland('end'); }, []);
-  const [panelLevel, setPanelLevel] = useState(0); // energia do mic (esfera reativa)
-  const [panelPlayLevel, setPanelPlayLevel] = useState(0); // energia do TTS tocando
-  const playLevelRef = useRef(0);
-  const lastPlayAtRef = useRef(0);
-  const [panelTurns, setPanelTurns] = useState<VoiceTurn[]>([]); // fila de falas
-  const [expandedTurn, setExpandedTurn] = useState<string | null>(null); // item aberto na fila
-  const [editingTurn, setEditingTurn] = useState<string | null>(null); // item em edição
-  const [editTurnText, setEditTurnText] = useState('');
-  const panelVoiceRef = useRef<PanelVoiceEngine | null>(null);
-  const [voiceEngine, setVoiceEngine] = useState<VoiceEngine>(loadVoiceEngine);
-  const [voiceConnecting, setVoiceConnecting] = useState(false);
-  const [runningEngine, setRunningEngine] = useState<VoiceEngine>('realtime'); // pode cair pro clássico
-  // Layout: tela cheia (imersivo) ou dividido (voz numa coluna, chat navegável ao lado).
-  const [voiceLayout, setVoiceLayout] = useState<VoiceLayout>(loadVoiceLayout);
-  const voiceSplit = voiceLayout === 'split' && !isMobile;
-  // Celular: em vez de dividir, a voz "entra no notch" — pílula no topo, chat livre embaixo.
-  const voiceMini = voiceMode && voiceLayout === 'split' && isMobile;
-  const [voiceCaption, setVoiceCaption] = useState<{ user: string; assistant: string }>({ user: '', assistant: '' });
-  const [voiceSessionId, setVoiceSessionId] = useState<string | null>(null);
-  const voiceSessionIdRef = useRef<string | null>(null);
-  const panelAbortRef = useRef<AbortController | null>(null);
-  const levelRef = useRef(0);
-  const lastLevelAtRef = useRef(0);
-  // id da msg do usuário em processamento no modo voz — pra matar o claude na
-  // ponte quando pedir parada (senão a voz fecha mas o processo segue rodando).
-  const panelInflightRef = useRef<string | null>(null);
+  // Chamada de voz: vive acima das páginas (useVoiceCall). Aqui só se diz qual conversa está aberta.
+  const voiceCall = useVoiceCall(useShallow((s) => ({ active: s.active, view: s.view, sessionId: s.sessionId, title: s.title, createdId: s.createdId, speaking: s.playLevel > 0.03 })));
+  const voiceView = isMobile && voiceCall.view === 'split' ? 'float' : voiceCall.view;
+  const voiceSplit = voiceCall.active && voiceView === 'split';
+  const voiceMini = voiceCall.active && voiceView === 'float' && isMobile; // celular: pílula no topo
   const activeIdRef = useRef<string | null>(null);
-  useEffect(() => { voiceModeRef.current = voiceMode; }, [voiceMode]);
   // Quando a transcrição (push-to-talk) termina e não está no modo voz, libera o
   // wake word (sttBusy=false). Só dispara na transição ouvindo→parou, não no início.
   useEffect(() => {
     if (voice.listening) wasListeningRef.current = true;
-    else if (wasListeningRef.current && !voiceMode) { wasListeningRef.current = false; setSttBusy(false); }
-  }, [voice.listening, voiceMode, setSttBusy]);
+    else if (wasListeningRef.current && !voiceCall.active) { wasListeningRef.current = false; setSttBusy(false); }
+  }, [voice.listening, voiceCall.active, setSttBusy]);
   useEffect(() => { voiceCfgRef.current = voiceCfg; }, [voiceCfg]);
   useEffect(() => { activeIdRef.current = activeId; }, [activeId]);
   // Rascunho por conversa: ao trocar de sessão, guarda o que estava sendo digitado
@@ -382,204 +328,11 @@ export function TalkPage() {
     getRoutingForRefs(userIds).then(setRoutingMap).catch(() => {});
   }, [messages]);
 
-  // ─── Modo voz do painel ───────────────────────────────────────────────────────
-  const bindVoiceSession = (sid: string | null) => { voiceSessionIdRef.current = sid; setVoiceSessionId(sid); };
-  // Conversa do modo voz: a que estava aberta quando a voz começou; sem nenhuma,
-  // cria (promise compartilhada: falas simultâneas no realtime não criam duas).
-  const ensuringSessionRef = useRef<Promise<string | null> | null>(null);
-  const ensureVoiceSession = useCallback(async (): Promise<string | null> => {
-    if (voiceSessionIdRef.current) return voiceSessionIdRef.current;
-    if (!agent || !userId) return null;
-    if (!ensuringSessionRef.current) {
-      ensuringSessionRef.current = createSession(agent.id, userId, { workingDir: pendingWorkingDirRef.current, isolate: isolatePreference.get(), modelOverride: pendingBrainRef.current?.model, effortOverride: pendingBrainRef.current?.effort })
-        .then((s) => {
-          bindVoiceSession(s.id);
-          setSessions((prev) => [s, ...prev]);
-          // Só abre a conversa nova se você não está olhando outra no momento.
-          if (!activeIdRef.current) {
-            activeIdRef.current = s.id;
-            setActiveId(s.id);
-            setView('chat'); setChatMode(true);
-          }
-          return s.id;
-        })
-        .catch(() => null)
-        .finally(() => { ensuringSessionRef.current = null; });
-    }
-    return ensuringSessionRef.current;
-  }, [agent, userId]);
-
-  const panelSendAndAwait = useCallback(async (text: string): Promise<string> => {
-    if (!agent || !userId) return '';
-    const sid = await ensureVoiceSession();
-    if (!sid) return '';
-    let sent: ChatMessage;
-    try {
-      sent = await sendMessage(sid, agent.id, userId, text, undefined, true);
-      panelInflightRef.current = sent.id; // pra cancelar na ponte se pedir parada
-      await touchSession(sid);
-    } catch (e) {
-      useAppStore.getState().addToast('Falha ao enviar: ' + (e as Error).message, 'red');
-      return '';
-    }
-    // Espera a resposta DESTA mensagem (amarrada pelo id) — independe do chat que
-    // está na tela, então dá pra navegar entre conversas com a voz ligada.
-    const res = await waitForReply(sent, { timeoutMs: 240000, intervalMs: 800, signal: panelAbortRef.current?.signal });
-    if (panelInflightRef.current === sent.id) panelInflightRef.current = null;
-    return res.kind === 'done' ? res.content : '';
-  }, [agent, userId, ensureVoiceSession]);
-
-  function togglePanelMute() {
-    const next = !panelMuted;
-    setPanelMuted(next);
-    panelVoiceRef.current?.setMuted(next);
-  }
-  // Botão de mic da Dynamic Island (nativo) chama isto com o app em segundo plano.
-  const togglePanelMuteRef = useRef(togglePanelMute);
-  togglePanelMuteRef.current = togglePanelMute;
-  useEffect(() => {
-    if (!voiceMode) return;
-    const w = window as unknown as { __thribusVoice?: { toggleMute: () => void } };
-    w.__thribusVoice = { toggleMute: () => togglePanelMuteRef.current() };
-    return () => { delete w.__thribusVoice; };
-  }, [voiceMode]);
-
-  // Callbacks de nível/estado comuns aos dois motores (esfera reativa).
-  const onPanelLevel = (rms: number) => {
-    // Esfera reativa à voz (estilo CORTEX): suaviza e atualiza throttled (~12fps).
-    const norm = Math.min(1, rms / 0.25);
-    levelRef.current = levelRef.current * 0.7 + norm * 0.3;
-    const now = performance.now();
-    if (now - lastLevelAtRef.current > 80) { lastLevelAtRef.current = now; setPanelLevel(levelRef.current); }
-  };
-  const onPanelPlaybackLevel = (rms: number) => {
-    const norm = Math.min(1, rms / 0.18);
-    playLevelRef.current = playLevelRef.current * 0.6 + norm * 0.4;
-    const now = performance.now();
-    if (now - lastPlayAtRef.current > 70) { lastPlayAtRef.current = now; setPanelPlayLevel(playLevelRef.current); }
-  };
-
-  function startPanelVoice(engine: VoiceEngine = voiceEngine) {
-    if (panelVoiceRef.current || !agent) return;
-    bindVoiceSession(activeIdRef.current);
-    panelAbortRef.current = new AbortController();
-    setVoiceCaption({ user: '', assistant: '' });
-    if (engine === 'realtime') { void startRealtimeVoice(); return; }
-    startClassicVoice();
-  }
-
-  async function startRealtimeVoice(): Promise<RealtimeVoice | null> {
-    if (panelVoiceRef.current || !agent || !userId) return null;
-    setVoiceMode(true); voiceModeRef.current = true; setVoiceModeActive(true); setPanelMuted(false);
-    setRunningEngine('realtime');
-    const ctrl = new RealtimeVoice({
-      agentId: agent.id,
-      userId,
-      instructions: buildRealtimeInstructions({ userName: rawName, context: messages }),
-      ensureSessionId: ensureVoiceSession,
-      onState: (s) => setPanelVoiceState(mapVoiceState(s)),
-      onLevel: onPanelLevel,
-      onPlaybackLevel: onPanelPlaybackLevel,
-      onTurns: (turns) => setPanelTurns(turns),
-      onCaption: (c) => setVoiceCaption((prev) => (c.role === 'user' ? { user: c.text, assistant: '' } : { ...prev, assistant: c.text })),
-      onError: (e) => useAppStore.getState().addToast(e.message, 'red'),
-      onEnd: () => { if (panelVoiceRef.current === ctrl) stopPanelVoice(); },
-    });
-    panelVoiceRef.current = ctrl;
-    setVoiceConnecting(true);
-    try {
-      await ctrl.start();
-      return panelVoiceRef.current === ctrl ? ctrl : null;
-    } catch (e) {
-      if (panelVoiceRef.current !== ctrl) return null; // usuário fechou durante a conexão
-      panelVoiceRef.current = null;
-      useAppStore.getState().addToast(`Voz em tempo real indisponível (${(e as Error).message}) — usando o modo clássico.`, 'amber');
-      startClassicVoice();
-      return null;
-    } finally {
-      setVoiceConnecting(false);
-    }
-  }
-
-  function switchVoiceEngine() {
-    const next: VoiceEngine = runningEngine === 'realtime' ? 'classic' : 'realtime';
-    const sid = voiceSessionIdRef.current;
-    setVoiceEngine(next);
-    try { localStorage.setItem(VOICE_ENGINE_KEY, next); } catch { /* noop */ }
-    stopPanelVoice();
-    startPanelVoice(next);
-    if (sid) bindVoiceSession(sid); // troca de motor mantém a mesma conversa
-  }
-
-  function toggleVoiceLayout() {
-    const next: VoiceLayout = voiceLayout === 'split' ? 'full' : 'split';
-    setVoiceLayout(next);
-    try { localStorage.setItem(VOICE_LAYOUT_KEY, next); } catch { /* noop */ }
-  }
-
-  function openVoiceConversation() {
-    const sid = voiceSessionIdRef.current;
-    if (!sid) return;
-    activeIdRef.current = sid;
-    setActiveId(sid);
-    setView('chat'); setChatMode(true);
-  }
-
-  function startClassicVoice() {
-    if (panelVoiceRef.current || !agent) return;
-    setVoiceMode(true); voiceModeRef.current = true; setVoiceModeActive(true); setPanelMuted(false);
-    setRunningEngine('classic');
-    const aid = agent.id;
-    const ctrl = new VoiceController({
-      transcribe: async (b) => (await transcribeBlob(aid, b)) ?? '',
-      tts: (t) => ttsBlob(aid, t),
-      sendAndAwait: panelSendAndAwait,
-      quickAck: (t) => quickAck(aid, t),
-      isNoise,
-      isStopPhrase, // barge-in: "parar"/"Bukowiski parar" corta a resposta no meio
-      // Interrompeu com um pedido novo (não "parar") → enfileira e confirma:
-      bargeAck: 'Beleza, anotei. Termino isso e já já vejo seu pedido.',
-      onState: (s) => setPanelVoiceState(mapVoiceState(s)),
-      onLevel: onPanelLevel,
-      onPlaybackLevel: onPanelPlaybackLevel,
-      onTurns: (turns) => setPanelTurns(turns),
-      onTranscript: (t) => { setVoiceCaption({ user: t, assistant: '' }); if (isStopPhrase(t)) stopPanelVoice(); },
-      onReply: (t) => setVoiceCaption((prev) => ({ ...prev, assistant: t })),
-      onError: (e) => useAppStore.getState().addToast(e.message, 'red'),
-    });
-    panelVoiceRef.current = ctrl;
-    ctrl.start();
-  }
-  function stopPanelVoice() {
-    // "Parar" também MATA o processo na ponte (senão o claude segue rodando).
-    const inflight = panelInflightRef.current;
-    panelInflightRef.current = null;
-    if (inflight) cancelMessage(inflight).catch(() => { /* best-effort */ });
-    panelVoiceRef.current?.stop();
-    panelVoiceRef.current = null;
-    panelAbortRef.current?.abort();
-    panelAbortRef.current = null;
-    bindVoiceSession(null);
-    setVoiceCaption({ user: '', assistant: '' });
-    levelRef.current = 0; setPanelLevel(0); playLevelRef.current = 0; setPanelPlayLevel(0); setPanelTurns([]); setEditingTurn(null); setExpandedTurn(null);
-    setPanelVoiceState('idle');
-    setVoiceMode(false); voiceModeRef.current = false; setVoiceModeActive(false);
-  }
-
-  // A janela fechada só some, e a voz da janela rápida usa o mesmo microfone: esta para, a tarefa segue.
-  useEffect(() => {
-    const stopListening = () => {
-      if (!panelVoiceRef.current) return;
-      panelInflightRef.current = null;
-      stopPanelVoice();
-    };
-    const offs = [onMainHidden(() => { setRecording(false); stopListening(); }), onQuickPinned((pinned) => { if (pinned) stopListening(); })];
-    return () => offs.forEach((off) => off());
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Limpa o flag global de modo voz + para o motor ao sair da página.
-  useEffect(() => () => { panelVoiceRef.current?.stop(); panelVoiceRef.current = null; setVoiceModeActive(false); }, [setVoiceModeActive]);
+  // ─── Chamada de voz ───────────────────────────────────────────────────────────
+  const voiceDraft = () => ({ workingDir: pendingWorkingDirRef.current, isolate: isolatePreference.get(), modelOverride: pendingBrainRef.current?.model, effortOverride: pendingBrainRef.current?.effort });
+  const startVoice = () => { void useVoiceCall.getState().start({ draft: voiceDraft }); };
+  // A janela fechada só some: sem isto o gravador seguiria ligado.
+  useEffect(() => onMainHidden(() => setRecording(false)), []);
 
   useEffect(() => {
     if (!agentId) return;
@@ -714,12 +467,35 @@ export function TalkPage() {
     if (last.role === 'assistant' && last.status === 'done' && last.id !== spokenRef.current) {
       spokenRef.current = last.id;
       // No modo voz o VoiceController já fala a resposta — aqui só o TTS de texto.
-      if (ttsOn && !voiceModeRef.current) speakReply(last.content, undefined, last.agentId);
+      if (ttsOn && !useVoiceCall.getState().active) speakReply(last.content, undefined, last.agentId);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [messages, ttsOn]);
 
   const active = sessions.find((s) => s.id === activeId) ?? null;
+  const openTitle = active ? sessionSource(active.title, active.source).clean : null;
+  useEffect(() => {
+    if (agentId) useVoiceCall.getState().setOpen({ sessionId: activeId, agentId, title: openTitle });
+  }, [agentId, activeId, openTitle]);
+  useEffect(() => () => useVoiceCall.getState().leaveChat(), []);
+  // A primeira fala criou a conversa: entra na lista e abre, se nenhuma outra estiver aberta.
+  useEffect(() => {
+    const id = voiceCall.createdId;
+    if (!id || sessionsRef.current.some((s) => s.id === id)) return;
+    getSession(id).then((s) => {
+      if (!s || s.agentId !== agentId) return;
+      setSessions((prev) => (prev.some((x) => x.id === s.id) ? prev : [s, ...prev]));
+      if (!activeIdRef.current) void enterConversation(s.id);
+    }).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [voiceCall.createdId]);
+  // Conversa vazia ganha o nome da primeira fala; o chat aparece assim que a voz escreve nele.
+  useEffect(() => {
+    const { sessionId, title } = voiceCall;
+    if (title) setSessions((prev) => (prev.some((s) => s.id === sessionId && s.title === UNTITLED) ? prev.map((s) => (s.id === sessionId ? { ...s, title } : s)) : prev));
+  }, [voiceCall.sessionId, voiceCall.title]); // eslint-disable-line react-hooks/exhaustive-deps
+  const voiceWrote = voiceCall.active && activeId !== null && voiceCall.sessionId === activeId && messages.length > 0;
+  useEffect(() => { if (voiceWrote) { setView('chat'); setChatMode(true); } }, [voiceWrote]);
   // Só mostra a CONVERSA quando o usuário foi explicitamente pra ela (view='chat'),
   // há sessão ativa E ela tem mensagens. Senão o orbe é a tela — nunca branco/fantasma.
   const inChat = view === 'chat' && activeId != null && messages.length > 0;
@@ -846,9 +622,9 @@ export function TalkPage() {
     document.documentElement.classList.toggle('chat-busy', waiting);
   }, [waiting]);
   useEffect(() => {
-    const speaking = speakingProvider || voice.speaking || panelPlayLevel > 0.03;
+    const speaking = speakingProvider || voice.speaking || voiceCall.speaking;
     document.documentElement.classList.toggle('chat-speaking', speaking);
-  }, [speakingProvider, voice.speaking, panelPlayLevel]);
+  }, [speakingProvider, voice.speaking, voiceCall.speaking]);
   useEffect(() => () => { document.documentElement.classList.remove('chat-busy', 'chat-speaking'); }, []);
 
   // Saudação dinâmica POR CONTEXTO — só no orbe (não no chat). Relembra a última
@@ -1069,22 +845,8 @@ export function TalkPage() {
       : 'Monte o briefing de como está a sua área agora, com dados reais (o que precisa de atenção, pendências, próximos passos). ')
       + 'Formato pra LEITURA no chat: comece por "## Atenção agora" (só o que pede ação, com o porquê), depois uma seção "##" por frente, '
       + 'bullets curtos com números concretos, e feche com "## Próximos passos". Sem enrolação; nada inventado — se não conseguir um dado, diga.';
-    const freshSession = !activeIdRef.current && !voiceSessionIdRef.current;
-    let ctrl = panelVoiceRef.current;
-    if (!ctrl) {
-      bindVoiceSession(activeIdRef.current);
-      panelAbortRef.current = new AbortController();
-      setVoiceCaption({ user: '', assistant: '' });
-      ctrl = await startRealtimeVoice();
-    }
-    if (!(ctrl instanceof RealtimeVoice)) {
-      // Sem tempo real (fallback clássico ou falhou): briefing no chat + leitura em voz.
-      if (panelVoiceRef.current) stopPanelVoice();
-      setTtsOn(true);
-      void send(pedido);
-      return;
-    }
-    void ctrl.runTask({
+    const freshSession = !activeIdRef.current && !useVoiceCall.getState().sessionId;
+    const narrated = await useVoiceCall.getState().runTask({
       label: 'Briefing do dia',
       pedido,
       announce: 'Diga em UMA frase curta e natural que vai puxar o briefing do dia agora. Não cite nenhum dado.',
@@ -1095,7 +857,12 @@ export function TalkPage() {
         void renameSession(sid, 'Briefing do dia').catch(() => {});
         setSessions((prev) => prev.map((x) => (x.id === sid ? { ...x, title: 'Briefing do dia' } : x)));
       },
-    });
+    }, voiceDraft);
+    if (narrated) return;
+    // Sem tempo real (fallback clássico ou falhou): briefing no chat + leitura em voz.
+    useVoiceCall.getState().hangUp();
+    setTtsOn(true);
+    void send(pedido);
   }
 
   async function enterConversation(id: string) {
@@ -1197,6 +964,7 @@ export function TalkPage() {
     const side = await findSideSession(id).catch(() => null); // some junto com a principal
     await deleteSession(id);
     dropRuns(id);
+    useVoiceCall.getState().dropSession(id);
     if (side) dropRuns(side.id);
     setSessions((prev) => prev.filter((s) => s.id !== id));
     if (activeId === id) { setActiveId(null); setMessages([]); setView('orb'); }
@@ -1581,8 +1349,8 @@ export function TalkPage() {
   };
   const lastReplyId = [...messages].reverse().find((m) => m.role === 'assistant' && m.status === 'done')?.id ?? '';
   const codePanelOn = Boolean(inChat && active && codeOpen);
-  const beside = !isMobile && inChat && !(voiceMode && voiceSplit) ? sessions.find((s) => s.id === besideId && s.id !== activeId) ?? null : null;
-  const artifactDocked = Boolean(inChat && artifact && !codePanelOn && !beside && sideFor !== activeId && !(voiceMode && voiceSplit));
+  const beside = !isMobile && inChat && !voiceSplit ? sessions.find((s) => s.id === besideId && s.id !== activeId) ?? null : null;
+  const artifactDocked = Boolean(inChat && artifact && !codePanelOn && !beside && sideFor !== activeId && !voiceSplit);
   const wideAside = codePanelOn || Boolean(beside) || artifactDocked || Boolean(inChat && active && sideFor === active.id); // tela estreita: ocupa o lugar da lista de conversas
   const openPath = useOpenPath(activeId, Boolean(active?.workingDir));
   const fileDrop = useFileDrop((e) => { void dropFiles(e); });
@@ -1603,7 +1371,7 @@ export function TalkPage() {
       { id: 'atalho', label: 'Rodar um Atalho do Mac', hint: 'app Atalhos', icon: <Workflow size={15} />, keywords: ['atalho', 'shortcut', 'automacao'], run: () => setMacDialog({ kind: 'shortcut', input: '' }) },
     ] : []),
     { id: 'agendar', label: 'Agendar rotina', hint: 'repetir no tempo', icon: <Clock size={15} />, keywords: ['agendar', 'rotina', 'schedule', 'cron'], run: () => setRoutineOpen(true) },
-    { id: 'voz', label: 'Modo voz', hint: 'conversar falando', icon: <AudioLines size={15} />, keywords: ['voz', 'voice', 'falar', 'audio'], run: () => startPanelVoice() },
+    { id: 'voz', label: 'Modo voz', hint: 'conversar falando', icon: <AudioLines size={15} />, keywords: ['voz', 'voice', 'falar', 'audio'], run: () => startVoice() },
     { id: 'usage', label: 'Uso do contexto', hint: 'quanto da janela já usei', icon: <BarChart3 size={15} />, keywords: ['usage', 'uso', 'contexto', 'context', 'tokens', 'janela'], run: () => {
       const tokens = active?.contextTokens ?? 0;
       Promise.all([getCortexConfig(), active ? getSessionContextLimit(active.id) : Promise.resolve(null)]).then(([c, own]) => {
@@ -1824,7 +1592,7 @@ export function TalkPage() {
 
           <div className="flex items-center gap-1 md:gap-2 shrink-0">
             {/* Celular: voz em destaque + ⋯ com o resto (orbe, busca, uso, colaboradores) */}
-            <button onClick={() => startPanelVoice()} aria-label="Modo voz" className="md:hidden w-11 h-11 rounded-xl bg-brand/12 text-brand-bright inline-flex items-center justify-center active:scale-95 transition-transform">
+            <button onClick={() => startVoice()} aria-label="Modo voz" className="md:hidden w-11 h-11 rounded-xl bg-brand/12 text-brand-bright inline-flex items-center justify-center active:scale-95 transition-transform">
               <Headphones size={20} />
             </button>
             <div className="relative md:hidden">
@@ -1876,7 +1644,7 @@ export function TalkPage() {
                 <span className="max-w-0 group-hover/seg:max-w-[120px] group-hover/seg:ml-1.5 overflow-hidden whitespace-nowrap text-[12px] font-semibold transition-all duration-200">Uso</span>
               </button>
               <button
-                onClick={() => startPanelVoice()}
+                onClick={() => startVoice()}
                 title="Modo voz — conversa falando nesta conversa"
                 className="group/seg h-8 px-1.5 flex items-center rounded-xl text-creme-mute hover:text-brand-bright hover:bg-brand/10 active:scale-90 transition-all"
               >
@@ -2101,7 +1869,7 @@ export function TalkPage() {
                         className="flex-1 resize-none bg-transparent py-1 text-[15px] leading-[1.5] text-creme placeholder-creme-faint focus:outline-none"
                       />
                       <button onClick={() => heroFileRef.current?.click()} title="Anexar arquivo — img · PDF · vídeo" className="w-9 h-9 rounded-xl flex items-center justify-center text-creme-faint hover:text-creme hover:bg-surface-hover transition-colors"><Paperclip size={17} /></button>
-                      <button onClick={() => startPanelVoice()} title="Modo voz" className="w-9 h-9 rounded-xl flex items-center justify-center text-creme-faint hover:text-creme hover:bg-surface-hover transition-colors"><Headphones size={17} /></button>
+                      <button onClick={() => startVoice()} title="Modo voz" className="w-9 h-9 rounded-xl flex items-center justify-center text-creme-faint hover:text-creme hover:bg-surface-hover transition-colors"><Headphones size={17} /></button>
                       <button onClick={() => setRecording(true)} title="Gravar áudio" className="w-9 h-9 rounded-xl flex items-center justify-center text-creme-faint hover:text-creme hover:bg-surface-hover transition-colors"><Mic size={17} /></button>
                       <button onClick={() => send()} disabled={sending || uploading > 0 || (!input.trim() && attachments.length === 0)} className="w-10 h-10 rounded-xl bg-brand text-white flex items-center justify-center shrink-0 disabled:opacity-40 hover:bg-brand-bright transition-colors">{sending ? <Loader2 size={17} className="animate-spin" /> : <Send size={17} />}</button>
                     </div>
@@ -2285,6 +2053,9 @@ export function TalkPage() {
                     )}
                     {m.meta?.plan && (
                       <span className="flex items-center gap-1 mr-0.5 text-[11px] font-semibold text-creme-faint"><Lightbulb size={12} className="text-brand-bright" /> Modo plano</span>
+                    )}
+                    {m.meta?.from_chat && (
+                      <span className="flex items-center gap-1 mr-0.5 text-[11px] font-semibold text-creme-faint"><CornerDownRight size={12} className="text-brand-bright" /> Pedida em {m.meta.from_chat.title ? `“${m.meta.from_chat.title}”` : 'outra conversa'}</span>
                     )}
                     {m.meta?.type === 'pr_fix' && (
                       <span className="flex items-center gap-1 mr-0.5 text-[11px] font-semibold text-creme-faint"><GitPullRequest size={12} className="text-brand-bright" /> Pedido automático do PR</span>
@@ -2771,213 +2542,11 @@ export function TalkPage() {
         />
       )}
 
-      {/* Modo voz — tela cheia imersiva (estilo CORTEX) ou coluna à direita
-          (dividido: o chat continua navegável ao lado). */}
-      {/* Modo voz minimizado (celular): pílula colada no notch, estilo Dynamic Island.
-          Toque abre a voz em tela cheia; mic e encerrar à mão. */}
-      {voiceMini && (() => {
-        const color = panelVoiceState === 'thinking' ? '244 194 103' : panelVoiceState === 'speaking' ? '127 176 245' : '124 217 154';
-        const label = panelVoiceState === 'speaking' ? 'Respondendo' : panelVoiceState === 'thinking' ? 'Pensando' : panelVoiceState === 'talking' ? 'Você falando' : panelMuted ? 'Mic pausado' : 'Ouvindo';
-        const lvl = panelVoiceState === 'speaking' ? panelPlayLevel : panelLevel;
-        return (
-          <div className="absolute top-1.5 left-1/2 -translate-x-1/2 z-[66] flex items-center gap-1 h-10 pl-1.5 pr-1 rounded-full bg-black border border-white/10 shadow-[0_8px_24px_-8px_rgba(0,0,0,0.8)]">
-            <button onClick={toggleVoiceLayout} title="Abrir o modo voz" className="flex items-center gap-2 pr-1">
-              <span className="relative w-7 h-7 rounded-full flex items-center justify-center" style={{ background: `radial-gradient(circle, rgba(${color}/0.9) 0%, rgba(${color}/0.25) 70%)`, transform: `scale(${1 + lvl * 0.35})`, transition: 'transform 80ms linear' }}>
-                <span className="w-2 h-2 rounded-full bg-white/90" />
-              </span>
-              <span className="text-[12px] font-semibold whitespace-nowrap" style={{ color: `rgb(${color})` }}>{label}</span>
-              <span className="flex items-end gap-[2px] h-4">
-                {[0.55, 1, 0.7, 0.85].map((k, i) => (
-                  <span key={i} className="w-[3px] rounded-full" style={{ height: `${Math.max(3, Math.min(16, 3 + lvl * 16 * k))}px`, background: `rgb(${color})` }} />
-                ))}
-              </span>
-            </button>
-            <button onClick={togglePanelMute} title={panelMuted ? 'Religar o microfone' : 'Pausar o microfone'} className={`w-8 h-8 rounded-full flex items-center justify-center ${panelMuted ? 'text-semantic-red' : 'text-white/70'}`}>
-              {panelMuted ? <MicOff size={15} /> : <Mic size={15} />}
-            </button>
-            <button onClick={stopPanelVoice} title="Encerrar o modo voz" className="w-8 h-8 rounded-full flex items-center justify-center text-white/70">
-              <X size={15} />
-            </button>
-          </div>
-        );
-      })()}
-
-      {voiceMode && !voiceMini && (
-        <div
-          className={voiceSplit
-            ? 'relative shrink-0 w-[min(420px,36vw)] min-h-0 border-l border-default flex flex-col items-center justify-start pt-24 overflow-hidden'
-            : 'fixed inset-0 z-[65] flex flex-col items-center justify-center overflow-hidden'}
-          style={{ background: 'radial-gradient(ellipse at center, #142e1f 0%, #040805 76%)' }}
-        >
-          <style>{`@keyframes orbDot{0%,100%{opacity:.2;transform:scaleY(1)}50%{opacity:1;transform:scaleY(2.4)}}`}</style>
-
-          {/* Topo: rótulo + mutar mic + fechar */}
-          <div className={`absolute top-0 inset-x-0 h-16 flex items-center justify-between gap-2 ${voiceSplit ? 'px-4' : 'px-7'}`}>
-            <div className="min-w-0 truncate text-[11px] font-semibold uppercase tracking-[0.35em] text-creme-faint">Modo voz{voiceConnecting ? ' · conectando' : ''}{panelMuted ? ' · mic pausado' : ''}</div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                onClick={toggleVoiceLayout}
-                title={isMobile ? 'Minimizar pro topo (chat livre, voz segue ouvindo)' : voiceSplit ? 'Tela cheia' : 'Dividir com o chat (voz ao lado, chat navegável)'}
-                className="w-9 h-9 rounded-full border border-default bg-surface-1/60 backdrop-blur text-creme-mute hover:text-creme hover:bg-surface-hover flex items-center justify-center transition-colors"
-              >
-                {isMobile ? <Minimize2 size={16} /> : voiceSplit ? <Maximize2 size={16} /> : <Columns2 size={16} />}
-              </button>
-              <button
-                onClick={switchVoiceEngine}
-                disabled={voiceConnecting}
-                title={runningEngine === 'realtime' ? 'Tempo real (OpenAI Realtime). Clique pra usar o modo clássico.' : 'Modo clássico (Whisper + TTS). Clique pra usar tempo real.'}
-                className="h-9 px-3 rounded-full border border-default bg-surface-1/60 backdrop-blur text-[11px] font-semibold uppercase tracking-[0.2em] text-creme-mute hover:text-creme hover:bg-surface-hover disabled:opacity-50 transition-colors"
-              >
-                {runningEngine === 'realtime' ? (voiceSplit ? 'Real' : 'Tempo real') : 'Clássico'}
-              </button>
-              <button
-                onClick={togglePanelMute}
-                title={panelMuted ? 'Religar o microfone' : 'Pausar o microfone (ele não escuta)'}
-                className={`w-9 h-9 rounded-full border backdrop-blur flex items-center justify-center transition-colors ${panelMuted ? 'border-semantic-red/50 bg-semantic-red/15 text-semantic-red' : 'border-default bg-surface-1/60 text-creme-mute hover:text-creme hover:bg-surface-hover'}`}
-              >
-                {panelMuted ? <MicOff size={17} /> : <Mic size={17} />}
-              </button>
-              <button
-                onClick={stopPanelVoice}
-                title="Encerrar o modo voz"
-                className="w-9 h-9 rounded-full border border-default bg-surface-1/60 backdrop-blur text-creme-mute hover:text-creme hover:bg-surface-hover flex items-center justify-center transition-colors"
-              >
-                <X size={17} />
-              </button>
-            </div>
-          </div>
-
-          {/* Esfera central + status — reage à voz (nível do mic) e muda de COR por
-              estado, igual ao CORTEX: verde (ouvindo/falando) → âmbar (pensando) →
-              azul (respondendo). */}
-          {(() => {
-            const hue = panelVoiceState === 'thinking' ? -62 : panelVoiceState === 'speaking' ? 95 : 0;
-            const color = panelVoiceState === 'thinking' ? '244 194 103' : panelVoiceState === 'speaking' ? '127 176 245' : '124 217 154';
-            const label = panelVoiceState === 'speaking' ? 'Respondendo' : panelVoiceState === 'thinking' ? 'Pensando' : panelVoiceState === 'talking' ? 'Você falando' : 'Ouvindo';
-            const talking = panelVoiceState === 'talking';
-            const responding = panelVoiceState === 'speaking';
-            const reacting = talking || responding;
-            // Você falando → reage ao mic. Ele respondendo → reage ao áudio REAL do TTS.
-            const intensity = responding ? 0.6 + panelPlayLevel * 0.4 : panelVoiceState === 'thinking' ? 0.5 : 0.4 + panelLevel * 0.55;
-            const sphereScale = talking ? 1 + panelLevel * 0.16 : responding ? 1 + panelPlayLevel * 0.22 : 1;
-            const sphereAnim = undefined;
-            return (
-              <div className="relative z-10 flex flex-col items-center gap-8">
-                <style>{`@keyframes orbSpin{to{transform:rotate(360deg)}}@keyframes voiceBreathe{0%,100%{transform:scale(1)}50%{transform:scale(1.06)}}@keyframes voiceRipple{0%{transform:scale(0.9);opacity:.55}100%{transform:scale(1.7);opacity:0}}`}</style>
-                <div className={`relative aspect-square ${voiceSplit ? 'w-[min(26vw,260px)]' : 'w-[min(84vmin,760px)]'}`}>
-                  {/* Ondas (ripple) emanando — quando você fala ou ele responde */}
-                  {reacting && [0, 1, 2].map((i) => (
-                    <span key={i} className="absolute inset-0 rounded-full border-2 pointer-events-none" style={{ borderColor: `rgba(${color}/0.5)`, animation: `voiceRipple ${responding ? 1.9 : 1.5}s ease-out ${i * 0.55}s infinite` }} />
-                  ))}
-                  <div
-                    className="absolute inset-0 rounded-full overflow-hidden transition-[filter,transform] duration-300"
-                    style={{ WebkitMaskImage: 'radial-gradient(circle, #000 86%, transparent 99%)', maskImage: 'radial-gradient(circle, #000 86%, transparent 99%)', filter: hue ? `hue-rotate(${hue}deg)` : undefined, transform: `scale(${sphereScale})`, animation: sphereAnim }}
-                  >
-                    <NeuralSphere className="absolute inset-0" intensity={intensity} interactionMultiplier={0} parallaxMultiplier={0} ambient={false} />
-                  </div>
-                  <div className="absolute -inset-6 rounded-full pointer-events-none transition-all duration-500" style={{ background: `radial-gradient(circle, rgba(${color}/${reacting ? 0.32 : 0.22}) 0%, transparent 66%)` }} />
-                  <div className="absolute -inset-[7%] rounded-full border border-dashed pointer-events-none" style={{ borderColor: `rgba(${color}/0.3)`, animation: 'orbSpin 18s linear infinite' }} />
-                </div>
-                <div className="flex items-center gap-2.5 px-5 py-2 rounded-full border backdrop-blur transition-all duration-300" style={{ borderColor: `rgba(${color}/0.4)`, background: `rgba(${color}/0.08)` }}>
-                  <span className="w-2 h-2 rounded-full animate-pulse" style={{ background: `rgb(${color})` }} />
-                  <span className="text-[12px] font-semibold uppercase tracking-[0.3em]" style={{ color: `rgb(${color})` }}>{label}</span>
-                </div>
-                {voiceSplit && voiceSessionId && voiceSessionId !== activeId && (
-                  <button onClick={openVoiceConversation} className="flex items-center gap-1.5 text-[12px] text-brand-bright hover:underline">
-                    <MessageSquare size={13} /> Voltar à conversa da voz
-                  </button>
-                )}
-              </div>
-            );
-          })()}
-
-          {/* Legenda ao vivo — o que você disse e o que ele está falando. */}
-          {(voiceCaption.user || voiceCaption.assistant) && (
-            <div className={voiceSplit
-              ? 'relative z-10 mt-6 w-full px-5 space-y-2 text-center'
-              : 'absolute bottom-8 right-7 z-10 w-[min(440px,40vw)] space-y-2 text-right'}
-            >
-              {voiceCaption.user && <div className="text-[13px] leading-snug text-white/50">Você: {captionTail(voiceCaption.user, 160)}</div>}
-              {voiceCaption.assistant && <div className="text-[15px] leading-relaxed text-white/90">{captionTail(voiceCaption.assistant, 320)}</div>}
-            </div>
-          )}
-
-          {/* Fila de falas — canto inferior esquerdo. Clique no item pra ver o texto
-              completo. Mostra o que está processando agora e o que está na fila. */}
-          {panelTurns.length > 0 && (() => {
-            const pend = panelTurns.filter((t) => t.status !== 'done').length;
-            return (
-            <div className={`absolute z-10 flex flex-col gap-2 ${voiceSplit ? 'bottom-4 left-4 right-4' : 'bottom-8 left-7 w-[min(440px,48vw)]'}`}>
-              <div className="flex items-center gap-2 text-[12px] font-bold uppercase tracking-[0.22em] text-white/85">
-                <ListChecks size={15} className="text-brand-bright" />
-                Fila {pend > 0 && <span className="ml-0.5 px-2 py-0.5 rounded-full bg-brand text-white text-[11px]">{pend} pendente{pend > 1 ? 's' : ''}</span>}
-              </div>
-              <div className={`flex flex-col gap-2 overflow-y-auto pr-1 ${voiceSplit ? 'max-h-[28vh]' : 'max-h-[52vh]'}`}>
-                {panelTurns.map((t) => {
-                  const done = t.status === 'done';
-                  const queued = t.status === 'queued';
-                  const editing = editingTurn === t.id;
-                  // Etapa NA FILA em edição → textarea + salvar/remover.
-                  if (queued && editing) {
-                    return (
-                      <div key={t.id} className="flex flex-col gap-2 px-3.5 py-3 rounded-xl border border-brand-bright/60 bg-[#16241a]">
-                        <div className="text-[10px] font-bold uppercase tracking-[0.18em] text-brand-bright">Editar etapa</div>
-                        <textarea
-                          value={editTurnText}
-                          onChange={(e) => setEditTurnText(e.target.value)}
-                          rows={3}
-                          autoFocus
-                          className="w-full resize-none rounded-lg bg-black/60 border border-default px-3 py-2 text-[14px] text-white leading-relaxed focus:outline-none focus:border-brand-bright"
-                        />
-                        <div className="flex items-center gap-2">
-                          <button onClick={() => { panelVoiceRef.current?.editTurn(t.id, editTurnText.trim()); setEditingTurn(null); }} disabled={!editTurnText.trim()} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-brand text-white text-[12px] font-semibold disabled:opacity-40 hover:bg-brand-bright transition-colors"><Check size={13} /> Salvar</button>
-                          <button onClick={() => setEditingTurn(null)} className="px-3 py-1.5 rounded-lg border border-default text-creme-mute text-[12px] hover:text-creme transition-colors">Cancelar</button>
-                          <button onClick={() => { panelVoiceRef.current?.removeTurn(t.id); setEditingTurn(null); }} title="Remover da fila" className="ml-auto w-8 h-8 rounded-lg border border-semantic-red/40 text-semantic-red flex items-center justify-center hover:bg-semantic-red/15 transition-colors"><Trash2 size={14} /></button>
-                        </div>
-                      </div>
-                    );
-                  }
-                  const open = expandedTurn === t.id;
-                  return (
-                    <div
-                      key={t.id}
-                      className={`flex items-start gap-2.5 px-3.5 py-3 rounded-xl border transition-colors ${t.status === 'processing' ? 'border-brand-bright/60 bg-[#16241a]' : done ? 'border-white/10 bg-black/70' : 'border-brand/30 bg-black/80'}`}
-                    >
-                      {t.status === 'processing'
-                        ? <Loader2 size={16} className="text-brand-bright animate-spin shrink-0 mt-0.5" />
-                        : done
-                          ? <Check size={16} className="text-brand-bright shrink-0 mt-0.5" />
-                          : <Clock size={16} className="text-brand-bright shrink-0 mt-0.5" />}
-                      <button onClick={() => setExpandedTurn(open ? null : t.id)} className="min-w-0 flex-1 text-left">
-                        <div className={`text-[10px] font-bold uppercase tracking-[0.18em] mb-1 ${done ? 'text-white/45' : 'text-brand-bright'}`}>
-                          {t.status === 'processing' ? 'Respondendo' : done ? 'Feito' : 'Na fila'}
-                        </div>
-                        <span className={`block text-[14px] leading-relaxed ${done ? 'text-white/60' : 'text-white'} ${open ? 'whitespace-pre-wrap' : 'truncate'}`}>{t.text}</span>
-                        <div className="text-[10px] text-white/40 mt-1">{open ? 'tocar pra recolher' : 'tocar pra ver tudo'}</div>
-                      </button>
-                      {queued && (
-                        <button onClick={() => { setEditingTurn(t.id); setEditTurnText(t.text); }} title="Editar etapa" className="shrink-0 w-8 h-8 rounded-lg border border-brand/40 text-brand-bright flex items-center justify-center hover:bg-brand/15 transition-colors">
-                          <Pencil size={13} />
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-            );
-          })()}
-        </div>
-      )}
+      {voiceMini && <VoicePill className="absolute" onOpen={() => useVoiceCall.getState().setView('full')} />}
+      {voiceCall.active && voiceView !== 'float' && <VoiceCallView />}
     </div>
     </LocalPathContext.Provider>
   );
-}
-
-// Legenda: mostra só o final do texto (a fala corre; o começo já foi ouvido).
-function captionTail(t: string, max: number): string {
-  const s = t.trim();
-  return s.length > max ? '…' + s.slice(-max) : s;
 }
 
 // Efeito de digitação (typewriter). once=true → digita uma vez e para (entrada);

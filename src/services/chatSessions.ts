@@ -143,7 +143,7 @@ export async function createSession(
       agent_id: agentId,
       user_id: userId,
       folder_id: opts.folderId ?? null,
-      title: opts.title ?? 'Nova conversa',
+      title: opts.title ?? UNTITLED,
       working_dir: opts.workingDir ?? null,
       isolate: Boolean(opts.workingDir && opts.isolate),
       model_override: opts.modelOverride ?? null,
@@ -183,6 +183,9 @@ export async function findSideSession(parentId: string): Promise<ChatSession | n
   if (error) throw error;
   return data?.[0] ? toSession(data[0] as SessionRow) : null;
 }
+
+/** Título de conversa que ainda não ganhou o nome da primeira fala. */
+export const UNTITLED = 'Nova conversa';
 
 export async function renameSession(id: string, title: string): Promise<void> {
   if (!supabase || !id) return; // id falsy → evita .eq('id', "undefined") → uuid error

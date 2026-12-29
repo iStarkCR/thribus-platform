@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { X, Send, Mic, Loader2, AudioLines, Plus, Reply } from 'lucide-react';
+import { X, Send, Mic, Loader2, Plus, Reply } from 'lucide-react';
 import { NeuralSphere } from '@/components/visual/NeuralSphere';
 import { CortexBrainBar } from '@/components/cortex/CortexBrainBar';
 import { Markdown } from '@/components/shared/Markdown';
@@ -11,8 +11,8 @@ const PANEL_W = 360;
 const PANEL_H = 460;
 
 /** Chat popover do Bukowiski — só uma view da conversa (texto + voz) do orbe. */
-export function OrbChat({ orb, onClose, conv }: { orb: { x: number; y: number; size: number }; onClose: () => void; conv: OrbConversation }) {
-  const { messages, voiceActive, listening, talking, speaking, waiting } = conv;
+export function OrbChat({ orb, onClose, onVoice, conv }: { orb: { x: number; y: number; size: number }; onClose: () => void; onVoice: () => void; conv: OrbConversation }) {
+  const { messages, waiting } = conv;
   const [input, setInput] = useState('');
   const [replyTo, setReplyTo] = useState<ReplyRef | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -58,12 +58,12 @@ export function OrbChat({ orb, onClose, conv }: { orb: { x: number; y: number; s
       <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-default shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="relative w-8 h-8 rounded-full overflow-hidden border border-brand/40 bg-[#0a0f0b] shrink-0">
-            <div className="absolute -inset-[14%]"><NeuralSphere className="absolute inset-0" intensity={voiceActive ? 0.85 : 0.3} speedMultiplier={1.4} interactionMultiplier={0} parallaxMultiplier={0} ambient={false} connectScale={0.55} /></div>
+            <div className="absolute -inset-[14%]"><NeuralSphere className="absolute inset-0" intensity={0.3} speedMultiplier={1.4} interactionMultiplier={0} parallaxMultiplier={0} ambient={false} connectScale={0.55} /></div>
           </div>
           <div className="min-w-0">
             <div className="text-[13.5px] font-bold text-creme leading-tight">Bukowiski</div>
             <div className="text-[10.5px] text-creme-faint leading-tight">
-              {speaking ? 'respondendo…' : waiting ? 'pensando…' : talking ? 'você falando…' : listening ? 'ouvindo…' : voiceActive ? 'modo voz' : 'COO · agente principal'}
+              {waiting ? 'pensando…' : 'COO · agente principal'}
             </div>
           </div>
         </div>
@@ -131,12 +131,12 @@ export function OrbChat({ orb, onClose, conv }: { orb: { x: number; y: number; s
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); } }}
             rows={1}
-            placeholder={listening ? 'Ouvindo… fale agora' : 'Mensagem para o Bukowiski…'}
+            placeholder="Mensagem para o Bukowiski…"
             className="flex-1 resize-none bg-transparent px-1 py-1 text-[13px] text-creme placeholder-creme-faint focus:outline-none max-h-28"
           />
           {conv.sttSupported && (
-            <button onClick={() => (voiceActive ? conv.stopVoice() : conv.startVoice())} title={voiceActive ? 'Parar modo voz' : 'Modo voz'} className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 transition-colors ${voiceActive ? 'bg-brand/15 text-brand-bright' : listening ? 'bg-semantic-red/15 text-semantic-red animate-pulse' : 'text-creme-faint hover:text-creme hover:bg-surface-hover'}`}>
-              {voiceActive ? <AudioLines size={16} className="animate-pulse" /> : <Mic size={16} />}
+            <button onClick={onVoice} title="Modo voz" className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 transition-colors text-creme-faint hover:text-creme hover:bg-surface-hover">
+              <Mic size={16} />
             </button>
           )}
           <button onClick={submit} disabled={!input.trim()} className="w-8 h-8 rounded-lg bg-brand text-white flex items-center justify-center shrink-0 disabled:opacity-40 hover:bg-brand-bright transition-colors">

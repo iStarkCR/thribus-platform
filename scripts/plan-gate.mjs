@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 const TOOLS = new Set([
   'Read', 'Grep', 'Glob', 'LS', 'NotebookRead', 'WebSearch', 'WebFetch', 'TodoWrite', 'ToolSearch', 'Skill',
-  'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet', 'mcp__charles__perguntar',
+  'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet', 'mcp__charles__perguntar', 'mcp__conversas__outra_conversa', // nesses modos ela só consulta
 ]);
 const MCP_READ = /^mcp__.+__(get|list|search|read|find|fetch)([_-]|$)/i;
 const MCP_WRITE = /(create|update|delete|remove|write|send|set|insert|post|publish|upsert|execute|run)/i;

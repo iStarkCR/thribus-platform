@@ -206,12 +206,15 @@ function ProtectedShell() {
   }
 
   return (
-    <AppLayout>
-      <RoleGuard>
-        <InnerRoutes />
-      </RoleGuard>
+    <>
+      <AppLayout>
+        <RoleGuard>
+          <InnerRoutes />
+        </RoleGuard>
+      </AppLayout>
+      {/* Fora do layout, que remonta o conteúdo a cada rota: a chamada de voz não pode cair junto. */}
       <FloatingOrb />
-    </AppLayout>
+    </>
   );
 }
 

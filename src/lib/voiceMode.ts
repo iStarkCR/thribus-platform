@@ -30,8 +30,12 @@ export interface VoiceControllerOpts {
   transcribe: (blob: Blob, durationMs: number) => Promise<string>;
   /** Texto → áudio MP3 (edge function tts). null = sem áudio. */
   tts: (text: string) => Promise<Blob | null>;
-  /** Manda a fala pro chat e resolve com a resposta (completa). */
-  sendAndAwait: (text: string) => Promise<string>;
+  /** Manda a fala pro chat e resolve com a resposta (completa). `mark` = o que `mark()` devolveu quando ela começou. */
+  sendAndAwait: (text: string, mark: unknown) => Promise<string>;
+  /** Lido no instante em que a fala começa (ex.: a conversa em que a voz estava). */
+  mark?: () => unknown;
+  /** Fala que o chamador resolve sozinho ("sim" a uma pergunta dele): não vira turno. */
+  intercept?: (text: string) => boolean;
   /** Ack curto e contextual falado ANTES da resposta pesada (gap de "pensando"). */
   quickAck?: (text: string) => Promise<string>;
   /** Frase é "lixo" do Whisper (alucinação de silêncio)? */
@@ -107,7 +111,8 @@ export class VoiceController {
 
   // fila de turnos (transcritos) + worker serial de resposta
   private turns: VoiceTurn[] = [];
-  private replyQueue: { id: string; text: string }[] = [];
+  private replyQueue: { id: string; text: string; mark: unknown }[] = [];
+  private speechMark: unknown;
   private replyRunning = false;
   private turnSeq = 0;
 
@@ -171,8 +176,13 @@ export class VoiceController {
     this.turns.push({ id, text: t, status: 'queued' });
     this._emitTurns();
     this._refreshState();
-    this.replyQueue.push({ id, text: t });
+    this.replyQueue.push({ id, text: t, mark: this.o.mark?.() });
     if (!this.replyRunning) void this._runReplies();
+  }
+
+  /** Aviso falado fora dos turnos, na ordem da fila de áudio. */
+  say(text: string): void {
+    if (!this.cancelled) this._enqueue(text);
   }
 
   async start(): Promise<void> {
@@ -323,6 +333,7 @@ export class VoiceController {
         this._above++;
         if (!this.speechActive && this._above >= onset) {
           this.speechActive = true;
+          this.speechMark = this.o.mark?.();
           if (this.playing && !this.bargePaused) {
             this.bargePaused = true;
             try { this.persistentAudio?.pause(); } catch { /* noop */ }
@@ -380,6 +391,7 @@ export class VoiceController {
   // Transcreve (paralelo) e empilha o turno na fila visível + worker serial.
   private async _ingest(blob: Blob, dur: number): Promise<void> {
     const barged = this.bargePaused;
+    const mark = this.speechMark;
     let text = '';
     try { text = (await this.o.transcribe(blob, dur)).trim(); } catch (e) { this.o.onError?.(e as Error); }
     VOICE_DEBUG && console.log(`[voz] transcrito${barged ? ' (barge-in)' : ''}: "${text}"`);
@@ -401,6 +413,10 @@ export class VoiceController {
         this.o.onTranscript?.(text);
         return;
       }
+      if (this.o.intercept?.(text)) {
+        if (this.playing) { try { void this.persistentAudio?.play(); } catch { /* noop */ } }
+        return;
+      }
       // Fala REAL por cima (novo pedido, não é parada nem eco): NÃO perde — vira o
       // PRÓXIMO turno da fila e a resposta atual retoma. O turno novo é processado
       // quando o TTS atual escoar (fila serial). Se houver bargeAck, ele toca logo
@@ -409,7 +425,7 @@ export class VoiceController {
       const id = `t${++this.turnSeq}`;
       this.turns.push({ id, text, status: 'queued' });
       this._emitTurns();
-      this.replyQueue.push({ id, text });
+      this.replyQueue.push({ id, text, mark });
       if (this.o.bargeAck) this._enqueue(this.o.bargeAck); // toca após o TTS atual, antes do novo turno
       if (this.playing && !this.cancelled) { try { void this.persistentAudio?.play(); } catch { /* noop */ } }
       // Normalmente já há um _runReplies em curso (estávamos falando); defensivo
@@ -419,11 +435,12 @@ export class VoiceController {
     }
     if (!text || this.o.isNoise?.(text)) return;
     this.o.onTranscript?.(text);
+    if (this.o.intercept?.(text)) return;
     const id = `t${++this.turnSeq}`;
     this.turns.push({ id, text, status: 'queued' });
     this._emitTurns();
     this._refreshState();
-    this.replyQueue.push({ id, text });
+    this.replyQueue.push({ id, text, mark });
     if (!this.replyRunning) void this._runReplies();
   }
 
@@ -431,10 +448,10 @@ export class VoiceController {
     this.replyRunning = true;
     this._refreshState();
     while (this.replyQueue.length > 0 && !this.cancelled) {
-      const { id, text } = this.replyQueue.shift()!;
+      const { id, text, mark } = this.replyQueue.shift()!;
       const turn = this.turns.find((t) => t.id === id);
       if (turn) { turn.status = 'processing'; this._emitTurns(); }
-      try { await this._handleReply(text); } catch (e) { this.o.onError?.(e as Error); }
+      try { await this._handleReply(text, mark); } catch (e) { this.o.onError?.(e as Error); }
       // Mantém o turno como histórico ('done'); guarda os últimos 12.
       const t2 = this.turns.find((t) => t.id === id);
       if (t2) t2.status = 'done';
@@ -448,8 +465,8 @@ export class VoiceController {
   // ack curto (paralelo) + resposta → frases → fila de TTS (em ordem). Com
   // watchPartial, cada frase é falada ASSIM QUE FECHA no stream (TTS streaming);
   // o texto final do sendAndAwait só complementa o que faltou.
-  private async _handleReply(text: string): Promise<void> {
-    const replyPromise = this.o.sendAndAwait(text);
+  private async _handleReply(text: string, mark: unknown): Promise<void> {
+    const replyPromise = this.o.sendAndAwait(text, mark);
 
     // Frases já enviadas pro TTS (por contagem — o stream só APENDA texto, as
     // frases anteriores nunca mudam).
