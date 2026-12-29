@@ -1,34 +1,42 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useLocation } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { NeuralSphere } from '@/components/visual/NeuralSphere';
-import { onMainHidden, onQuickPinned } from '@/lib/native';
+import { onQuickPinned } from '@/lib/native';
 import { useAppStore } from '@/hooks/useAppStore';
 import { useWakeWordListener, extractWakeCommand } from '@/hooks/useWakeWordListener';
 import { useOrbConversation } from '@/hooks/useOrbConversation';
+import { useVoiceCall } from '@/hooks/useVoiceCall';
+import { useVoiceCallHost } from '@/hooks/useVoiceCallHost';
+import { useIsMobile } from '@/hooks/useIsMobile';
 import { OrbChat } from '@/components/voice/OrbChat';
+import { VoiceCard } from '@/components/voice/VoiceCard';
+import { VoicePill } from '@/components/voice/VoicePill';
+import { voiceLook } from '@/components/voice/voiceLook';
 
 const ORB_SIZE = 88;
 const MARGIN = 18;
-const POS_KEY = 'orbPos';
+// No chat ela tem lugar próprio: o canto de baixo é do campo de mensagem.
+const POS_KEY = { page: 'orbPos', chat: 'orbPosChat' };
+type Spot = keyof typeof POS_KEY;
 
 type Pos = { x: number; y: number };
 
-function defaultPos(): Pos {
+function defaultPos(spot: Spot): Pos {
   const w = typeof window !== 'undefined' ? window.innerWidth : 1280;
   const h = typeof window !== 'undefined' ? window.innerHeight : 800;
-  return { x: w - ORB_SIZE - MARGIN, y: h - ORB_SIZE - MARGIN };
+  return { x: w - ORB_SIZE - MARGIN, y: spot === 'chat' ? 84 : h - ORB_SIZE - MARGIN };
 }
 
-function loadPos(): Pos {
-  if (typeof localStorage === 'undefined') return defaultPos();
+function loadPos(spot: Spot): Pos {
+  if (typeof localStorage === 'undefined') return defaultPos(spot);
   try {
-    const raw = localStorage.getItem(POS_KEY);
+    const raw = localStorage.getItem(POS_KEY[spot]);
     if (raw) {
       const p = JSON.parse(raw) as Pos;
       if (typeof p.x === 'number' && typeof p.y === 'number') return clamp(p);
     }
   } catch { /* noop */ }
-  return defaultPos();
+  return defaultPos(spot);
 }
 
 function clamp(p: Pos): Pos {
@@ -64,25 +72,26 @@ function wakeChime(): void {
 export function FloatingOrb() {
   const orbEnabled = useAppStore((s) => s.orbEnabled);
   const wakeWordEnabled = useAppStore((s) => s.wakeWordEnabled);
-  const voiceModeActive = useAppStore((s) => s.voiceModeActive);
   const sttBusy = useAppStore((s) => s.sttBusy);
   const { pathname } = useLocation();
+  const navigate = useNavigate();
+  const isMobile = useIsMobile();
+  const inChat = pathname.startsWith('/talk');
+  const spot: Spot = inChat ? 'chat' : 'page';
+  useVoiceCallHost();
+  const calling = useVoiceCall((s) => s.active);
+  const state = useVoiceCall((s) => s.state);
+  const muted = useVoiceCall((s) => s.muted);
+  const connecting = useVoiceCall((s) => s.connecting);
+  const view = useVoiceCall((s) => s.view);
   const [quickVoice, setQuickVoice] = useState(false); // voz ligada na janela rápida do Mac: esta não pode escutar junto
 
   const [chatOpen, setChatOpen] = useState(false);
-  // Só liga o realtime do orbe quando o chat de texto está aberto (o modo voz o
-  // hook liga sozinho). Ocioso, o orbe não mantém canal Supabase.
-  const conv = useOrbConversation(chatOpen);
-  const { stopVoice } = conv;
-  useEffect(() => onQuickPinned((pinned) => {
-    setQuickVoice(pinned);
-    // Com outra janela gravando, o WebKit deixa mudo o microfone desta.
-    if (pinned) stopVoice({ keepTask: true });
-  }), [stopVoice]);
-  // Fechar a principal só esconde: sem isto o microfone seguiria gravando sem nada na tela.
-  useEffect(() => onMainHidden(() => stopVoice({ keepTask: true })), [stopVoice]);
+  const conv = useOrbConversation(chatOpen); // conversa por texto; sem uso, não mantém canal Supabase
+  useEffect(() => onQuickPinned(setQuickVoice), []);
 
-  const [pos, setPos] = useState<Pos>(loadPos);
+  const [pos, setPos] = useState<Pos>(() => loadPos(spot));
+  useEffect(() => setPos(loadPos(spot)), [spot]);
   const [dragging, setDragging] = useState(false);
   const [hovered, setHovered] = useState(false);
   const [wakeFlash, setWakeFlash] = useState(false);
@@ -99,18 +108,16 @@ export function FloatingOrb() {
   // de cor; "Bukowiski off" encerra. Se o comando veio junto ("Bukowiski, faz X"),
   // ele entra direto na fila — sem precisar repetir. Um toque sonoro curto
   // confirma que ele acordou (feedback de "estou ouvindo").
-  const startVoiceRef = useRef(conv.startVoice);
-  startVoiceRef.current = conv.startVoice;
   const onWake = useCallback((transcript: string) => {
     setWakeFlash(true);
     setTimeout(() => setWakeFlash(false), 2200);
     wakeChime();
     const command = extractWakeCommand(transcript);
-    startVoiceRef.current(command.length >= 4 ? command : undefined);
+    void useVoiceCall.getState().start({ say: command.length >= 4 ? command : undefined });
   }, []);
 
   useWakeWordListener({
-    enabled: orbEnabled && wakeWordEnabled && !conv.voiceActive && !chatOpen && !voiceModeActive && !sttBusy && !quickVoice,
+    enabled: orbEnabled && wakeWordEnabled && !calling && !chatOpen && !sttBusy && !quickVoice,
     onWake,
     onError: (err) => {
       if (err === 'mic-denied') useAppStore.getState().addToast('Palavra de ativação sem microfone: libere o mic pro site nas permissões do navegador.', 'red');
@@ -137,36 +144,40 @@ export function FloatingOrb() {
     if (ds.moved) {
       const final = clamp({ x: e.clientX - ds.offX, y: e.clientY - ds.offY });
       setPos(final);
-      if (typeof localStorage !== 'undefined') localStorage.setItem(POS_KEY, JSON.stringify(final));
+      if (typeof localStorage !== 'undefined') localStorage.setItem(POS_KEY[spot], JSON.stringify(final));
     } else if (ds.shift || ds.right) {
       // Shift+click ou botão direito → conversa por TEXTO (popover). Igual ao CORTEX.
-      if (conv.voiceActive) conv.stopVoice();
       setChatOpen((o) => !o);
     } else {
-      // Clique normal → MODO VOZ inline na própria orbe (toggle), igual ao CORTEX.
-      // Sem tela cheia: o status aparece na esfera (Ouvindo/Pensando/Respondendo).
+      // Clique normal liga e desliga a chamada, igual ao CORTEX.
       setChatOpen(false);
-      if (conv.voiceActive) conv.stopVoice(); else conv.startVoice();
+      if (calling) useVoiceCall.getState().hangUp(); else void useVoiceCall.getState().start();
     }
   };
 
-  // No /talk a própria página já renderiza esferas (welcome + modo voz). O orbe
-  // global aqui empilharia outro contexto WebGL por cima → trava ao entrar no chat.
-  if (!orbEnabled || pathname.startsWith('/talk')) return null;
+  const openCall = () => {
+    const { agentId, sessionId } = useVoiceCall.getState();
+    navigate(sessionId ? `/talk?agent=${agentId}&session=${sessionId}` : `/talk?agent=${agentId}`);
+  };
 
-  const active = conv.voiceActive || chatOpen;
-  const intensity = conv.voiceActive ? 0.95 : chatOpen ? 0.85 : hovered ? 0.7 : wakeFlash ? 0.6 : 0.32;
-  const listening = wakeWordEnabled && !conv.voiceActive && !chatOpen && !voiceModeActive;
-  // Esfera muda de cor pelo estado do modo voz: verde (ouvindo) → âmbar (pensando) → azul (respondendo).
-  const hue = conv.voiceActive ? (conv.state === 'thinking' ? -62 : conv.state === 'speaking' ? 95 : conv.state === 'talking' ? 0 : 6) : 0;
-  const haloColor = conv.state === 'thinking' ? '250 190 90' : conv.state === 'speaking' ? '110 170 250' : 'var(--brand-bright)';
-  const stateLabel = conv.state === 'thinking' ? 'Pensando' : conv.state === 'speaking' ? 'Respondendo' : conv.state === 'talking' ? 'Você falando' : 'Ouvindo';
+  // Sem chamada, o /talk já tem a esfera dele; outra por cima é mais um contexto WebGL.
+  // Em chamada, ela aparece em qualquer tela, menos quando o chat mostra a voz em coluna ou tela cheia.
+  if (!calling && (!orbEnabled || inChat)) return null;
+  if (calling && isMobile) return inChat ? null : <VoicePill className="fixed" onOpen={openCall} />;
+  if (calling && inChat && view !== 'float') return null;
+
+  const active = calling || chatOpen;
+  const intensity = calling ? 0.95 : chatOpen ? 0.85 : hovered ? 0.7 : wakeFlash ? 0.6 : 0.32;
+  const listening = wakeWordEnabled && !calling && !chatOpen;
+  const look = voiceLook(state, muted, connecting);
+  const hue = calling ? look.hue : 0;
+  const haloColor = calling ? look.color : 'var(--brand-bright)';
 
   return (
     <>
       <button
-        aria-label="Falar com o Bukowiski"
-        title="Clique pra falar · Shift+click pra texto · Arraste pra mover"
+        aria-label={calling ? 'Encerrar a chamada de voz' : 'Falar com o Bukowiski'}
+        title={`Clique pra ${calling ? 'encerrar' : 'falar'} · Shift+click pra texto · Arraste pra mover`}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
@@ -221,22 +232,13 @@ export function FloatingOrb() {
             Bukowiski 👂
           </span>
         )}
-        {/* Estado do modo voz — Ouvindo / Pensando / Respondendo (cor por estado) */}
-        {conv.voiceActive && (
-          <span
-            className="absolute -bottom-8 left-1/2 -translate-x-1/2 whitespace-nowrap px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-[0.16em] shadow-lg pointer-events-none flex items-center gap-1.5 backdrop-blur"
-            style={{ background: `rgba(${haloColor}/0.16)`, color: `rgb(${haloColor})`, border: `1px solid rgba(${haloColor}/0.45)` }}
-          >
-            <span className="w-1.5 h-1.5 rounded-full animate-pulse" style={{ background: `rgb(${haloColor})` }} />
-            {stateLabel}
-          </span>
-        )}
       </button>
 
-      {/* O orbe é à parte: voz SEMPRE inline (status na esfera) e chat próprio.
-          O modo voz em tela cheia é do TalkPage, atrelado à conversa aberta. */}
+      {!dragging && (
+        <VoiceCard orb={{ ...pos, size: ORB_SIZE }} onOpen={openCall} onExpand={inChat ? () => useVoiceCall.getState().setView('split') : undefined} />
+      )}
       {chatOpen && (
-        <OrbChat orb={{ x: pos.x, y: pos.y, size: ORB_SIZE }} onClose={() => setChatOpen(false)} conv={conv} />
+        <OrbChat orb={{ x: pos.x, y: pos.y, size: ORB_SIZE }} onClose={() => setChatOpen(false)} onVoice={() => { setChatOpen(false); void useVoiceCall.getState().start(); }} conv={conv} />
       )}
     </>
   );

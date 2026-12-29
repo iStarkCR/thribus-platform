@@ -313,13 +313,33 @@ export async function saveVoiceTranscript(
   userId: string,
   role: 'user' | 'assistant',
   content: string,
-): Promise<void> {
-  if (!supabase || !content.trim()) return;
-  const { error } = await supabase.from('collaborator_messages').insert({
+): Promise<ChatMessage | null> {
+  if (!supabase || !content.trim()) return null;
+  const { data, error } = await supabase.from('collaborator_messages').insert({
     session_id: sessionId, agent_id: agentId, user_id: userId, role,
     content: content.trim(), status: 'done', channel: 'thribus', is_voice: true,
-  });
+  }).select('*').single();
   if (error) throw error;
+  return toMsg(data as Row);
+}
+
+/** Fala dirigida à chamada ("sim, vem pra cá"), não à conversa: sai do chat. */
+export async function dropTranscript(id: string): Promise<void> {
+  const { error } = await supabase!.from('collaborator_messages').delete().eq('id', id).eq('is_voice', true).eq('status', 'done');
+  if (error) throw error;
+}
+
+/** A fala já gravada vira o pedido: a ponte pega a mesma mensagem, sem duplicar no chat. */
+export async function requestFromTranscript(id: string, content: string, isVoice: boolean): Promise<ChatMessage> {
+  if (!supabase) throw new Error('Supabase não configurado');
+  const { data, error } = await supabase
+    .from('collaborator_messages')
+    .update({ content, status: 'pending', is_voice: isVoice })
+    .eq('id', id)
+    .select('*')
+    .single();
+  if (error) throw error;
+  return toMsg(data as Row);
 }
 
 export type ReplyOutcome =
@@ -327,6 +347,25 @@ export type ReplyOutcome =
   | { kind: 'error'; error: string }
   | { kind: 'cancelled' }
   | { kind: 'timeout' };
+
+/** Resposta de um pedido já terminado ('' se não houver). */
+export async function findReply(sessionId: string, messageId: string, createdAt: string): Promise<string> {
+  if (!supabase) return '';
+  const { data } = await supabase
+    .from('collaborator_messages')
+    .select('content,meta')
+    .eq('session_id', sessionId)
+    .eq('role', 'assistant')
+    .eq('is_voice', false) // ignora as transcrições da própria camada de voz
+    .gte('created_at', createdAt)
+    .order('created_at', { ascending: false })
+    .limit(5);
+  // A resposta DESTE pedido (reply_to); sem o vínculo (ponte antiga), a mais
+  // recente que não seja retorno de demanda chegando no meio.
+  const list = (data ?? []) as { content?: string; meta?: ChatMessageMeta | null }[];
+  const hit = list.find((r) => r.meta?.reply_to === messageId) ?? list.find((r) => r.meta?.type !== 'demand_callback');
+  return hit?.content ?? '';
+}
 
 /**
  * Espera a ponte terminar a mensagem `userMsg` e devolve a resposta DELA. A ponte
@@ -348,23 +387,7 @@ export async function waitForReply(
     const st = (data as { status?: ChatStatus; error?: string | null } | null)?.status;
     if (st === 'cancelled') return { kind: 'cancelled' };
     if (st === 'error') return { kind: 'error', error: (data as { error?: string | null }).error ?? 'erro na ponte' };
-    if (st === 'done') {
-      const { data: rows } = await sb
-        .from('collaborator_messages')
-        .select('content,meta')
-        .eq('session_id', userMsg.sessionId)
-        .eq('role', 'assistant')
-        .eq('is_voice', false) // ignora as transcrições da própria camada de voz
-        .gte('created_at', userMsg.createdAt)
-        .order('created_at', { ascending: false })
-        .limit(5);
-      // A resposta DESTE pedido (reply_to); sem o vínculo (ponte antiga), a mais
-      // recente que não seja retorno de demanda chegando no meio.
-      const list = (rows ?? []) as { content?: string; meta?: ChatMessageMeta | null }[];
-      const hit = list.find((r) => r.meta?.reply_to === userMsg.id)
-        ?? list.find((r) => r.meta?.type !== 'demand_callback');
-      return { kind: 'done', content: hit?.content ?? '' };
-    }
+    if (st === 'done') return { kind: 'done', content: await findReply(userMsg.sessionId, userMsg.id, userMsg.createdAt) };
     await new Promise((r) => setTimeout(r, interval));
   }
   return { kind: 'timeout' };

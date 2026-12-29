@@ -8,6 +8,7 @@ import {
 import { useAppStore } from '@/hooks/useAppStore';
 import { isWakeWordSupported } from '@/hooks/useWakeWordListener';
 import { VoiceAssistantConfig } from '@/components/settings/VoiceAssistantConfig';
+import { VoiceFollowConfig } from '@/components/settings/VoiceFollowConfig';
 import { WorkspaceEditModal } from '@/components/settings/WorkspaceEditModal';
 import { MacSettings } from '@/components/mac/MacSettings';
 import { isMacApp } from '@/lib/native';
@@ -276,6 +277,8 @@ export function SettingsPage() {
               <span>Este navegador não suporta reconhecimento de voz (SpeechRecognition). Use Chrome/Edge pra wake word.</span>
             </div>
           )}
+
+          <VoiceFollowConfig />
 
           <VoiceAssistantConfig />
         </div>

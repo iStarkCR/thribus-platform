@@ -3,28 +3,38 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 const sendMessage = vi.fn();
 const waitForReply = vi.fn();
 const saveVoiceTranscript = vi.fn();
+const requestFromTranscript = vi.fn();
+const dropTranscript = vi.fn(async () => {});
 vi.mock('@/services/collaboratorChat', () => ({
   sendMessage: (...a: unknown[]) => sendMessage(...a),
   waitForReply: (...a: unknown[]) => waitForReply(...a),
   saveVoiceTranscript: (...a: unknown[]) => saveVoiceTranscript(...a),
+  requestFromTranscript: (...a: unknown[]) => requestFromTranscript(...a),
+  dropTranscript: (...a: unknown[]) => dropTranscript(...(a as [])),
 }));
 vi.mock('@/services/realtime', () => ({ createRealtimeSession: vi.fn(), OPENAI_REALTIME_CALLS_URL: '' }));
 
-import { RealtimeVoice, buildRealtimeInstructions, isNoiseTranscript } from './realtimeVoice';
+import { RealtimeVoice, arrivalNote, buildRealtimeInstructions, isNoiseTranscript, type RealtimeVoiceOpts, type VoicePlace } from './realtimeVoice';
 
 type Internals = { dc: { readyState: string; send: (s: string) => void }; _onEvent: (e: unknown) => void };
 
-function setup() {
+const SITE: VoicePlace = { sessionId: 's1', agentId: 'a', title: 'Site' };
+const LOJA: VoicePlace = { sessionId: 's2', agentId: 'b', title: 'Loja' };
+
+function setup(over: Partial<RealtimeVoiceOpts> = {}) {
+  const call = { place: SITE };
   const sent: Record<string, unknown>[] = [];
   const onEnd = vi.fn();
   const rv = new RealtimeVoice({
-    agentId: 'a', userId: 'u', instructions: '',
-    ensureSessionId: async () => 's1',
+    userId: 'u', instructions: '',
+    place: () => call.place,
+    ensureSessionId: async (p) => p.sessionId,
     onEnd,
+    ...over,
   });
   const i = rv as unknown as Internals;
   i.dc = { readyState: 'open', send: (s) => sent.push(JSON.parse(s)) };
-  return { rv, i, sent, onEnd };
+  return { rv, i, sent, onEnd, call };
 }
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
@@ -34,7 +44,7 @@ const fnCall = (name: string, args: unknown, call_id = 'c1') => ({
 });
 
 describe('RealtimeVoice', () => {
-  beforeEach(() => { sendMessage.mockReset(); waitForReply.mockReset(); saveVoiceTranscript.mockReset(); });
+  beforeEach(() => { sendMessage.mockReset(); waitForReply.mockReset(); saveVoiceTranscript.mockReset(); requestFromTranscript.mockReset(); });
 
   it('delega perguntar_bukowiski ao chat e devolve a resposta como function_call_output', async () => {
     const { i, sent } = setup();
@@ -149,6 +159,160 @@ describe('RealtimeVoice', () => {
     i._onEvent({ type: 'output_audio_buffer.started' });
     i._onEvent({ type: 'output_audio_buffer.stopped' });
     expect(onEnd).toHaveBeenCalledTimes(1);
+  });
+});
+
+const heard = (item_id: string, transcript: string) => ({ type: 'conversation.item.input_audio_transcription.completed', item_id, transcript });
+const creates = (sent: Record<string, unknown>[]) => sent.filter((e) => e.type === 'response.create');
+
+describe('RealtimeVoice entre conversas', () => {
+  beforeEach(() => {
+    for (const f of [sendMessage, waitForReply, saveVoiceTranscript, requestFromTranscript]) f.mockReset();
+    saveVoiceTranscript.mockResolvedValue({ id: 'fala-1', sessionId: 's1', createdAt: 't' });
+    requestFromTranscript.mockResolvedValue({ id: 'fala-1', sessionId: 's1', createdAt: 't' });
+  });
+
+  it('a própria fala vira o pedido de trabalho, e a conversa segue sem esperar por ele', async () => {
+    const onWork = vi.fn();
+    const { i, sent } = setup({ onWork });
+    i._onEvent(heard('u1', 'corrige o menu'));
+    i._onEvent({ type: 'response.created' });
+    i._onEvent(fnCall('executar_na_conversa', { pedido: 'Corrige o menu do site' }));
+    await flush();
+    expect(requestFromTranscript).toHaveBeenCalledWith('fala-1', 'Corrige o menu do site', false);
+    expect(sendMessage).not.toHaveBeenCalled();
+    expect(waitForReply).not.toHaveBeenCalled();
+    expect(onWork).toHaveBeenCalledWith(expect.objectContaining({ id: 'fala-1' }), 'Corrige o menu do site', SITE);
+    expect(sent[sent.length - 1]).toEqual({ type: 'response.create' }); // não falou antes: avisa que começou
+  });
+
+  it('se já avisou que ia começar, não fala de novo', async () => {
+    const { i, sent } = setup();
+    i._onEvent(heard('u1', 'corrige o menu'));
+    i._onEvent({ type: 'response.created' });
+    i._onEvent({ type: 'response.output_audio_transcript.done', transcript: 'Já começo.' });
+    i._onEvent(fnCall('executar_na_conversa', { pedido: 'Corrige o menu' }));
+    await flush();
+    expect(creates(sent)).toHaveLength(1);
+    expect(sent[sent.length - 1].type).toBe('conversation.item.create');
+  });
+
+  it('fala já respondida não é reaproveitada por um pedido que veio depois', async () => {
+    sendMessage.mockResolvedValue({ id: 'm9', sessionId: 's1', createdAt: 't' });
+    const { i } = setup();
+    i._onEvent(heard('u1', 'bom dia'));
+    i._onEvent({ type: 'response.created' });
+    i._onEvent({ type: 'response.done', response: { output: [] } });
+    i._onEvent(fnCall('executar_na_conversa', { pedido: 'publica' }));
+    await flush();
+    expect(requestFromTranscript).not.toHaveBeenCalled();
+    expect(sendMessage).toHaveBeenCalledWith('s1', 'a', 'u', 'publica', undefined, false);
+  });
+
+  it('troca no meio da fala: fala, resposta e pedido ficam na conversa em que ela começou', async () => {
+    const onWork = vi.fn();
+    const { i, call } = setup({ onWork });
+    i._onEvent({ type: 'input_audio_buffer.speech_started', item_id: 'u1' });
+    call.place = LOJA;
+    i._onEvent({ type: 'input_audio_buffer.speech_stopped', item_id: 'u1' });
+    i._onEvent(heard('u1', 'muda a cor do botão'));
+    i._onEvent({ type: 'response.created' });
+    i._onEvent({ type: 'response.output_audio_transcript.done', transcript: 'Vou mudar.' });
+    i._onEvent(fnCall('executar_na_conversa', { pedido: 'Muda a cor do botão' }));
+    await flush();
+    expect(saveVoiceTranscript).toHaveBeenCalledWith('s1', 'a', 'u', 'user', 'muda a cor do botão');
+    expect(saveVoiceTranscript).toHaveBeenCalledWith('s1', 'a', 'u', 'assistant', 'Vou mudar.');
+    expect(onWork.mock.calls[0][2]).toBe(SITE);
+    i._onEvent({ type: 'response.done', response: { output: [] } });
+    i._onEvent({ type: 'input_audio_buffer.speech_started', item_id: 'u2' });
+    i._onEvent({ type: 'input_audio_buffer.speech_stopped', item_id: 'u2' });
+    i._onEvent(heard('u2', 'e aqui?'));
+    await flush();
+    expect(saveVoiceTranscript).toHaveBeenLastCalledWith('s2', 'b', 'u', 'user', 'e aqui?');
+  });
+
+  it('a frase de chegada espera a fala dele e sai com o texto exato', () => {
+    const { rv, i, sent } = setup();
+    i._onEvent({ type: 'input_audio_buffer.speech_started', item_id: 'u1' });
+    rv.say('Tô aqui.', 'mudou');
+    expect(sent).toEqual([]);
+    i._onEvent({ type: 'input_audio_buffer.speech_stopped', item_id: 'u1' });
+    expect(sent).toEqual([]);
+    i._onEvent(heard('u1', 'anota isso'));
+    expect(creates(sent)).toEqual([{ type: 'response.create' }]);
+    i._onEvent({ type: 'response.created' });
+    i._onEvent({ type: 'response.done', response: { output: [] } });
+    const last = creates(sent)[1] as { response: { instructions: string; tool_choice: string } };
+    expect(last.response.instructions).toContain('"Tô aqui."');
+    expect(last.response.tool_choice).toBe('none');
+    saveVoiceTranscript.mockClear();
+    i._onEvent({ type: 'response.created' });
+    i._onEvent({ type: 'response.output_audio_transcript.done', transcript: 'Tô aqui.' });
+    expect(saveVoiceTranscript).not.toHaveBeenCalled();
+  });
+
+  it('só a frase mais nova vale, e a que perdeu o sentido não sai', () => {
+    const { rv, i, sent } = setup();
+    i._onEvent({ type: 'response.created' });
+    rv.say('Vou pra lá?', 'a');
+    rv.say('Cheguei.', 'b');
+    i._onEvent({ type: 'response.done', response: { output: [] } });
+    expect(creates(sent)).toHaveLength(1);
+    expect(JSON.stringify(creates(sent)[0])).toContain('Cheguei.');
+    rv.say('Vou pra lá?', 'c');
+    rv.dropLine();
+    i._onEvent({ type: 'response.created' });
+    i._onEvent({ type: 'response.done', response: { output: [] } });
+    expect(creates(sent)).toHaveLength(1);
+  });
+
+  it('aviso que chega durante a frase pronta é dado logo depois dela', async () => {
+    const { rv, i, sent } = setup();
+    rv.say('Tô aqui.', 'x');
+    await rv.notify('terminou', LOJA);
+    i._onEvent({ type: 'response.created' });
+    i._onEvent({ type: 'response.done', response: { output: [] } });
+    expect(creates(sent)).toHaveLength(2);
+    expect(creates(sent)[1]).toEqual({ type: 'response.create' });
+  });
+
+  it('ferramenta da chamada responde ao modelo; quieta, não puxa fala', async () => {
+    const onTool = vi.fn().mockResolvedValue({ output: { ok: true }, quiet: true });
+    const { i, sent } = setup({ onTool });
+    i._onEvent(fnCall('trocar_de_conversa', { ir: true }));
+    await flush();
+    expect(onTool).toHaveBeenCalledWith('trocar_de_conversa', { ir: true });
+    expect(sent.map((e) => e.type)).toEqual(['conversation.item.create']);
+  });
+
+  it('o "sim" da troca de conversa não fica no chat', async () => {
+    const { i } = setup({ onTool: async () => ({ output: {}, quiet: true }) });
+    i._onEvent(heard('u1', 'Sim, vem'));
+    i._onEvent({ type: 'response.created' });
+    i._onEvent(fnCall('trocar_de_conversa', { ir: true }));
+    await flush();
+    expect(dropTranscript).toHaveBeenCalledWith('fala-1');
+  });
+
+  it('desligar no meio de uma consulta deixa o aviso para depois', async () => {
+    const onAwait = vi.fn();
+    let finish!: (r: unknown) => void;
+    waitForReply.mockReturnValue(new Promise((r) => { finish = r; }));
+    sendMessage.mockResolvedValue({ id: 'm1', sessionId: 's1', createdAt: 't' });
+    const { rv, i } = setup({ onAwait });
+    i._onEvent(fnCall('perguntar_bukowiski', { pedido: 'x' }));
+    await flush();
+    expect(onAwait).toHaveBeenLastCalledWith('m1', 'waiting');
+    rv.stop();
+    finish({ kind: 'cancelled' });
+    await flush();
+    expect(onAwait).toHaveBeenLastCalledWith('m1', 'left');
+  });
+
+  it('a nota de chegada diz a conversa e traz o contexto dela', () => {
+    const note = arrivalNote({ userName: 'Charles', title: 'Loja', context: [{ role: 'user', content: 'preço errado' }] });
+    expect(note).toContain('"Loja"');
+    expect(note).toContain('Charles: preço errado');
   });
 });
 

@@ -41,9 +41,6 @@ interface AppState {
   voiceAutostart: boolean;
   requestVoiceMode: () => void;
   consumeVoiceAutostart: () => void;
-  /** Modo voz ativo no TalkPage — o orbe pausa seu recognizer pra não disputar o mic. */
-  voiceModeActive: boolean;
-  setVoiceModeActive: (v: boolean) => void;
   /** Algum mic (transcrição do composer) está captando — o wake word pausa pra não disputar. */
   sttBusy: boolean;
   setSttBusy: (v: boolean) => void;
@@ -153,8 +150,6 @@ export const useAppStore = create<AppState>((set, get) => ({
   voiceAutostart: false,
   requestVoiceMode: () => set({ voiceAutostart: true }),
   consumeVoiceAutostart: () => set({ voiceAutostart: false }),
-  voiceModeActive: false,
-  setVoiceModeActive: (v) => set({ voiceModeActive: v }),
   sttBusy: false,
   setSttBusy: (v) => set({ sttBusy: v }),
   toasts: [],

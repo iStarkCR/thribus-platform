@@ -49,3 +49,25 @@ describe('VoiceController: encerrar antes de o microfone abrir', () => {
     expect(t.onError).not.toHaveBeenCalled();
   });
 });
+
+describe('VoiceController: fala e conversa', () => {
+  type Internals = { speechMark: unknown; _ingest: (b: Blob, ms: number) => Promise<void> };
+  const speak = async (voice: VoiceController, mark: unknown) => {
+    (voice as unknown as Internals).speechMark = mark;
+    await (voice as unknown as Internals)._ingest(new Blob(), 900);
+  };
+
+  it('manda a fala para a conversa em que ela começou, não para a atual', async () => {
+    const sendAndAwait = vi.fn(async () => '');
+    const voice = new VoiceController({ transcribe: async () => 'muda a cor', tts: async () => null, sendAndAwait, mark: () => 'loja' });
+    await speak(voice, 'site');
+    expect(sendAndAwait.mock.calls).toEqual([['muda a cor', 'site']]);
+  });
+
+  it('fala resolvida por quem chamou não vira pedido', async () => {
+    const sendAndAwait = vi.fn(async () => '');
+    const voice = new VoiceController({ transcribe: async () => 'sim', tts: async () => null, sendAndAwait, intercept: (t) => t === 'sim' });
+    await speak(voice, 'site');
+    expect(sendAndAwait).not.toHaveBeenCalled();
+  });
+});
