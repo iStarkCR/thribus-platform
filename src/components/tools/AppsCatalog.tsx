@@ -6,7 +6,7 @@ import { useAppStore } from '@/hooks/useAppStore';
 import { isBusy, useConnections } from '@/hooks/useConnections';
 import { brandByName } from '@/lib/toolBrand';
 import { TOOL_CATEGORIES } from '@/lib/toolCatalog';
-import { listApps, PAGE, type AppFilter, type ConnectableApp, type Connection } from '@/services/connections';
+import { listApps, liveAuthUrl, PAGE, type AppFilter, type ConnectableApp, type Connection } from '@/services/connections';
 
 const SOURCES: Array<[AppFilter['source'], string]> = [['all', 'Todos'], ['claude', 'Claude e GPT'], ['chatgpt', 'Só no GPT']];
 const EMPTY: AppFilter = { source: 'all', search: '', category: '', onlyConnected: false };
@@ -126,7 +126,11 @@ function Action({ app, connection: c, onConnect, onRemove, onChatgpt, onFindInGp
       </>
     );
   }
-  if (c?.status === 'autorizar') return <button onClick={onConnect} className="btn btn-ghost" title="A autorização ficou pela metade">Abrir de novo</button>;
+  if (c?.status === 'autorizar') {
+    const url = liveAuthUrl(c);
+    return url ? <a href={url} target="_blank" rel="noreferrer" className="btn btn-ghost" title="Falta autorizar na página do serviço">Autorizar <ExternalLink size={12} /></a>
+      : <button onClick={onConnect} className="btn btn-ghost" title="O pedido anterior venceu">Conectar de novo</button>;
+  }
   if (isBusy(c)) return <span role="status" className="text-[12px] text-creme-mute">{c!.status === 'desconectar' ? 'Desconectando…' : 'Conectando…'}</span>;
   if (app.auth === 'own_app' || app.auth === 'blocked') {
     return (

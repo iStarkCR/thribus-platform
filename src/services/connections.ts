@@ -15,7 +15,7 @@ export interface ConnectableApp {
   category: string; iconUrl: string | null; linkUrl: string | null; auth: AppAuth | null; connected: boolean;
 }
 export interface Connection {
-  key: string; appId: string | null; name: string; status: 'pedido' | 'autorizar' | 'codigo' | 'conectado' | 'erro' | 'desconectar'; authUrl: string | null; error: string | null;
+  key: string; appId: string | null; name: string; status: 'pedido' | 'autorizar' | 'codigo' | 'conectado' | 'erro' | 'desconectar'; authUrl: string | null; error: string | null; updatedAt: string;
 }
 export interface AppFilter { source: 'all' | 'claude' | 'chatgpt'; search: string; category: string; onlyConnected: boolean }
 
@@ -48,10 +48,16 @@ export async function listApps(f: AppFilter, connectedIds: string[], page: numbe
 
 export async function listConnections(): Promise<Connection[]> {
   if (!supabase) return [];
-  const { data, error } = await supabase.from('cortex_connections').select('key,app_id,name,status,auth_url,error');
+  const { data, error } = await supabase.from('cortex_connections').select('key,app_id,name,status,auth_url,error,updated_at');
   if (error) throw new Error(error.message);
-  return (data as Array<{ key: string; app_id: string | null; name: string; status: Connection['status']; auth_url: string | null; error: string | null }>)
-    .map((r) => ({ key: r.key, appId: r.app_id, name: r.name, status: r.status, authUrl: r.auth_url, error: r.error }));
+  return (data as Array<{ key: string; app_id: string | null; name: string; status: Connection['status']; auth_url: string | null; error: string | null; updated_at: string }>)
+    .map((r) => ({ key: r.key, appId: r.app_id, name: r.name, status: r.status, authUrl: r.auth_url, error: r.error, updatedAt: r.updated_at }));
+}
+
+/** Link de autorização que ainda vale: o pedido vence em 15 min (cortex_connection_callback). */
+export function liveAuthUrl(c: Connection, now = Date.now()): string | null {
+  const live = c.status === 'autorizar' && now - Date.parse(c.updatedAt) < 14 * 60_000;
+  return live && /^https:\/\//.test(c.authUrl ?? '') ? c.authUrl : null;
 }
 
 const redirectUri = () => `${/^https?:$/.test(window.location.protocol) && !/tauri/.test(window.location.hostname) ? window.location.origin : SITE}${CONNECT_PATH}`;

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAppStore } from '@/hooks/useAppStore';
 import { isTauri, openExternal } from '@/lib/native';
-import { disconnect, listConnections, refreshChatgpt, requestConnection, subscribeConnections, type ConnectableApp, type Connection } from '@/services/connections';
+import { disconnect, listConnections, liveAuthUrl, refreshChatgpt, requestConnection, subscribeConnections, type ConnectableApp, type Connection } from '@/services/connections';
 
 const BUSY: Connection['status'][] = ['pedido', 'autorizar', 'codigo', 'desconectar'];
 export const isBusy = (c?: Connection) => Boolean(c && BUSY.includes(c.status));
@@ -11,19 +11,22 @@ export function useConnections() {
   const addToast = useAppStore((s) => s.addToast);
   const [list, setList] = useState<Connection[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const tabs = useRef(new Map<string, Window | null>());
+  const tabs = useRef(new Map<string, { tab: Window | null }>());
 
   const refetch = useCallback(async () => {
+    const due = new Map(tabs.current); // uma leitura anterior ao pedido ainda traz o link vencido
     try {
       const rows = await listConnections();
       for (const c of rows) {
-        if (!tabs.current.has(c.key)) continue;
-        const tab = tabs.current.get(c.key);
-        if (c.status === 'autorizar' && c.authUrl && /^https:\/\//.test(c.authUrl)) {
+        const wait = due.get(c.key);
+        if (!wait || tabs.current.get(c.key) !== wait) continue;
+        const { tab } = wait;
+        const url = liveAuthUrl(c);
+        if (url) {
           tabs.current.delete(c.key);
-          if (tab && !tab.closed) tab.location.href = c.authUrl;
-          else if (isTauri()) void openExternal(c.authUrl);
-          else window.open(c.authUrl, '_blank');
+          if (tab && !tab.closed) tab.location.href = url;
+          else if (isTauri()) void openExternal(url);
+          else window.open(url, '_blank');
         } else if (c.status === 'erro' || c.status === 'conectado') {
           tabs.current.delete(c.key);
           tab?.close();
@@ -49,9 +52,11 @@ export function useConnections() {
   const connect = useCallback((app: ConnectableApp) => {
     // Aberta já no clique: depois da espera pela ponte o navegador bloquearia.
     const tab = isTauri() ? null : window.open('', '_blank');
-    tab?.document.write('<title>Conectando…</title><p style="font:14px system-ui;padding:24px">Abrindo a página de autorização…</p>');
-    tabs.current.set(app.connKey!, tab);
-    return run(() => requestConnection(app));
+    tab?.document.write('<title>Conectando…</title><p style="font:14px system-ui;padding:24px">Pedindo o acesso ao serviço. A página de autorização abre aqui em alguns segundos…</p>');
+    return run(async () => {
+      try { await requestConnection(app); } catch (e) { tab?.close(); throw e; }
+      tabs.current.set(app.connKey!, { tab });
+    });
   }, [run]);
 
   return {
