@@ -4,12 +4,13 @@
  */
 import { changes, fileDiff, readText, restore, restorePlan, writeText } from './code-work.mjs';
 import { branchInfo, fixRequest, mergePr, nextPrAction, readPr } from './code-pr.mjs';
+import { transcriptFolder } from './transcript-folder.mjs';
 import { listWorkFiles } from './work-files.mjs';
 
 const FRESH_MS = 60_000; // pedido feito com a ponte fora do ar não roda depois
 const KEEP_MS = 5 * 60_000;
 const ago = (ms) => new Date(Date.now() - ms).toISOString();
-const COLS = 'id,agent_id,user_id,working_dir,isolate,side_of,pr_watch,source';
+const COLS = 'id,agent_id,user_id,working_dir,isolate,side_of,pr_watch,source,claude_session_id';
 
 export function makeCodeRequests({ sb, isTeam, owners, dirOf, previews, previewOn = true }) {
   async function assertQuiet(session) {
@@ -67,8 +68,13 @@ export function makeCodeRequests({ sb, isTeam, owners, dirOf, previews, previewO
     if (!Object.hasOwn(OPS, req.op)) throw new Error('pedido desconhecido; atualize a página');
     if (!previewOn && req.op.startsWith('preview_')) throw new Error('o preview está desligado na ponte');
     const noFolder = 'escolha uma pasta de trabalho pra esta conversa';
-    if (!s.working_dir && s.source === 'claude_code') throw new Error('esta conversa veio do Claude Code e não guardou a pasta em que rodou');
     if (!s.working_dir && req.op !== 'info') throw new Error(noFolder);
+    if (!s.working_dir && s.source === 'claude_code') {
+      // Só o caminho, pro app do Mac abrir o arquivo citado: ler e editar pelo painel continua pedindo pasta liberada.
+      const cwd = await transcriptFolder(s.claude_session_id);
+      if (!cwd) throw new Error('esta conversa veio do Claude Code e a pasta em que rodou não está mais registrada neste Mac');
+      return { cwd, isolated: false, branch: null };
+    }
     const at = await dirOf(s);
     if (!at?.cwd) throw new Error(s.working_dir ? 'a pasta desta conversa não está liberada' : noFolder);
     return OPS[req.op](s, at, req.args ?? {});
