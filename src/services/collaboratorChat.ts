@@ -255,20 +255,6 @@ export async function recordSentToDemands(
   return toMsg(data as Row);
 }
 
-/**
- * "Editar & reenviar": apaga a mensagem a partir de `fromCreatedAt` (inclusive) e
- * tudo que veio depois nela, pra não duplicar a conversa ao reenviar editado.
- */
-export async function deleteMessagesFrom(sessionId: string, fromCreatedAt: string): Promise<void> {
-  if (!supabase) return;
-  const { error } = await supabase
-    .from('collaborator_messages')
-    .delete()
-    .eq('session_id', sessionId)
-    .gte('created_at', fromCreatedAt);
-  if (error) throw error;
-}
-
 /** Pede pra tarefa em andamento virar demanda sem parar. A ponte faz a passagem em ~2s. */
 export async function requestTeamHandoff(messageId: string, meta: ChatMessageMeta | null): Promise<void> {
   if (!supabase) return;
