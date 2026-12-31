@@ -360,6 +360,16 @@ export async function forkSession(source: ChatSession, userId: string): Promise<
   return { ...created, color: source.color, titleSize: source.titleSize };
 }
 
+/**
+ * Volta a conversa: apaga a mensagem de `fromCreatedAt` e tudo que veio depois, e solta a sessão
+ * do motor, que ainda lembraria do que saiu. A ponte recomeça do histórico que ficou.
+ */
+export async function rewindSession(id: string, fromCreatedAt: string): Promise<void> {
+  if (!supabase) return;
+  const { error } = await supabase.rpc('rewind_chat_session', { p_session_id: id, p_from: fromCreatedAt });
+  if (error) throw error;
+}
+
 export async function touchSession(id: string): Promise<void> {
   if (!supabase || !id) return; // id falsy → evita .eq('id', "undefined") → uuid error
   await supabase.from('chat_sessions').update({ updated_at: new Date().toISOString() }).eq('id', id);

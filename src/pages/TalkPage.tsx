@@ -6,7 +6,7 @@ import {
   Users, Check, Settings2, Mic, Volume2, VolumeX, Pencil, Palette, FolderPlus as SubfolderIcon, Headphones, AudioLines, X, Cog, Paperclip, Square, Copy, RefreshCw, ArrowRight,
   ListChecks, Lightbulb, Clock, BarChart3, MoreVertical, Archive, Pin, History, Sparkles, Search,
   PanelLeftClose, PanelLeft, GitBranch, AlertTriangle, FileText, ChevronUp, Monitor, MessageCircle, Menu,
-  Maximize2, Minimize2, Reply, CornerDownRight, Columns2, Code2, GitPullRequest, AppWindow, BellPlus, CalendarPlus, NotebookPen, PanelRight, Workflow, FileDown, UserPlus } from 'lucide-react';
+  Maximize2, Minimize2, Reply, CornerDownRight, Columns2, Code2, GitPullRequest, AppWindow, BellPlus, CalendarPlus, NotebookPen, PanelRight, Workflow, FileDown, UserPlus, Undo2 } from 'lucide-react';
 import { useAppStore } from '@/hooks/useAppStore';
 import { useIsMobile } from '@/hooks/useIsMobile';
 import { useSession } from '@/hooks/useSession';
@@ -28,7 +28,7 @@ import { RoutingBadge } from '@/components/cortex/RoutingBadge';
 import { WorkFolderBar } from '@/components/cortex/WorkFolderBar';
 import { ThinkingActivity, MessageSteps, type StepAction } from '@/components/shared/ThinkingActivity';
 import { type RunEvent } from '@/services/runEvents';
-import { listMessages, sendMessage, cancelMessage, deleteMessagesFrom, subscribeChat, chatConfigured, improvePrompt, buildReplyContent, parseReply, summarizeForQuote, recordSentToDemands, retryTurn, type ChatMessage, type ChatMessageMeta, type ReplyRef } from '@/services/collaboratorChat';
+import { listMessages, sendMessage, cancelMessage, subscribeChat, chatConfigured, improvePrompt, buildReplyContent, parseReply, summarizeForQuote, recordSentToDemands, retryTurn, type ChatMessage, type ChatMessageMeta, type ReplyRef } from '@/services/collaboratorChat';
 import { demandDescription, demandTitle } from '@/lib/demandContext';
 import { DemandCard, TeamAsk } from '@/components/chat/TeamHandoff';
 import { AttachmentChips } from '@/components/chat/AttachmentChips';
@@ -65,7 +65,7 @@ import { ArtifactPanel } from '@/components/chat/ArtifactPanel';
 import { StreamingMarkdown } from '@/components/chat/StreamingMarkdown';
 import { TranscriptModal } from '@/components/chat/TranscriptModal';
 import {
-  listFolders, createFolder, updateFolder, deleteFolder, listSessions, getSession, ensureWorkFolder, createSession, renameSession, deleteSession, findSideSession, touchSession, moveSession, setSessionArchived, setSessionColor, setSessionTitleSize, setSessionPinned, setSessionWorkingDir, setSessionIsolate, isolatePreference, forkSession, requestCompaction,
+  listFolders, createFolder, updateFolder, deleteFolder, listSessions, getSession, ensureWorkFolder, createSession, renameSession, deleteSession, findSideSession, touchSession, moveSession, setSessionArchived, setSessionColor, setSessionTitleSize, setSessionPinned, setSessionWorkingDir, setSessionIsolate, isolatePreference, forkSession, rewindSession, requestCompaction,
   type ChatFolder, type ChatSession,
   UNTITLED,
 } from '@/services/chatSessions';
@@ -1028,6 +1028,37 @@ export function TalkPage() {
     const asked = [...messages.slice(0, mi)].reverse().find((x) => x.role === 'user' && x.meta?.type !== ROOM_TURN);
     if (asked) void send(parseReply(asked.content).body, undefined, planMode, messages[mi].agentId);
   }
+  /** Tira da conversa a mensagem de `from` e tudo que veio depois; o colaborador também esquece. */
+  async function cutFrom(sessionId: string, from: string) {
+    await rewindSession(sessionId, from);
+    messages.filter((x) => x.createdAt >= from).forEach((x) => dropRuns(`${sessionId}/${x.id}`));
+    setMessages((m) => m.filter((x) => x.sessionId !== sessionId || !x.createdAt || x.createdAt < from));
+    patchSession(sessionId, { contextTokens: 0 });
+  }
+  /** Volta a conversa até esta resposta e, se algo mudou na pasta depois dela, oferece voltar os arquivos. */
+  async function rewindTo(mi: number) {
+    const { sessionId } = messages[mi];
+    const gone = messages.slice(mi + 1);
+    if (!sessionId || !gone.length) return;
+    const { askConfirm, addToast } = useAppStore.getState();
+    const ok = await askConfirm({
+      title: 'Voltar a conversa até aqui?',
+      message: `${gone.length === 1 ? 'A mensagem' : `As ${gone.length} mensagens`} depois desta ${gone.length === 1 ? 'sai' : 'saem'} da conversa, e o colaborador esquece o que foi dito ali. Não dá pra desfazer: pra guardar uma cópia, bifurque a conversa antes.`,
+      confirmLabel: 'Voltar', danger: true,
+    });
+    if (!ok) return;
+    try {
+      await cutFrom(sessionId, gone[0].createdAt);
+      setReplyTo(null);
+      setEditingFrom(null);
+      addToast('A conversa voltou até aqui', 'green');
+    } catch (e) {
+      addToast('Não voltei a conversa: ' + (e as Error).message, 'red');
+      return;
+    }
+    const point = gone.find((x) => x.role === 'user' && x.meta?.point)?.meta?.point;
+    if (point) await restoreFiles(sessionId, point);
+  }
   async function msgToDemand(text: string, fromAgent = false) {
     if (!userId || !agent) return;
     try {
@@ -1192,9 +1223,7 @@ export function TalkPage() {
     // Editar & reenviar: apaga a msg editada e tudo depois antes de inserir a nova.
     if (edit && edit.createdAt && sessionId && edit.sessionId === sessionId) {
       try {
-        await deleteMessagesFrom(sessionId, edit.createdAt);
-        messages.filter((x) => x.createdAt >= edit.createdAt).forEach((x) => dropRuns(`${sessionId}/${x.id}`));
-        setMessages((m) => m.filter((x) => !x.createdAt || x.createdAt < edit.createdAt));
+        await cutFrom(sessionId, edit.createdAt);
       } catch (e) {
         setSending(false);
         giveBack();
@@ -2143,6 +2172,7 @@ export function TalkPage() {
                             { icon: Copy, label: 'Copiar', on: () => copyMsg(m.content), gold: false },
                             { icon: Volume2, label: 'Ouvir', on: () => speakReply(m.content, undefined, m.agentId), gold: true },
                             ...(m.meta?.type === 'demand_callback' ? [] : [{ icon: RefreshCw, label: 'Refazer', on: () => regenerate(mi), gold: false }]),
+                            ...(mi < messages.length - 1 && !awaiting ? [{ icon: Undo2, label: 'Voltar a conversa até aqui', on: () => { void rewindTo(mi); }, gold: false }] : []),
                             { icon: ListChecks, label: 'Virar demanda', on: () => msgToDemand(m.content, true), gold: false },
                             ...(isMacApp() ? [
                               { icon: NotebookPen, label: 'Salvar nas Notas', on: () => saveNote(m.content), gold: false },
