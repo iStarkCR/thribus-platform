@@ -2,6 +2,7 @@ import { clsx } from 'clsx';
 import { Crown, Settings, Radio } from 'lucide-react';
 import type { Agent } from '@/types';
 import { useAppStore } from '@/hooks/useAppStore';
+import { AgentFace } from '@/components/shared/AgentFace';
 
 interface AgentCardProps {
   agent: Agent;
@@ -59,7 +60,7 @@ export function AgentCard({ agent, showFullInfo, accent, live, onClick, onConfig
             className="w-11 h-11 rounded-xl flex items-center justify-center text-[16px] font-bold shrink-0 ring-1"
             style={{ background: tint, color: ink, boxShadow: `inset 0 0 0 1px ${tint}`, ['--tw-ring-color' as string]: tint }}
           >
-            {agent.name.charAt(0).toUpperCase()}
+            <AgentFace id={agent.id} name={agent.name} />
           </div>
           <div className="min-w-0">
             <div className={clsx('flex items-center gap-1.5 text-[15px] font-bold tracking-tight truncate', off ? 'text-creme-faint' : 'text-creme')}>

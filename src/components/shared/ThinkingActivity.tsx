@@ -11,6 +11,7 @@ import { buildRunTree, type AgentNode, type RunTree } from '@/lib/runTree';
 import { formatElapsed, spanMs, useNow } from '@/lib/elapsed';
 import { useRunEvents } from '@/hooks/useRunEvents';
 import { formatTokens } from '@/components/demands/demandUtils';
+import { AgentFace } from '@/components/shared/AgentFace';
 import { CodeViewer } from '@/components/shared/CodeViewer';
 import { Markdown } from '@/components/shared/Markdown';
 
@@ -422,8 +423,8 @@ export function MessageSteps({ refId, className = 'mt-1.5', onAct, live = false,
 
 // `queuedAt`: quando a msg entrou (created_at) · `startedAt`: quando a ponte pegou.
 // Sem startedAt = ainda na fila → mostra "na fila · Xs"; depois, "· 1min 12s" rodando.
-export function ThinkingActivity({ agentName, refId, onAct, queuedAt, startedAt }: {
-  agentName: string; refId?: string | null; onAct?: OnStepAct; queuedAt?: string | null; startedAt?: string | null;
+export function ThinkingActivity({ agentId, agentName, refId, onAct, queuedAt, startedAt }: {
+  agentId: string; agentName: string; refId?: string | null; onAct?: OnStepAct; queuedAt?: string | null; startedAt?: string | null;
 }) {
   const view = useReasoningView();
   // No modo 'normal' os passos ficam invisíveis: só o "está pensando…" e a lista de tarefas.
@@ -440,7 +441,7 @@ export function ThinkingActivity({ agentName, refId, onAct, queuedAt, startedAt 
   return (
     <div className="flex gap-2.5">
       <div className="w-7 h-7 rounded-full bg-brand/15 text-brand-bright flex items-center justify-center text-[12px] font-bold shrink-0">
-        {agentName.charAt(0).toUpperCase()}
+        <AgentFace id={agentId} name={agentName} />
       </div>
       <div className="min-w-0 flex-1">
         <div className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl rounded-tl-md bg-surface-2 border border-default text-creme-mute text-[15px] max-w-full">

@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { clsx } from 'clsx';
 import { Check, Clock, Repeat, ServerCog, Sun, X } from 'lucide-react';
 import type { Agent } from '@/types';
+import { AgentFace } from '@/components/shared/AgentFace';
 import type { PendingApproval } from '@/services/approvals';
 import type { RoutineSlot, TodayRoutines } from '@/lib/routines-today';
 import { PULSE_COLOR, type PulseKind } from '@/lib/org-pulses';
@@ -135,7 +136,7 @@ export function ApprovalsPanel({ items, resolveAgent, colorOf, now, busy, onDeci
             return (
               <div key={it.key} className="flex items-center gap-2.5 rounded-[13px] bg-surface-2 border border-default px-2.5 py-2">
                 <div className="w-7 h-7 rounded-[9px] flex items-center justify-center text-[12px] font-bold shrink-0" style={{ color, background: `color-mix(in srgb, ${color} 16%, transparent)` }}>
-                  {(a?.name ?? 'B').charAt(0)}
+                  <AgentFace id={a?.id} name={a?.name ?? 'Bukowiski'} />
                 </div>
                 <div className="min-w-0 flex-1">
                   <div className="text-[12.5px] font-semibold text-creme truncate" title={it.title}>{it.title}</div>

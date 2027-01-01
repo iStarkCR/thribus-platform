@@ -300,7 +300,7 @@ export function ConversationPane({ session, userId, agentName, onClose, onOpenMa
                     <span>Sem resposta da ponte no Mac. A mensagem fica na fila e sai quando ela voltar.</span>
                   </div>
                 ) : (
-                  <ThinkingActivity agentName={nameOf(waiting.agentId)} refId={waiting.id} queuedAt={waiting.createdAt} startedAt={waiting.startedAt ?? null} />
+                  <ThinkingActivity agentId={waiting.agentId} agentName={nameOf(waiting.agentId)} refId={waiting.id} queuedAt={waiting.createdAt} startedAt={waiting.startedAt ?? null} />
                 ))}
               </div>
             </div>

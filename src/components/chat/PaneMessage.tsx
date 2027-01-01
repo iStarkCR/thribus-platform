@@ -9,6 +9,7 @@ import { StreamingMarkdown } from '@/components/chat/StreamingMarkdown';
 import { btn, btnMain } from '@/components/code/CodeStates';
 import { RestoredNote, restoreFiles } from '@/components/code/MessageFiles';
 import { RoutingBadge } from '@/components/cortex/RoutingBadge';
+import { AgentFace } from '@/components/shared/AgentFace';
 import { MessageSteps } from '@/components/shared/ThinkingActivity';
 import { useAppStore } from '@/hooks/useAppStore';
 import { useArtifactPanel, type ArtifactRef } from '@/hooks/useArtifactPanel';
@@ -104,7 +105,7 @@ function Answer({ message: m, askId, startedAt, durationMs, agentName, inRoom, l
   return (
     <div className="group min-w-0">
       <div className="flex items-center gap-2 mb-1.5" title={timeOf(m)}>
-        <span className="w-[22px] h-[22px] rounded-[7px] bg-brand text-surface-0 text-[12px] font-extrabold flex items-center justify-center shrink-0">{agentName[0]}</span>
+        <span className="w-[22px] h-[22px] rounded-[7px] bg-brand text-surface-0 text-[12px] font-extrabold flex items-center justify-center shrink-0"><AgentFace id={m.agentId} name={agentName} /></span>
         <span className="text-[13px] font-bold text-creme-dim">{agentName}</span>
         {callback && <span className={`inline-flex items-center gap-1 text-[11px] font-semibold ${m.meta?.status === 'error' ? 'text-semantic-red' : 'text-semantic-green'}`}><ListChecks size={12} /> Retorno da demanda</span>}
       </div>
