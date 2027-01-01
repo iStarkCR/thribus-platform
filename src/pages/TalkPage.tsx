@@ -27,6 +27,7 @@ import { ReasoningViewBadge } from '@/components/cortex/ReasoningViewBadge';
 import { RoutingBadge } from '@/components/cortex/RoutingBadge';
 import { WorkFolderBar } from '@/components/cortex/WorkFolderBar';
 import { ThinkingActivity, MessageSteps, type StepAction } from '@/components/shared/ThinkingActivity';
+import { AgentFace } from '@/components/shared/AgentFace';
 import { type RunEvent } from '@/services/runEvents';
 import { listMessages, sendMessage, cancelMessage, subscribeChat, chatConfigured, improvePrompt, buildReplyContent, parseReply, summarizeForQuote, recordSentToDemands, retryTurn, type ChatMessage, type ChatMessageMeta, type ReplyRef } from '@/services/collaboratorChat';
 import { demandDescription, demandTitle } from '@/lib/demandContext';
@@ -1604,7 +1605,7 @@ export function TalkPage() {
               title={`Ver perfil de ${agent.name}`}
               className="hidden md:flex w-10 h-10 rounded-full bg-gradient-to-br from-brand-dim to-brand items-center justify-center text-[15px] font-bold text-white shrink-0 hover:ring-2 hover:ring-brand/50 active:scale-95 transition-all cursor-pointer"
             >
-              {agent.name[0]}
+              <AgentFace id={agent.id} name={agent.name} />
             </button>
             {/* Título = a conversa aberta (antes não aparecia); sem conversa, o agente. */}
             <button onClick={() => setInfoOpen(true)} title={`Ver perfil de ${agent.name}`} className="min-w-0 flex-1 md:flex-initial text-left">
@@ -2127,7 +2128,7 @@ export function TalkPage() {
                     <div className="min-w-0 flex-1">
                       {/* Resposta do agente sem balão (texto corrido, estilo documento) */}
                       <div className="flex items-center gap-2 mb-1.5">
-                        <span className="w-[22px] h-[22px] rounded-[7px] bg-brand text-surface-0 text-[12px] font-extrabold flex items-center justify-center shrink-0">{nameOf(m.agentId)[0]}</span>
+                        <span className="w-[22px] h-[22px] rounded-[7px] bg-brand text-surface-0 text-[12px] font-extrabold flex items-center justify-center shrink-0"><AgentFace id={m.agentId} name={nameOf(m.agentId)} /></span>
                         <span className="text-[13px] font-bold text-creme-dim">{nameOf(m.agentId)}</span>
                         {m.meta?.type === 'demand_callback' && (
                           <button
@@ -2227,6 +2228,7 @@ export function TalkPage() {
               {activeId && messages.length > 0 && <LostRuns scope={activeId} onAction={handleSuggestion} />}
               {waiting && !bridgeStale && (
                 <ThinkingActivity
+                  agentId={waitingMsg?.agentId ?? agent.id}
                   agentName={waitingMsg ? nameOf(waitingMsg.agentId) : agent.name}
                   refId={lastUserMsgId}
                   onAct={handleStepAct}

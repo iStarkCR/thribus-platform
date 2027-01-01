@@ -1,6 +1,7 @@
 import { clsx } from 'clsx';
 import { BookMarked, Brain, Crown, Database, MessageCircle } from 'lucide-react';
 import type { Agent } from '@/types';
+import { AgentFace } from '@/components/shared/AgentFace';
 import type { SectorLive } from '@/lib/agent-live-stats';
 import type { MemoryStats } from '@/services/collaboratorMemory';
 import type { RoutineRunDetail } from '@/services/routineRuns';
@@ -234,7 +235,7 @@ export function CooNode({ boxRef, agent, running, distributedToday, deliveredTod
       />
       <div className="flex items-center gap-3.5">
         <div className="w-[50px] h-[50px] rounded-[15px] flex items-center justify-center text-[19px] font-extrabold text-gold-bright bg-gold-bright/[0.14] border border-gold-bright/30 shrink-0">
-          {(agent?.name ?? 'B').charAt(0).toUpperCase()}
+          <AgentFace id={agent?.id} name={agent?.name ?? 'Bukowiski'} />
         </div>
         <div className="min-w-0">
           <div className="flex items-center gap-1.5 text-[18px] font-extrabold text-creme">
@@ -334,7 +335,7 @@ export function SectorColumn({ name, color, agents, live, demandsConfigured, doi
                   className="w-8 h-8 rounded-[10px] flex items-center justify-center text-[13px] font-bold"
                   style={{ background: `color-mix(in srgb, ${color} 16%, transparent)`, color }}
                 >
-                  {a.name.charAt(0).toUpperCase()}
+                  <AgentFace id={a.id} name={a.name} />
                 </div>
                 <span
                   className={clsx(

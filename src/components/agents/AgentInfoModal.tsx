@@ -1,5 +1,6 @@
 import { X, Crown, Cpu, Wrench, FileText, Building2, Settings2 } from 'lucide-react';
 import type { Agent } from '@/types';
+import { AgentFace } from '@/components/shared/AgentFace';
 
 /**
  * Painel de config & documentação do colaborador (read-friendly).
@@ -13,7 +14,7 @@ export function AgentInfoModal({ agent, onClose, onEdit }: { agent: Agent; onClo
         {/* Header */}
         <div className="flex items-center gap-3 px-5 py-4 border-b border-default">
           <div className="w-11 h-11 rounded-full bg-gradient-to-br from-brand-dim to-brand flex items-center justify-center text-[16px] font-bold text-white shrink-0">
-            {agent.name[0]}
+            <AgentFace id={agent.id} name={agent.name} />
           </div>
           <div className="min-w-0 flex-1">
             <div className="text-[17px] font-bold text-creme flex items-center gap-2">

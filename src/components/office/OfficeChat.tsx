@@ -21,6 +21,7 @@ import {
 import { createSession, listSessions, touchSession, type ChatSession } from '@/services/chatSessions';
 import { StreamingMarkdown } from '@/components/chat/StreamingMarkdown';
 import { ThinkingActivity } from '@/components/shared/ThinkingActivity';
+import { AgentFace } from '@/components/shared/AgentFace';
 import { splitFinalMarker } from '@/components/shared/Markdown';
 import type { OfficeEngineApi } from './engine/contracts';
 
@@ -376,7 +377,6 @@ function ChatThread({ agent, name, userId, engine, onOpenChat }: ChatThreadProps
     [messages],
   );
   const hidden = messages.filter((m) => m.role !== 'system').length - visible.length;
-  const initial = name.charAt(0).toUpperCase();
 
   return (
     <div className="flex-1 min-h-0 flex flex-col">
@@ -387,7 +387,7 @@ function ChatThread({ agent, name, userId, engine, onOpenChat }: ChatThreadProps
           </div>
         ) : visible.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center gap-2 px-4">
-            <div className="w-10 h-10 rounded-xl bg-brand/12 text-brand-bright flex items-center justify-center text-[15px] font-bold">{initial}</div>
+            <div className="w-10 h-10 rounded-xl bg-brand/12 text-brand-bright flex items-center justify-center text-[15px] font-bold"><AgentFace id={agent.id} name={name} /></div>
             <p className="text-[12.5px] text-creme-mute leading-relaxed">
               Fale com {name} sem sair do escritório. A resposta aparece aqui e no balão sobre a mesa.
             </p>
@@ -433,7 +433,7 @@ function ChatThread({ agent, name, userId, engine, onOpenChat }: ChatThreadProps
               ) : (
                 <div key={m.id} className="flex gap-2">
                   <div className="w-6 h-6 rounded-lg bg-brand/15 text-brand-bright text-[11px] font-bold flex items-center justify-center shrink-0 mt-0.5">
-                    {initial}
+                    <AgentFace id={agent.id} name={name} />
                   </div>
                   <div className="min-w-0 flex-1 text-[13px] leading-[1.55] text-creme break-words">
                     <StreamingMarkdown text={m.content} streaming={m.status === 'pending' || m.status === 'processing'} />
@@ -447,7 +447,7 @@ function ChatThread({ agent, name, userId, engine, onOpenChat }: ChatThreadProps
 
         {waiting && !bridgeStale && (
           <div className="office-chat-thinking">
-            <ThinkingActivity agentName={name} refId={inflightId} />
+            <ThinkingActivity agentId={agent.id} agentName={name} refId={inflightId} />
           </div>
         )}
         {waiting && bridgeStale && (

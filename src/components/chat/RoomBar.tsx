@@ -1,11 +1,12 @@
 /** Sala: quem está na conversa, o botão de chamar mais um e a linha de "passou a palavra". */
 import { useState } from 'react';
 import { ArrowRight, Check, RefreshCw, Search, UserPlus, X } from 'lucide-react';
+import { AgentFace } from '@/components/shared/AgentFace';
 import type { MentionTarget } from '@/hooks/useComposerMenu';
 import type { ChatMessage } from '@/services/collaboratorChat';
 
-function Initial({ name }: { name: string }) {
-  return <span className="w-5 h-5 rounded-md bg-brand/15 text-brand-bright text-[11px] font-bold flex items-center justify-center shrink-0">{name[0]}</span>;
+function Face({ id, name }: MentionTarget) {
+  return <span className="w-5 h-5 rounded-md bg-brand/15 text-brand-bright text-[11px] font-bold flex items-center justify-center shrink-0"><AgentFace id={id} name={name} /></span>;
 }
 
 export function RoomBar({ host, guestIds, people, speakingTo, onPick, onDismiss }: {
@@ -24,7 +25,7 @@ export function RoomBar({ host, guestIds, people, speakingTo, onPick, onDismiss 
       {members.map((p) => (
         <span key={p.id} className={`inline-flex items-center h-8 rounded-lg border text-[12.5px] ${p.id === speakingTo ? 'border-brand/50 bg-brand/10 text-creme' : 'border-default bg-surface-2 text-creme-mute'}`}>
           <button type="button" onClick={() => onPick(p)} title={p.id === speakingTo ? `${p.name} responde se você não citar ninguém` : `Falar com ${p.name}`} className="flex items-center gap-1.5 h-full pl-1.5 pr-2 rounded-lg hover:text-creme transition-colors">
-            <Initial name={p.name} /> {p.name}
+            <Face {...p} /> {p.name}
           </button>
           {p.id !== host.id && (
             <button type="button" onClick={() => onDismiss(p.id)} aria-label={`Tirar ${p.name} da conversa`} title="Tirar da conversa" className="h-full px-1.5 rounded-r-lg text-creme-faint hover:text-semantic-red transition-colors"><X size={13} /></button>
@@ -90,7 +91,7 @@ export function InviteMenu({ people, hostId, guestIds, onInvite, onClose }: {
             const here = guestIds.includes(p.id);
             return (
               <button key={p.id} type="button" disabled={here} onClick={() => pick(p)} className="w-full flex items-center gap-2 px-2 py-2 rounded-lg text-[13px] text-creme-dim hover:bg-surface-hover hover:text-creme disabled:opacity-60 transition-colors">
-                <Initial name={p.name} />
+                <Face {...p} />
                 <span className="font-medium truncate">{p.name}</span>
                 <span className="ml-auto text-[11.5px] text-creme-faint truncate max-w-[45%]">{here ? 'na conversa' : p.sector}</span>
                 {here && <Check size={13} className="text-brand-bright shrink-0" />}

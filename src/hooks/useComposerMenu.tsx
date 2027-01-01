@@ -1,6 +1,7 @@
 /** Menu do campo de mensagem: `/` skills, `//` comandos do painel, `@` colaborador ou arquivo. */
 import { useEffect, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { Crown, FileText, Sparkles, Users } from 'lucide-react';
+import { AgentFace } from '@/components/shared/AgentFace';
 import { insertMention, matchFiles, matchSkills, menuTrigger, type SkillItem } from '@/lib/composerMenu';
 import { listSkillMenu } from '@/services/cortexSkills';
 import { listWorkFiles } from '@/services/chatInteraction';
@@ -62,7 +63,7 @@ export function useComposerMenu({ input, setInput, commands, people, agentId, fo
           key: p.id, group: 'Colaboradores', label: p.name, hint: [p.sector, outside(p) && 'chamar'].filter(Boolean).join(' · ') || undefined, pick: () => setInput(insertMention(input, p.name)),
           icon: p.isSupervisor
             ? <Crown size={14} className="text-gold-bright" />
-            : <span className="w-5 h-5 rounded-full bg-brand/15 text-brand-bright text-[10px] font-bold flex items-center justify-center">{p.name[0]}</span>,
+            : <span className="w-5 h-5 rounded-full bg-brand/15 text-brand-bright text-[10px] font-bold flex items-center justify-center"><AgentFace id={p.id} name={p.name} /></span>,
         })),
         ...matchFiles(files, q).map((f) => ({
           key: `file:${f}`, group: 'Arquivos da pasta', icon: <FileText size={14} />, label: f.slice(f.lastIndexOf('/') + 1),
